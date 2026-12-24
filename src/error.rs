@@ -270,18 +270,18 @@ impl ConfigError {
     }
 }
 
-impl fmt::Display for ConfigError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.code_str(), self.message)
+impl ConfigErrorCode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidInput => "invalid_input",
+            Self::UnsupportedRenderMode => "unsupported_render_mode",
+        }
     }
 }
 
-impl ConfigError {
-    fn code_str(&self) -> &'static str {
-        match self.code {
-            ConfigErrorCode::InvalidInput => "invalid_input",
-            ConfigErrorCode::UnsupportedRenderMode => "unsupported_render_mode",
-        }
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code.as_str(), self.message)
     }
 }
 

@@ -225,15 +225,13 @@ pub(crate) async fn run_capture(
             format!("manifest write task failed: {join_err}"),
         ),
     };
-    let partial = partial_report(
+    Err(run_failure_with_finalized(
         &display,
         &started_at,
-        &now_rfc3339(),
         code,
-        &message,
+        message,
         report.entries.clone(),
-    );
-    Err(run_err(code, message, Some(partial)))
+    ))
 }
 
 async fn drain_completed_outcomes(
@@ -687,6 +685,20 @@ async fn finish_browser_entry(
 }
 
 #[cfg(feature = "browser")]
+async fn finish_browser_capture(
+    ctx: &RunContext,
+    url: &ValidUrl,
+    bundle_name: &str,
+    data: BrowserCaptureData,
+    render_reason: &str,
+) -> CaptureEntry {
+    match validate_browser_data(data) {
+        Ok(valid) => finish_browser_entry(ctx, url, bundle_name, valid, render_reason).await,
+        Err((final_url, error)) => final_failure_entry(ctx, url, bundle_name, final_url, error),
+    }
+}
+
+#[cfg(feature = "browser")]
 async fn process_auto(ctx: &RunContext, url: &ValidUrl, bundle_name: &str) -> CaptureEntry {
     let page = match fetch_http(ctx, url, bundle_name).await {
         Ok(page) => page,
@@ -703,10 +715,7 @@ async fn process_auto(ctx: &RunContext, url: &ValidUrl, bundle_name: &str) -> Ca
         .capture(&url.parsed, ctx.engine, ctx.timeout, &ctx.scheduler)
         .await
     {
-        Ok(data) => match validate_browser_data(data) {
-            Ok(valid) => finish_browser_entry(ctx, url, bundle_name, valid, "js_shell").await,
-            Err((final_url, error)) => final_failure_entry(ctx, url, bundle_name, final_url, error),
-        },
+        Ok(data) => finish_browser_capture(ctx, url, bundle_name, data, "js_shell").await,
         Err(browser_error) => {
             let error = browser_error_entry(ctx.engine, &browser_error);
             let http_final_url = naming::normalized_url_string(&page.final_url);
@@ -742,10 +751,7 @@ async fn process_forced(ctx: &RunContext, url: &ValidUrl, bundle_name: &str) -> 
         .capture(&url.parsed, ctx.engine, ctx.timeout, &ctx.scheduler)
         .await
     {
-        Ok(data) => match validate_browser_data(data) {
-            Ok(valid) => finish_browser_entry(ctx, url, bundle_name, valid, "forced").await,
-            Err((final_url, error)) => final_failure_entry(ctx, url, bundle_name, final_url, error),
-        },
+        Ok(data) => finish_browser_capture(ctx, url, bundle_name, data, "forced").await,
         Err(browser_error) => final_failure_entry(
             ctx,
             url,

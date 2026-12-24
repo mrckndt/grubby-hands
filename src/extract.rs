@@ -295,19 +295,23 @@ fn resolve_anchors(root: &Handle, base_url: &Url) {
     }
 }
 
+fn clean_body(body: &Handle, base_url: &Url, should_remove: impl Fn(&Handle) -> bool) {
+    let targets: Vec<Handle> = descendants(body)
+        .into_iter()
+        .filter(|node| should_remove(node))
+        .collect();
+    for target in targets {
+        detach(&target);
+    }
+    resolve_anchors(body, base_url);
+}
+
 /// Remove UI boilerplate from the original document body while keeping the head
 /// (title/meta/base) intact for Readability metadata and base-URL handling.
 fn preclean_main_document(html: &str, base_url: &Url) -> String {
     let dom = dom::parse_document_html(html);
     let body = dom::body_handle(&dom);
-    let targets: Vec<Handle> = descendants(&body)
-        .into_iter()
-        .filter(is_main_cleanup_target)
-        .collect();
-    for target in targets {
-        detach(&target);
-    }
-    resolve_anchors(&body, base_url);
+    clean_body(&body, base_url, is_main_cleanup_target);
     serialize_children(&dom.document)
 }
 
@@ -318,20 +322,13 @@ fn clean_html(html: &str, base_url: &Url, full: bool) -> String {
         dom::parse_fragment_html(html)
     };
     let body = dom::body_handle(&dom);
-    let targets: Vec<Handle> = descendants(&body)
-        .into_iter()
-        .filter(|node| {
-            if full {
-                is_full_cleanup_target(node)
-            } else {
-                is_main_cleanup_target(node)
-            }
-        })
-        .collect();
-    for target in targets {
-        detach(&target);
-    }
-    resolve_anchors(&body, base_url);
+    clean_body(&body, base_url, |node| {
+        if full {
+            is_full_cleanup_target(node)
+        } else {
+            is_main_cleanup_target(node)
+        }
+    });
     serialize_children(&body)
 }
 

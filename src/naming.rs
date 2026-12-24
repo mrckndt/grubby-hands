@@ -10,6 +10,8 @@ use percent_encoding::percent_decode_str;
 use sha2::{Digest, Sha256};
 use url::Url;
 
+use crate::util::media_type_essence;
+
 /// Persistent destination lock file name.
 pub(crate) const LOCK_FILE: &str = ".grubby-hands.lock";
 /// Destination-level manifest file name.
@@ -90,17 +92,17 @@ pub(crate) fn sha256_prefix(text: &str, n: usize) -> String {
     full[..n.min(full.len())].to_string()
 }
 
-fn host_segment(url: &Url) -> String {
-    let host = url.host_str().unwrap_or("host");
-    let mut raw = host.to_ascii_lowercase();
-    if let Some(port) = url.port() {
-        raw.push(':');
-        raw.push_str(&port.to_string());
-    }
+fn sanitize_segment(
+    raw: &str,
+    allowed: impl Fn(char) -> bool,
+    trim_chars: &[char],
+    max_len: usize,
+    fallback: &str,
+) -> String {
     let mut sanitized = String::with_capacity(raw.len());
     let mut last_dash = false;
     for ch in raw.chars() {
-        if ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '.' {
+        if allowed(ch) {
             sanitized.push(ch);
             last_dash = false;
         } else if !last_dash {
@@ -110,18 +112,34 @@ fn host_segment(url: &Url) -> String {
             last_dash = true;
         }
     }
-    let mut trimmed = sanitized.trim_matches(|c| c == '.' || c == '-').to_string();
-    if trimmed.len() > 64 {
-        trimmed.truncate(64);
+    let mut trimmed = sanitized.trim_matches(trim_chars).to_string();
+    if trimmed.len() > max_len {
+        trimmed.truncate(max_len);
         while trimmed.ends_with('-') {
             trimmed.pop();
         }
     }
     if trimmed.is_empty() {
-        "host".to_string()
+        fallback.to_string()
     } else {
         trimmed
     }
+}
+
+fn host_segment(url: &Url) -> String {
+    let host = url.host_str().unwrap_or("host");
+    let mut raw = host.to_ascii_lowercase();
+    if let Some(port) = url.port() {
+        raw.push(':');
+        raw.push_str(&port.to_string());
+    }
+    sanitize_segment(
+        &raw,
+        |ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '.',
+        &['.', '-'],
+        64,
+        "host",
+    )
 }
 
 fn slug_segment(url: &Url) -> String {
@@ -137,29 +155,13 @@ fn slug_segment(url: &Url) -> String {
     let decoded = percent_decode_str(segment)
         .decode_utf8_lossy()
         .to_lowercase();
-    let mut out = String::new();
-    let mut last_dash = false;
-    for ch in decoded.chars() {
-        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
-            out.push(ch);
-            last_dash = false;
-        } else if !last_dash {
-            out.push('-');
-            last_dash = true;
-        }
-    }
-    let mut trimmed = out.trim_matches('-').to_string();
-    if trimmed.len() > 48 {
-        trimmed.truncate(48);
-        while trimmed.ends_with('-') {
-            trimmed.pop();
-        }
-    }
-    if trimmed.is_empty() {
-        "index".to_string()
-    } else {
-        trimmed
-    }
+    sanitize_segment(
+        &decoded,
+        |ch| ch.is_ascii_lowercase() || ch.is_ascii_digit(),
+        &['-'],
+        48,
+        "index",
+    )
 }
 
 /// Bundle directory name `<host>-<slug>-<hash8>` for a normalized URL.
@@ -310,29 +312,7 @@ pub(crate) fn image_type_for_extension(ext: &str) -> Option<(&'static str, &'sta
 
 /// Sanitize an asset stem: ASCII letters, digits, hyphens; collapse/trim hyphens; cap 48.
 pub(crate) fn sanitize_asset_stem(raw: &str) -> String {
-    let mut out = String::new();
-    let mut last_dash = false;
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch);
-            last_dash = false;
-        } else if !last_dash {
-            out.push('-');
-            last_dash = true;
-        }
-    }
-    let mut trimmed = out.trim_matches('-').to_string();
-    if trimmed.len() > 48 {
-        trimmed.truncate(48);
-        while trimmed.ends_with('-') {
-            trimmed.pop();
-        }
-    }
-    if trimmed.is_empty() {
-        "image".to_string()
-    } else {
-        trimmed
-    }
+    sanitize_segment(raw, |ch| ch.is_ascii_alphanumeric(), &['-'], 48, "image")
 }
 
 /// Asset filename stem derived from a resolved source URI (`data:` uses `image`).
@@ -359,12 +339,7 @@ pub(crate) fn asset_stem(source_uri: &str, is_data: bool) -> String {
 
 /// Normalize a media type for identifiers/metadata: lowercase essence, filtered charset, cap 64.
 pub(crate) fn normalized_media_type(raw: &str) -> String {
-    let essence = raw
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    let essence = media_type_essence(raw);
     let filtered: String = essence
         .chars()
         .filter(|c| {

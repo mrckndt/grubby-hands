@@ -197,6 +197,14 @@ pub(crate) fn backoff_delay(failed_attempt: u32) -> Duration {
     Duration::from_millis(base_ms.saturating_mul(jitter_pct) / 100)
 }
 
+fn next_retry_delay(attempt: u32, retry_after: Option<Duration>) -> Option<Duration> {
+    match retry_after {
+        Some(delay) if delay > MAX_RETRY_AFTER => None,
+        Some(delay) => Some(delay),
+        None => Some(backoff_delay(attempt)),
+    }
+}
+
 /// A fully fetched HTML page.
 #[derive(Debug, Clone)]
 pub(crate) struct PageResponse {
@@ -399,19 +407,15 @@ impl HttpClient {
                             final_url,
                         });
                     }
-                    let delay = match failure.retry_after {
-                        Some(delay) if delay > MAX_RETRY_AFTER => {
-                            let final_url = failure.final_url.clone();
-                            drop(permit);
-                            return Err(PageFetchFailure {
-                                error: PageFetchError::RetryAfterTooLong {
-                                    status: failure.status.unwrap_or(0),
-                                },
-                                final_url,
-                            });
-                        }
-                        Some(delay) => delay,
-                        None => backoff_delay(attempt),
+                    let Some(delay) = next_retry_delay(attempt, failure.retry_after) else {
+                        let final_url = failure.final_url.clone();
+                        drop(permit);
+                        return Err(PageFetchFailure {
+                            error: PageFetchError::RetryAfterTooLong {
+                                status: failure.status.unwrap_or(0),
+                            },
+                            final_url,
+                        });
                     };
                     permit.set_cooldown(delay);
                     drop(permit);
@@ -553,21 +557,16 @@ impl HttpClient {
                     final_url: Some(current_final),
                 });
             }
-            let mut resp = resp;
-            let mut body = Vec::new();
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|err| format!("HTTP body read failed: {err}"))?
-            {
-                if body.len().saturating_add(chunk.len()) > MAX_HTML_BYTES {
+            let body = match read_body_limited(resp, MAX_HTML_BYTES, "HTTP").await {
+                Ok(body) => body,
+                Err(BodyReadError::TooLarge) => {
                     return Ok(Hop::Terminal {
                         error: PageFetchError::BodyTooLarge,
                         final_url: Some(current_final),
                     });
                 }
-                body.extend_from_slice(&chunk);
-            }
+                Err(BodyReadError::Failed(message)) => return Err(message),
+            };
             Ok(Hop::Complete {
                 status,
                 content_type,
@@ -603,15 +602,11 @@ impl HttpClient {
                         drop(permit);
                         return Err(image_retryable_terminal(failure));
                     }
-                    let delay = match failure.retry_after {
-                        Some(delay) if delay > MAX_RETRY_AFTER => {
-                            drop(permit);
-                            return Err(ImageFetchError::DownloadFailed(
-                                "Retry-After longer than 60 seconds".to_string(),
-                            ));
-                        }
-                        Some(delay) => delay,
-                        None => backoff_delay(attempt),
+                    let Some(delay) = next_retry_delay(attempt, failure.retry_after) else {
+                        drop(permit);
+                        return Err(ImageFetchError::DownloadFailed(
+                            "Retry-After longer than 60 seconds".to_string(),
+                        ));
                     };
                     permit.set_cooldown(delay);
                     drop(permit);
@@ -745,18 +740,13 @@ impl HttpClient {
             {
                 return Ok(ImageHop::Terminal(ImageFetchError::TooLarge));
             }
-            let mut resp = resp;
-            let mut bytes = Vec::new();
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|err| format!("image body read failed: {err}"))?
-            {
-                if bytes.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
+            let bytes = match read_body_limited(resp, MAX_IMAGE_BYTES, "image").await {
+                Ok(bytes) => bytes,
+                Err(BodyReadError::TooLarge) => {
                     return Ok(ImageHop::Terminal(ImageFetchError::TooLarge));
                 }
-                bytes.extend_from_slice(&chunk);
-            }
+                Err(BodyReadError::Failed(message)) => return Err(message),
+            };
             Ok(ImageHop::Complete(ImageData {
                 bytes,
                 media_type,
@@ -774,6 +764,30 @@ impl HttpClient {
             )),
         }
     }
+}
+
+enum BodyReadError {
+    TooLarge,
+    Failed(String),
+}
+
+async fn read_body_limited(
+    mut response: reqwest::Response,
+    limit: usize,
+    label: &str,
+) -> Result<Vec<u8>, BodyReadError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| BodyReadError::Failed(format!("{label} body read failed: {err}")))?
+    {
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(BodyReadError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 fn is_redirect_status(status: u16) -> bool {

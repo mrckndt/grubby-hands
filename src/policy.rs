@@ -256,16 +256,16 @@ fn strip_images_and_markup(line: &str) -> String {
         }
         // Markdown images: ![alt](target) or ![alt][ref]
         if line[i..].starts_with("![")
-            && let Some(close) = find_matching_bracket(&line[i + 1..])
+            && let Some(close) = find_matching_delimiter(&line[i + 1..], '[', ']')
         {
             let after = i + 1 + close + 1;
             if line[after..].starts_with('(') {
-                if let Some(end) = find_matching_paren(&line[after..]) {
+                if let Some(end) = find_matching_delimiter(&line[after..], '(', ')') {
                     i = after + end + 1;
                     continue;
                 }
             } else if line[after..].starts_with('[')
-                && let Some(end) = find_matching_bracket(&line[after..])
+                && let Some(end) = find_matching_delimiter(&line[after..], '[', ']')
             {
                 i = after + end + 1;
                 continue;
@@ -274,13 +274,13 @@ fn strip_images_and_markup(line: &str) -> String {
         // Markdown links: keep only recursively processed visible label text,
         // never the destination URL or reference label.
         if bytes[i] == b'['
-            && let Some(close) = find_matching_bracket(&line[i..])
+            && let Some(close) = find_matching_delimiter(&line[i..], '[', ']')
         {
             let after = i + close + 1;
             let link_end = if line[after..].starts_with('(') {
-                find_matching_paren(&line[after..]).map(|end| after + end + 1)
+                find_matching_delimiter(&line[after..], '(', ')').map(|end| after + end + 1)
             } else if line[after..].starts_with('[') {
-                find_matching_bracket(&line[after..]).map(|end| after + end + 1)
+                find_matching_delimiter(&line[after..], '[', ']').map(|end| after + end + 1)
             } else {
                 None
             };
@@ -298,33 +298,9 @@ fn strip_images_and_markup(line: &str) -> String {
     out
 }
 
-fn find_matching_paren(s: &str) -> Option<usize> {
-    // s starts with '('; find its matching ')', honoring nested parentheses and escapes.
-    let mut depth = 0usize;
-    let mut escaped = false;
-    for (idx, ch) in s.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' => escaped = true,
-            '(' => depth += 1,
-            ')' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(idx);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn find_matching_bracket(s: &str) -> Option<usize> {
-    // s starts with '['; find its matching ']', honoring nested brackets and escapes.
-    if !s.starts_with('[') {
+fn find_matching_delimiter(s: &str, open: char, close: char) -> Option<usize> {
+    // s starts with `open`; find its matching `close`, honoring nesting and escapes.
+    if !s.starts_with(open) {
         return None;
     }
     let mut depth = 0usize;
@@ -334,16 +310,15 @@ fn find_matching_bracket(s: &str) -> Option<usize> {
             escaped = false;
             continue;
         }
-        match ch {
-            '\\' => escaped = true,
-            '[' => depth += 1,
-            ']' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(idx);
-                }
+        if ch == '\\' {
+            escaped = true;
+        } else if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(idx);
             }
-            _ => {}
         }
     }
     None
@@ -443,6 +418,15 @@ fn is_fence(line: &str) -> Option<char> {
     }
 }
 
+fn starts_new_block(line: &str) -> bool {
+    is_blank(line)
+        || is_horizontal_rule(line)
+        || heading_text(line).is_some()
+        || list_item_text(line).is_some()
+        || trimmed_start(line).starts_with('>')
+        || is_fence(line).is_some()
+}
+
 /// Whether converted Markdown contains at least one meaningful content block.
 ///
 /// Whitespace, horizontal rules, images alone (even with alt text), and boilerplate
@@ -526,14 +510,7 @@ pub(crate) fn has_usable_markdown(markdown: &str) -> bool {
             // Gather continuation lines of this list item.
             i += 1;
             let mut text = item.to_string();
-            while i < lines.len()
-                && !is_blank(lines[i])
-                && list_item_text(lines[i]).is_none()
-                && !is_horizontal_rule(lines[i])
-                && heading_text(lines[i]).is_none()
-                && !trimmed_start(lines[i]).starts_with('>')
-                && is_fence(lines[i]).is_none()
-            {
+            while i < lines.len() && !starts_new_block(lines[i]) {
                 text.push(' ');
                 text.push_str(lines[i]);
                 i += 1;
@@ -545,14 +522,7 @@ pub(crate) fn has_usable_markdown(markdown: &str) -> bool {
         }
         // Paragraph: collect until blank or a new structural block.
         let mut text = String::new();
-        while i < lines.len()
-            && !is_blank(lines[i])
-            && !is_horizontal_rule(lines[i])
-            && heading_text(lines[i]).is_none()
-            && list_item_text(lines[i]).is_none()
-            && !trimmed_start(lines[i]).starts_with('>')
-            && is_fence(lines[i]).is_none()
-        {
+        while i < lines.len() && !starts_new_block(lines[i]) {
             if text.is_empty() {
                 text.push_str(lines[i]);
             } else {

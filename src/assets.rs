@@ -54,9 +54,12 @@ struct SelectedSource {
     resolved: String,
 }
 
+/// Placeholder prefix embedded in Markdown image destinations before rewriting.
+const PLACEHOLDER_TOKEN: &str = "grubbyhandsassetplaceholder";
+
 fn placeholder_token(index: usize) -> String {
     // The trailing non-digit terminator prevents token 1 from matching inside token 10.
-    format!("grubbyhandsassetplaceholder{index}x")
+    format!("{PLACEHOLDER_TOKEN}{index}x")
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -287,13 +290,12 @@ fn normalize_content_images(cleaned_html: &str, base_url: &Url) -> (String, Vec<
 }
 
 fn scan_surviving_placeholders(markdown_body: &str, source_count: usize) -> Vec<usize> {
-    const TOKEN: &str = "grubbyhandsassetplaceholder";
     let mut seen = HashSet::new();
     let mut order = Vec::new();
     let mut search_from = 0usize;
-    while let Some(rel) = markdown_body[search_from..].find(TOKEN) {
+    while let Some(rel) = markdown_body[search_from..].find(PLACEHOLDER_TOKEN) {
         let start = search_from + rel;
-        let digits_start = start + TOKEN.len();
+        let digits_start = start + PLACEHOLDER_TOKEN.len();
         let bytes = markdown_body.as_bytes();
         let mut end = digits_start;
         while end < bytes.len() && bytes[end].is_ascii_digit() {
@@ -306,7 +308,7 @@ fn scan_surviving_placeholders(markdown_body: &str, source_count: usize) -> Vec<
         {
             order.push(index);
         }
-        search_from = end.max(start + TOKEN.len());
+        search_from = end.max(start + PLACEHOLDER_TOKEN.len());
     }
     order
 }
@@ -576,13 +578,12 @@ pub(crate) fn assign_asset_filenames(items: &[(String, String, String)]) -> Vec<
 }
 
 fn rewrite_placeholders(markdown: &str, replacements: &[Option<String>]) -> String {
-    const TOKEN: &str = "grubbyhandsassetplaceholder";
     let mut out = String::with_capacity(markdown.len());
     let bytes = markdown.as_bytes();
     let mut cursor = 0usize;
-    while let Some(rel) = markdown[cursor..].find(TOKEN) {
+    while let Some(rel) = markdown[cursor..].find(PLACEHOLDER_TOKEN) {
         let start = cursor + rel;
-        let digits_start = start + TOKEN.len();
+        let digits_start = start + PLACEHOLDER_TOKEN.len();
         let mut end = digits_start;
         while end < bytes.len() && bytes[end].is_ascii_digit() {
             end += 1;

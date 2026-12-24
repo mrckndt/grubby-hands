@@ -34,14 +34,14 @@ struct BrowserState {
 /// Lazy, serialized Playwright backend: one driver/browser process reused per run,
 /// fresh context per capture.
 pub(crate) struct PlaywrightBackend {
-    serial: Arc<Mutex<()>>,
+    serial: Mutex<()>,
     state: Mutex<BrowserState>,
 }
 
 impl PlaywrightBackend {
     pub(crate) fn new() -> Self {
         Self {
-            serial: Arc::new(Mutex::new(())),
+            serial: Mutex::new(()),
             state: Mutex::new(BrowserState {
                 playwright: None,
                 browser: None,
@@ -97,7 +97,7 @@ impl PlaywrightBackend {
         scheduler: &Arc<Scheduler>,
     ) -> Result<BrowserCaptureData, BrowserError> {
         // Serialize browser captures; one browser process is reused sequentially.
-        let _serial = self.serial.clone().lock_owned().await;
+        let _serial = self.serial.lock().await;
         // Launch lazily before acquiring a scheduler permit so launch time does not hold one.
         self.ensure_browser(engine).await?;
         // Hold one global permit and the source host gate from before navigation through DOM capture.
@@ -127,6 +127,15 @@ impl PlaywrightBackend {
         if let Some(playwright) = state.playwright.take() {
             let _ = playwright.shutdown().await;
         }
+    }
+}
+
+fn lock_navigation_responses(
+    responses: &StdMutex<Vec<NavigationResponse>>,
+) -> std::sync::MutexGuard<'_, Vec<NavigationResponse>> {
+    match responses.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
     }
 }
 
@@ -248,11 +257,7 @@ async fn capture_in_context(
     let handler_responses = Arc::clone(&tracked_responses);
     page.on_response(move |response| {
         if let Some(snapshot) = navigation_response_snapshot(&response) {
-            let mut guard = match handler_responses.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            guard.push(snapshot);
+            lock_navigation_responses(&handler_responses).push(snapshot);
         }
         async move { Ok::<(), PlaywrightError>(()) }
     })
@@ -272,10 +277,7 @@ async fn capture_in_context(
         Err(err) => return Err(capture_failed("navigation through load failed", err)),
     };
     if let Some(response) = &goto_response {
-        let mut guard = match tracked_responses.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = lock_navigation_responses(&tracked_responses);
         if guard.is_empty() {
             guard.push(NavigationResponse {
                 url: response.url().to_string(),
@@ -328,10 +330,7 @@ async fn capture_in_context(
     }
 
     let page_url = page.url();
-    let responses = match tracked_responses.lock() {
-        Ok(guard) => guard.clone(),
-        Err(poisoned) => poisoned.into_inner().clone(),
-    };
+    let responses = lock_navigation_responses(&tracked_responses).clone();
     let final_response = select_final_navigation_response(&responses, &page_url);
     let final_url = final_response
         .map(|response| response.url.clone())
