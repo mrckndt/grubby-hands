@@ -231,13 +231,25 @@ fn unusable_non_shell_pages_fail_with_no_usable_content_and_fetch_no_images() {
         "/imageonlybrackets" => Response::html(
             "<!DOCTYPE html><html><head><title>Image</title></head><body><img src=\"/should-not-fetch.png\" alt=\"diagram [v2]\"></body></html>",
         ),
+        "/linkedimage" => Response::html(
+            "<!DOCTYPE html><html><head><title>Linked Image</title></head><body><p><a href=\"/target\"><img src=\"/should-not-fetch.png\" alt=\"Linked image only\"></a></p></body></html>",
+        ),
+        "/emptylink" => Response::html(
+            "<!DOCTYPE html><html><head><title>Empty Link</title></head><body><p><a href=\"/target\"></a></p></body></html>",
+        ),
         "/should-not-fetch.png" => Response::new(200)
             .with_header("Content-Type", "image/png")
             .with_body(vec![1, 2, 3]),
         _ => Response::new(404).without_content_type(),
     });
     let dir = TestDir::new("unusable");
-    for path in ["/empty", "/imageonly", "/imageonlybrackets"] {
+    for path in [
+        "/empty",
+        "/imageonly",
+        "/imageonlybrackets",
+        "/linkedimage",
+        "/emptylink",
+    ] {
         let dest = dir.join(path.trim_start_matches('/'));
         let run = run_cli(
             &[
@@ -278,9 +290,14 @@ fn unusable_non_shell_pages_fail_with_no_usable_content_and_fetch_no_images() {
 fn render_disabled_shell_policy_is_explicit() {
     let usable = shell_usable_html();
     let unusable = shell_unusable_html();
+    let shell_linked_image = "<!DOCTYPE html><html><head><title>Shell Linked Image</title></head><body>\
+        <div id=\"root\"></div><script src=\"/app.js\"></script>\
+        <p><a href=\"/target\"><img src=\"/should-not-fetch.png\" alt=\"Linked image only\"></a></p>\
+        </body></html>";
     let server = Server::new(move |req| match req.path.as_str() {
         "/shell-usable" => Response::html(usable.clone()),
         "/shell-unusable" => Response::html(unusable.clone()),
+        "/shell-linkedimage" => Response::html(shell_linked_image),
         "/app.js" => Response::new(200)
             .with_header("Content-Type", "application/javascript")
             .with_body(b"console.log('never fetched')".to_vec()),
@@ -362,6 +379,37 @@ fn render_disabled_shell_policy_is_explicit() {
     assert_eq!(entry["bundle"], serde_json::Value::Null);
     assert_eq!(entry["retained"], false);
     assert_eq!(entry["warnings"], 0);
+
+    let dest = dir.join("required-linked-image");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--no-render",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            &server.url("/shell-linkedimage"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        1,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "failed", "{entry}");
+    assert_eq!(entry["error"]["code"], "render_required", "{entry}");
+    assert_eq!(entry["bundle"], serde_json::Value::Null);
+    assert_eq!(entry["retained"], false);
+    assert_eq!(entry["warnings"], 0);
+    assert_eq!(server.count("/should-not-fetch.png"), 0);
 }
 
 #[cfg(not(feature = "browser"))]

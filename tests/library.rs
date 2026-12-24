@@ -210,21 +210,38 @@ async fn config_and_input_errors_are_typed_and_have_no_side_effects() {
         vec!["ftp://example.com/file".into()],
         vec!["http://user:pass@127.0.0.1/x".into()],
         vec!["http://user@127.0.0.1:1/x".to_string()],
+        vec!["http://alice-s3cr3t:pass-s3cr3t@127.0.0.1:notaport/x".to_string()],
+        vec!["http://alice-s3cr3t:pass-s3cr3t@".to_string()],
         vec!["".into()],
     ];
     for urls in invalid_inputs {
         let err = expect_config_error(grubby_hands::capture(&urls, &base).await);
         assert_eq!(err.code, ConfigErrorCode::InvalidInput, "urls {urls:?}");
         assert!(!err.message.is_empty());
+        assert!(
+            !err.message.contains("s3cr3t"),
+            "credential secret leaked in config error for {urls:?}: {}",
+            err.message
+        );
     }
-    for config in [
-        base.clone().with_concurrency(0),
-        base.clone().with_timeout(Duration::ZERO),
+    for (config, expects_user_agent_message) in [
+        (base.clone().with_concurrency(0), false),
+        (base.clone().with_timeout(Duration::ZERO), false),
+        (base.clone().with_user_agent("bad\nagent"), true),
+        (base.clone().with_user_agent(""), true),
+        (base.clone().with_user_agent("агент"), true),
     ] {
         let err = expect_config_error(
             grubby_hands::capture(std::slice::from_ref(&server_url), &config).await,
         );
         assert_eq!(err.code, ConfigErrorCode::InvalidInput);
+        if expects_user_agent_message {
+            assert!(
+                err.message.to_ascii_lowercase().contains("user agent"),
+                "config error should explain the user-agent problem: {}",
+                err.message
+            );
+        }
     }
     assert!(!dest.exists(), "config errors create no destination");
     assert!(server.logs().is_empty(), "config errors make no requests");

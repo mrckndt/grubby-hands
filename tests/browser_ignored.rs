@@ -226,6 +226,132 @@ fn browser_outcome_hard_failures_have_no_http_fallback() {
 
 #[test]
 #[ignore = "requires installed Playwright chromium; run `grubby-hands install-browser chromium` first"]
+fn post_load_navigation_validates_latest_response_status_and_media_type() {
+    fn initial_page(target: &str) -> String {
+        format!(
+            r#"<!DOCTYPE html><html><head><title>Initial Page</title></head><body>
+            <div id="root"></div>
+            <script>
+              window.addEventListener('load', function () {{
+                setInterval(function () {{ document.body.setAttribute('data-tick', String(Date.now())); }}, 50);
+                setTimeout(function () {{ location.href = '{target}'; }}, 250);
+              }});
+            </script>
+            <p>Fallback paragraph with short meaningful prose.</p>
+            </body></html>"#
+        )
+    }
+    let final_404 = "<!DOCTYPE html><html><head><title>Missing Final</title></head><body>\
+        <main><article><h1>Missing Final</h1><p>This readable error document has enough prose to pass extraction if stale status metadata were trusted instead of the final navigation response.</p></article></main></body></html>";
+    let final_plain =
+        "plain text final document with readable prose that should never be captured as HTML";
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/nav-404/initial" => Response::html(initial_page("/nav-404/final")),
+        "/nav-404/final" => Response::html(final_404).with_status(404),
+        "/nav-plain/initial" => Response::html(initial_page("/nav-plain/final")),
+        "/nav-plain/final" => Response::new(200)
+            .with_header("Content-Type", "text/plain; charset=utf-8")
+            .with_body(final_plain.as_bytes().to_vec()),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("real-browser-post-load-navigation");
+    let mut case_index = 0usize;
+    for (initial_path, final_path, expected_code, expected_status) in [
+        (
+            "/nav-404/initial",
+            "/nav-404/final",
+            "http_status",
+            Some(404u16),
+        ),
+        (
+            "/nav-plain/initial",
+            "/nav-plain/final",
+            "unsupported_media_type",
+            None,
+        ),
+    ] {
+        for forced in [false, true] {
+            let dest = dir.join(&format!("dest-{case_index}"));
+            case_index += 1;
+            let mut args = vec![
+                "--dir",
+                dest.to_str().unwrap(),
+                "--json",
+                "--delay",
+                "0",
+                "--retries",
+                "0",
+            ];
+            if forced {
+                args.push("--render");
+            }
+            let url = server.url(initial_path);
+            args.push(&url);
+            let run = run_cli(&args, dir.path());
+            assert_eq!(
+                run.code(),
+                1,
+                "path {initial_path} forced {forced}\nstdout:\n{}\nstderr:\n{}",
+                run.stdout,
+                run.stderr
+            );
+            let report = run.json();
+            let entry = &report["entries"][0];
+            assert_eq!(
+                entry["status"], "failed",
+                "path {initial_path} forced {forced}: {entry}"
+            );
+            assert_eq!(
+                entry["bundle"],
+                serde_json::Value::Null,
+                "path {initial_path} forced {forced}: {entry}"
+            );
+            assert_eq!(entry["retained"], false);
+            assert_eq!(entry["warnings"], 0);
+            assert_eq!(
+                entry["error"]["code"], expected_code,
+                "path {initial_path} forced {forced}: {entry}"
+            );
+            match expected_status {
+                Some(status) => assert_eq!(
+                    entry["error"]["http_status"], status,
+                    "path {initial_path} forced {forced}: {entry}"
+                ),
+                None => assert!(
+                    entry["error"].get("http_status").is_none(),
+                    "path {initial_path} forced {forced}: {entry}"
+                ),
+            }
+            assert_eq!(
+                entry["final_url"],
+                server.url(final_path),
+                "path {initial_path} forced {forced}: {entry}"
+            );
+            let bundle_dirs: Vec<_> = fs::read_dir(&dest)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().starts_with("127.0.0.1-"))
+                .collect();
+            assert!(
+                bundle_dirs.is_empty(),
+                "path {initial_path} forced {forced} must leave no bundle"
+            );
+            assert!(
+                server.logs().iter().any(|log| {
+                    log.path == final_path
+                        && log
+                            .user_agent
+                            .as_deref()
+                            .is_some_and(|ua| !ua.starts_with("grubby-hands"))
+                }),
+                "final document must be loaded by the browser for {final_path}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires installed Playwright chromium; run `grubby-hands install-browser chromium` first"]
 fn forced_render_credential_bearing_final_url_fails_credentials_in_url() {
     let server = Server::new(|req| match req.path.as_str() {
         "/cred" => {

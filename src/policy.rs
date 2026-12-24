@@ -271,6 +271,26 @@ fn strip_images_and_markup(line: &str) -> String {
                 continue;
             }
         }
+        // Markdown links: keep only recursively processed visible label text,
+        // never the destination URL or reference label.
+        if bytes[i] == b'['
+            && let Some(close) = find_matching_bracket(&line[i..])
+        {
+            let after = i + close + 1;
+            let link_end = if line[after..].starts_with('(') {
+                find_matching_paren(&line[after..]).map(|end| after + end + 1)
+            } else if line[after..].starts_with('[') {
+                find_matching_bracket(&line[after..]).map(|end| after + end + 1)
+            } else {
+                None
+            };
+            if let Some(link_end) = link_end {
+                let label = &line[i + 1..i + close];
+                out.push_str(&strip_images_and_markup(label));
+                i = link_end;
+                continue;
+            }
+        }
         let ch = line[i..].chars().next().unwrap_or('\0');
         out.push(ch);
         i += ch.len_utf8();
@@ -603,6 +623,53 @@ mod tests {
         assert!(!detect_js_shell(&format!(
             r#"<html><body><div id="root"></div><p>{long}</p></body></html>"#
         )));
+    }
+
+    #[test]
+    fn usable_markdown_ignores_link_destinations_and_linked_images() {
+        // Normal visible link text remains meaningful in every block type.
+        assert!(has_usable_markdown(
+            "A [visible link](https://example.com/path) sentence."
+        ));
+        assert!(has_usable_markdown(
+            "# [Heading link](https://example.com/h)"
+        ));
+        assert!(has_usable_markdown("- [Item link](https://example.com/i)"));
+        assert!(has_usable_markdown(
+            "1. [Ordered link](https://example.com/o)"
+        ));
+        assert!(has_usable_markdown("> [Quote link](https://example.com/q)"));
+        assert!(has_usable_markdown(
+            "| [Cell link](https://example.com/c) | |\n| --- | --- |"
+        ));
+        assert!(has_usable_markdown(
+            "[![alt](img.png) Caption](https://example.com/l)"
+        ));
+        assert!(has_usable_markdown("[Reference text][ref]"));
+        assert!(has_usable_markdown("[![alt](img.png)][ref] Caption"));
+
+        // Empty links and linked images have no visible meaningful text.
+        assert!(!has_usable_markdown("[](https://example.com/only-url)"));
+        assert!(!has_usable_markdown("[ ](https://example.com/only-url)"));
+        assert!(!has_usable_markdown(
+            "[![alt text](image.png)](https://example.com/linked-image)"
+        ));
+        assert!(!has_usable_markdown("[![alt text](image.png)][ref]"));
+        assert!(!has_usable_markdown(
+            "# [![alt](image.png)](https://example.com/heading)"
+        ));
+        assert!(!has_usable_markdown(
+            "- [![alt](image.png)](https://example.com/list)"
+        ));
+        assert!(!has_usable_markdown(
+            "> [![alt](image.png)](https://example.com/quote)"
+        ));
+        assert!(!has_usable_markdown(
+            "| [![alt](image.png)](https://example.com/table) | |\n| --- | --- |"
+        ));
+        assert!(!has_usable_markdown(
+            "[[ ](https://example.com/inner)](https://example.com/outer)"
+        ));
     }
 
     #[test]

@@ -65,38 +65,76 @@ enum Descriptor {
     Density(f64),
 }
 
+fn parse_srcset_descriptor(raw: &str) -> Option<Descriptor> {
+    let mut tokens = raw.split_whitespace();
+    let token = tokens.next()?;
+    if tokens.next().is_some() {
+        return None;
+    }
+    let lower = token.to_ascii_lowercase();
+    if let Some(num) = lower.strip_suffix('w') {
+        match num.parse::<f64>() {
+            Ok(width) if width.is_finite() && width > 0.0 => Some(Descriptor::Width(width)),
+            _ => None,
+        }
+    } else if let Some(num) = lower.strip_suffix('x') {
+        match num.parse::<f64>() {
+            Ok(density) if density.is_finite() && density > 0.0 => {
+                Some(Descriptor::Density(density))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
 fn parse_srcset(input: &str) -> Vec<(String, Descriptor)> {
     let mut out = Vec::new();
-    for part in input.split(',') {
-        let mut tokens = part.split_whitespace();
-        let Some(url) = tokens.next() else {
-            continue;
-        };
-        if url.is_empty() {
+    let bytes = input.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        while pos < bytes.len() && (bytes[pos].is_ascii_whitespace() || bytes[pos] == b',') {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        // A candidate URL runs to ASCII whitespace; commas are preserved inside it
+        // (data URIs and other comma-containing URLs), except trailing commas,
+        // which act as candidate separators with no descriptors.
+        let url_start = pos;
+        while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let mut url = &input[url_start..pos];
+        let trailing_commas = url.bytes().rev().take_while(|b| *b == b',').count();
+        if trailing_commas > 0 {
+            url = &url[..url.len() - trailing_commas];
+            if !url.is_empty() {
+                out.push((url.to_string(), Descriptor::Density(1.0)));
+            }
             continue;
         }
-        let descriptor = match tokens.next() {
-            None => Descriptor::Density(1.0),
-            Some(token) => {
-                let lower = token.to_ascii_lowercase();
-                if let Some(num) = lower.strip_suffix('w') {
-                    match num.parse::<f64>() {
-                        Ok(width) if width.is_finite() && width > 0.0 => Descriptor::Width(width),
-                        _ => continue,
-                    }
-                } else if let Some(num) = lower.strip_suffix('x') {
-                    match num.parse::<f64>() {
-                        Ok(density) if density.is_finite() && density > 0.0 => {
-                            Descriptor::Density(density)
-                        }
-                        _ => continue,
-                    }
-                } else {
-                    continue;
-                }
-            }
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let desc_start = pos;
+        while pos < bytes.len() && bytes[pos] != b',' {
+            pos += 1;
+        }
+        let desc_raw = input[desc_start..pos].trim();
+        let descriptor = if desc_raw.is_empty() {
+            Some(Descriptor::Density(1.0))
+        } else {
+            parse_srcset_descriptor(desc_raw)
         };
-        out.push((url.to_string(), descriptor));
+        if pos < bytes.len() && bytes[pos] == b',' {
+            pos += 1;
+        }
+        if let Some(descriptor) = descriptor {
+            out.push((url.to_string(), descriptor));
+        }
     }
     out
 }
@@ -760,6 +798,51 @@ mod tests {
         assert_eq!(
             select_srcset_candidate("a.png 1x, b.png 640w"),
             Some("b.png".to_string())
+        );
+    }
+
+    #[test]
+    fn srcset_preserves_commas_inside_candidate_urls() {
+        let data_uri = "data:image/png;base64,iVBORw0KGgo=";
+        assert_eq!(
+            select_srcset_candidate(&format!("{data_uri} 1x")),
+            Some(data_uri.to_string())
+        );
+        assert_eq!(
+            select_srcset_candidate(&format!("small.png 1x, {data_uri} 3x, large.png 2x")),
+            Some(data_uri.to_string())
+        );
+        assert_eq!(
+            select_srcset_candidate(
+                "https://cdn.example/img/a,b.png 1024w, https://cdn.example/img/c.png 640w"
+            ),
+            Some("https://cdn.example/img/a,b.png".to_string())
+        );
+        // Trailing commas act as separators and missing descriptors default to 1x.
+        assert_eq!(
+            select_srcset_candidate("a.png 0.5x, b.png,"),
+            Some("b.png".to_string())
+        );
+        assert_eq!(
+            select_srcset_candidate("a.png, b.png"),
+            Some("a.png".to_string())
+        );
+        assert_eq!(
+            select_srcset_candidate("a.png, b.png 2x,"),
+            Some("b.png".to_string())
+        );
+        assert_eq!(
+            select_srcset_candidate("a.png 1x,, b.png 2x"),
+            Some("b.png".to_string())
+        );
+        // Invalid candidates and extra descriptors are ignored.
+        assert_eq!(
+            select_srcset_candidate("bad.png 0w, bad2.png nope, good.png 1x"),
+            Some("good.png".to_string())
+        );
+        assert_eq!(
+            select_srcset_candidate("bad.png 1x 2x, good.png 1x"),
+            Some("good.png".to_string())
         );
     }
 

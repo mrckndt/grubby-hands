@@ -100,11 +100,12 @@ fn host_segment(url: &Url) -> String {
     let mut sanitized = String::with_capacity(raw.len());
     let mut last_dash = false;
     for ch in raw.chars() {
-        let keep = ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '.' || ch == '-';
-        if keep {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '.' {
             sanitized.push(ch);
-            last_dash = ch == '-';
+            last_dash = false;
         } else if !last_dash {
+            // Runs of hyphens, including pre-existing ones and punycode separators,
+            // collapse with characters replaced by hyphens.
             sanitized.push('-');
             last_dash = true;
         }
@@ -466,7 +467,9 @@ mod tests {
             ("https://example.com/docs/a%2Fb", "example.com-a-b-"),
             ("http://Example.COM:8080/x", "example.com-8080-x-"),
             ("http://[2001:db8::1]/x", "2001-db8-1-x-"),
-            ("https://bücher.example/Über", "xn--bcher-kva.example-ber-"),
+            ("https://bücher.example/Über", "xn-bcher-kva.example-ber-"),
+            ("https://a--b.example/x", "a-b.example-x-"),
+            ("https://a---b--c.example/x", "a-b-c.example-x-"),
             ("https://example.com/%E2%9C%93", "example.com-index-"),
         ];
         for (url, prefix) in cases {

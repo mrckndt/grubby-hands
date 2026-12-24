@@ -339,6 +339,65 @@ fn image_media_type_acceptance_extension_precedence_and_redirects() {
 }
 
 #[test]
+fn data_uri_srcset_candidate_is_saved_and_recorded() {
+    let png_data = b"\x89PNG\r\n\x1a\ndata-srcset-png".to_vec();
+    let png_uri = format!("data:image/png;base64,{}", b64(&png_data));
+    let html = article_with_images(&format!(r#"<img srcset="{png_uri} 1x" alt="data srcset">"#));
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/page" => Response::html(html.clone()),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("images-data-srcset");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/page"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "complete", "{entry}");
+    assert_eq!(entry["warnings"], 0);
+    let bundle = dest.join(entry["bundle"].as_str().unwrap());
+    let metadata = read_json(&bundle.join("metadata.json"));
+    assert_eq!(metadata["status"], "complete");
+    let assets = metadata["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 1, "{assets:#?}");
+    let expected_id = format!(
+        "data:image/png;sha256:{}",
+        &sha256_hex(png_uri.as_bytes())[..16]
+    );
+    assert_eq!(assets[0]["url"], expected_id);
+    assert_eq!(assets[0]["media_type"], "image/png");
+    assert_eq!(assets[0]["bytes"], png_data.len() as u64);
+    assert_eq!(assets[0]["sha256"], sha256_hex(&png_data));
+    let rel = assets[0]["path"].as_str().unwrap();
+    assert!(rel.starts_with("assets/image-"), "{rel}");
+    assert!(rel.ends_with(".png"), "{rel}");
+    assert_eq!(fs::read(bundle.join(rel)).unwrap(), png_data);
+    let parsed = parse_index_md(&fs::read_to_string(bundle.join("index.md")).unwrap());
+    assert!(parsed.body.contains(rel), "{}", parsed.body);
+    assert!(!parsed.body.contains(&png_uri), "data payload leaked");
+    assert!(metadata["warnings"].as_array().unwrap().is_empty());
+}
+
+#[test]
 fn data_uris_blob_and_credentialed_sources_are_bounded_and_classified() {
     let png_data = b"data-png-bytes".to_vec();
     let png_uri = format!("data:image/png;base64,{}", b64(&png_data));

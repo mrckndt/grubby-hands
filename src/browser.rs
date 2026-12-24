@@ -2,12 +2,15 @@
 
 mod api;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use playwright_rs::protocol::ResponseObject;
+use playwright_rs::server::channel_owner::ChannelOwner as _;
 use playwright_rs::{
     Browser, BrowserContext, BrowserType, Error as PlaywrightError, GotoOptions, Playwright,
-    WaitUntil,
+    Request, WaitUntil,
 };
 use tokio::sync::Mutex;
 use url::Url;
@@ -148,6 +151,86 @@ fn capture_failed(stage: &str, err: PlaywrightError) -> BrowserError {
     BrowserError::CaptureFailed(format!("{stage}: {err}"))
 }
 
+/// Metadata for one main-frame document response observed during capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NavigationResponse {
+    url: String,
+    status: u16,
+    content_type: Option<String>,
+}
+
+fn content_type_from_header_map(headers: &HashMap<String, String>) -> Option<String> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.clone())
+}
+
+fn content_type_from_response_initializer(response: &ResponseObject) -> Option<String> {
+    let headers = response.initializer().get("headers")?;
+    if let Some(entries) = headers.as_array() {
+        return entries.iter().find_map(|header| {
+            let name = header.get("name")?.as_str()?;
+            if name.eq_ignore_ascii_case("content-type") {
+                header.get("value")?.as_str().map(str::to_string)
+            } else {
+                None
+            }
+        });
+    }
+    if let Some(map) = headers.as_object() {
+        return map.iter().find_map(|(name, value)| {
+            if name.eq_ignore_ascii_case("content-type") {
+                value.as_str().map(str::to_string)
+            } else {
+                None
+            }
+        });
+    }
+    None
+}
+
+fn is_main_frame_navigation_response(response: &ResponseObject) -> bool {
+    let Some(request) = response
+        .parent()
+        .and_then(|parent| parent.as_any().downcast_ref::<Request>().cloned())
+    else {
+        return false;
+    };
+    request.is_navigation_request()
+        && request
+            .frame()
+            .is_none_or(|frame| frame.parent_frame().is_none())
+}
+
+fn navigation_response_snapshot(response: &ResponseObject) -> Option<NavigationResponse> {
+    if !is_main_frame_navigation_response(response) {
+        return None;
+    }
+    Some(NavigationResponse {
+        url: response.url().to_string(),
+        status: response.status(),
+        content_type: content_type_from_response_initializer(response),
+    })
+}
+
+fn urls_match_ignoring_fragment(left: &str, right: &str) -> bool {
+    let left = left.split_once('#').map_or(left, |(base, _)| base);
+    let right = right.split_once('#').map_or(right, |(base, _)| base);
+    left == right
+}
+
+/// Select the navigation response that produced the page's current document.
+fn select_final_navigation_response<'a>(
+    responses: &'a [NavigationResponse],
+    page_url: &str,
+) -> Option<&'a NavigationResponse> {
+    responses
+        .iter()
+        .rev()
+        .find(|response| urls_match_ignoring_fragment(&response.url, page_url))
+}
+
 async fn capture_in_context(
     context: &BrowserContext,
     url: &Url,
@@ -157,6 +240,25 @@ async fn capture_in_context(
         .new_page()
         .await
         .map_err(|err| capture_failed("create page", err))?;
+
+    // Track main-frame document responses across the initial navigation and any
+    // post-load navigations that complete during the settle period.
+    let tracked_responses: Arc<StdMutex<Vec<NavigationResponse>>> =
+        Arc::new(StdMutex::new(Vec::new()));
+    let handler_responses = Arc::clone(&tracked_responses);
+    page.on_response(move |response| {
+        if let Some(snapshot) = navigation_response_snapshot(&response) {
+            let mut guard = match handler_responses.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.push(snapshot);
+        }
+        async move { Ok::<(), PlaywrightError>(()) }
+    })
+    .await
+    .map_err(|err| capture_failed("subscribe to navigation responses", err))?;
+
     let goto_result = page
         .goto(
             url.as_str(),
@@ -165,10 +267,23 @@ async fn capture_in_context(
                 .wait_until(WaitUntil::Load),
         )
         .await;
-    let response = match goto_result {
+    let goto_response = match goto_result {
         Ok(response) => response,
         Err(err) => return Err(capture_failed("navigation through load failed", err)),
     };
+    if let Some(response) = &goto_response {
+        let mut guard = match tracked_responses.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.is_empty() {
+            guard.push(NavigationResponse {
+                url: response.url().to_string(),
+                status: response.status(),
+                content_type: content_type_from_header_map(response.headers()),
+            });
+        }
+    }
 
     // After load: wait for network idle and DOM stability up to the fixed settle bound.
     let deadline = Instant::now() + SETTLE_BOUND;
@@ -212,18 +327,18 @@ async fn capture_in_context(
         }
     }
 
-    let final_url = page.url();
-    let http_status = response.as_ref().map(|resp| resp.status());
-    let content_type = match response.as_ref() {
-        Some(resp) => match resp.headers_array().await {
-            Ok(headers) => headers
-                .into_iter()
-                .find(|header| header.name.eq_ignore_ascii_case("content-type"))
-                .map(|header| header.value),
-            Err(_) => None,
-        },
-        None => None,
+    let page_url = page.url();
+    let responses = match tracked_responses.lock() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
     };
+    let final_response = select_final_navigation_response(&responses, &page_url);
+    let final_url = final_response
+        .map(|response| response.url.clone())
+        .filter(|response_url| !response_url.is_empty())
+        .unwrap_or(page_url);
+    let http_status = final_response.map(|response| response.status);
+    let content_type = final_response.and_then(|response| response.content_type.clone());
     Ok(BrowserCaptureData {
         final_url,
         http_status,
@@ -329,6 +444,64 @@ mod tests {
     fn backend_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<PlaywrightBackend>();
+    }
+
+    #[test]
+    fn final_navigation_response_selection_matches_current_document() {
+        let responses = vec![
+            NavigationResponse {
+                url: "https://example.com/initial".to_string(),
+                status: 200,
+                content_type: Some("text/html".to_string()),
+            },
+            NavigationResponse {
+                url: "https://example.com/final".to_string(),
+                status: 404,
+                content_type: Some("text/html".to_string()),
+            },
+        ];
+        let selected =
+            select_final_navigation_response(&responses, "https://example.com/final").unwrap();
+        assert_eq!(selected.status, 404);
+        // Fragments do not change the document response.
+        let selected =
+            select_final_navigation_response(&responses, "https://example.com/final#section")
+                .unwrap();
+        assert_eq!(selected.url, "https://example.com/final");
+        // A later response for the same document wins.
+        let repeated = vec![
+            NavigationResponse {
+                url: "https://example.com/page".to_string(),
+                status: 200,
+                content_type: Some("text/html".to_string()),
+            },
+            NavigationResponse {
+                url: "https://example.com/page".to_string(),
+                status: 503,
+                content_type: None,
+            },
+        ];
+        assert_eq!(
+            select_final_navigation_response(&repeated, "https://example.com/page")
+                .unwrap()
+                .status,
+            503
+        );
+        // Non-response navigations (for example about:blank) have no matching response.
+        assert!(select_final_navigation_response(&responses, "about:blank").is_none());
+        assert!(urls_match_ignoring_fragment(
+            "http://127.0.0.1/a#one",
+            "http://127.0.0.1/a#two"
+        ));
+        assert!(!urls_match_ignoring_fragment(
+            "http://127.0.0.1/a",
+            "http://127.0.0.1/b"
+        ));
+        let headers = HashMap::from([("Content-Type".to_string(), "text/plain".to_string())]);
+        assert_eq!(
+            content_type_from_header_map(&headers).as_deref(),
+            Some("text/plain")
+        );
     }
 
     #[tokio::test]

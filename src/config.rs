@@ -201,11 +201,20 @@ pub(crate) fn validate_config(
     if config.timeout > MAX_CONFIG_DURATION {
         return Err(invalid("timeout must not exceed 365 days"));
     }
+    if config.user_agent.is_empty() {
+        return Err(invalid("user agent must not be empty"));
+    }
+    if let Err(err) = reqwest::header::HeaderValue::from_str(&config.user_agent) {
+        return Err(invalid(format!(
+            "user agent must be a valid HTTP header value: {err}"
+        )));
+    }
     let mut validated = Vec::with_capacity(urls.len());
     let mut seen = std::collections::HashSet::new();
     for raw in urls {
+        // Never echo caller-supplied URLs: they may contain embedded credentials.
         let parsed = naming::parse_http_url(raw)
-            .map_err(|reason| invalid(format!("invalid URL {raw:?}: {reason}")))?;
+            .map_err(|reason| invalid(format!("invalid URL: {reason}")))?;
         let normalized = naming::normalized_url_string(&parsed);
         if !seen.insert(normalized.clone()) {
             continue;
@@ -309,6 +318,24 @@ mod tests {
                 .code,
             ConfigErrorCode::InvalidInput
         );
+        for bad_agent in ["bad\nagent", "bad\ragent", "bad\u{7f}agent", "", "агент"] {
+            let invalid_agent = cfg.clone().with_user_agent(bad_agent);
+            let err = validate_config(&["https://example.com".into()], &invalid_agent).unwrap_err();
+            assert_eq!(
+                err.code,
+                ConfigErrorCode::InvalidInput,
+                "agent {bad_agent:?}"
+            );
+            assert!(
+                err.message.to_ascii_lowercase().contains("user agent"),
+                "agent {bad_agent:?}: {}",
+                err.message
+            );
+        }
+        let valid_agent = cfg
+            .clone()
+            .with_user_agent("Custom Agent/1.0 (+contact@example.test)");
+        assert!(validate_config(&["https://example.com".into()], &valid_agent).is_ok());
         let max_duration = cfg
             .clone()
             .with_delay(MAX_CONFIG_DURATION)
@@ -352,6 +379,12 @@ mod tests {
             let err = validate_config(&[bad.to_string()], &cfg).unwrap_err();
             assert_eq!(err.code, ConfigErrorCode::InvalidInput, "for {bad:?}");
         }
+        let err = validate_config(&["https://user:pass@example.com/".into()], &cfg).unwrap_err();
+        assert!(
+            !err.message.contains("pass"),
+            "credential-bearing URL echoed in config error: {}",
+            err.message
+        );
         assert!(validate_config(&["http://example.com".into()], &cfg).is_ok());
         assert!(validate_config(&["https://example.com:8443/x".into()], &cfg).is_ok());
     }

@@ -223,6 +223,94 @@ fn preflight_usage_errors_exit_2_without_network_or_filesystem_effects() {
 }
 
 #[test]
+fn invalid_user_agent_is_rejected_as_preflight_config_error() {
+    let server = Server::new(|_| Response::html(valid_page()));
+    let dir = TestDir::new("invalid-user-agent");
+    let dest = dir.join("dest");
+    let dest_str = dest.to_str().unwrap();
+    let url = server.url("/ok");
+    let agents = ["bad\nagent", "bad\ragent", "bad\u{7f}agent", "", "агент"];
+    for agent in agents {
+        let run = run_cli(
+            &["--dir", dest_str, "--json", "--user-agent", agent, &url],
+            dir.path(),
+        );
+        assert_eq!(
+            run.code(),
+            2,
+            "agent {agent:?}\nstdout:\n{}\nstderr:\n{}",
+            run.stdout,
+            run.stderr
+        );
+        assert!(
+            run.stdout.is_empty(),
+            "preflight config error must emit no JSON for {agent:?}: {}",
+            run.stdout
+        );
+        assert!(
+            run.stderr.to_ascii_lowercase().contains("user agent"),
+            "stderr should explain the user-agent error for {agent:?}: {}",
+            run.stderr
+        );
+        assert!(
+            !dest.exists(),
+            "preflight config errors must not create the destination"
+        );
+        assert!(
+            server.logs().is_empty(),
+            "preflight config errors must make no requests"
+        );
+    }
+}
+
+#[test]
+fn credential_bearing_input_urls_are_not_echoed_in_config_errors() {
+    let server = Server::new(|_| Response::html(valid_page()));
+    let dir = TestDir::new("credential-redaction");
+    let dest = dir.join("dest");
+    let dest_str = dest.to_str().unwrap();
+    let port = server.port();
+    let cases = [
+        format!("http://alice-s3cr3t:pass-s3cr3t@127.0.0.1:{port}/x"),
+        "http://alice-s3cr3t:pass-s3cr3t@127.0.0.1:notaport/x".to_string(),
+        "http://alice-s3cr3t:pass-s3cr3t@".to_string(),
+        "https://alice-s3cr3t:pass-s3cr3t@[::1/x".to_string(),
+    ];
+    for bad in cases {
+        let run = run_cli(&["--dir", dest_str, "--json", &bad], dir.path());
+        assert_eq!(
+            run.code(),
+            2,
+            "url {bad:?}\nstdout:\n{}\nstderr:\n{}",
+            run.stdout,
+            run.stderr
+        );
+        assert!(
+            run.stdout.is_empty(),
+            "preflight config error must emit no JSON for {bad:?}: {}",
+            run.stdout
+        );
+        assert!(
+            !run.stderr.is_empty(),
+            "preflight config error should explain itself for {bad:?}"
+        );
+        assert!(
+            !run.stderr.contains("s3cr3t"),
+            "credential secret leaked into stderr for {bad:?}: {}",
+            run.stderr
+        );
+        assert!(
+            !dest.exists(),
+            "preflight config errors must not create the destination"
+        );
+    }
+    assert!(
+        server.logs().is_empty(),
+        "preflight config errors must make no requests"
+    );
+}
+
+#[test]
 fn destination_unusable_and_lock_failed_are_run_level_errors() {
     let server = Server::new(|_| Response::html(valid_page()));
     let dir = TestDir::new("dest-errors");
