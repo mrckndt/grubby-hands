@@ -175,24 +175,24 @@ pub(crate) fn write_manifest_atomic(
 ) -> Result<(), String> {
     let bytes = report_json(report)?;
     let final_path = destination.join(MANIFEST_FILE);
-    let mut temp_path = None;
-    let mut file = None;
     let mut last_error = String::new();
-    for _ in 0..8 {
+    let mut attempts = 0;
+    let (temp_path, mut file) = loop {
+        if attempts == 8 {
+            return Err(format!(
+                "failed to create a unique manifest temp file: {last_error}"
+            ));
+        }
+        attempts += 1;
         let candidate = destination.join(manifest_temp_name(&nonce16()));
         match OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&candidate)
         {
-            Ok(opened) => {
-                temp_path = Some(candidate);
-                file = Some(opened);
-                break;
-            }
+            Ok(file) => break (candidate, file),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 last_error = err.to_string();
-                continue;
             }
             Err(err) => {
                 return Err(format!(
@@ -201,14 +201,6 @@ pub(crate) fn write_manifest_atomic(
                 ));
             }
         }
-    }
-    let Some(temp_path) = temp_path else {
-        return Err(format!(
-            "failed to create a unique manifest temp file: {last_error}"
-        ));
-    };
-    let Some(mut file) = file else {
-        return Err("failed to open manifest temp file".to_string());
     };
     let write_result = (|| -> std::io::Result<()> {
         file.write_all(bytes.as_bytes())?;

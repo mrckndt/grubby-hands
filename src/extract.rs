@@ -190,11 +190,15 @@ fn style_declares_hidden(style: &str) -> bool {
     false
 }
 
+fn is_non_content_tag(tag: &str) -> bool {
+    matches!(tag, "script" | "style" | "noscript" | "template")
+}
+
 fn is_full_cleanup_target(node: &Handle) -> bool {
     let Some(tag) = dom::element_name(node) else {
         return false;
     };
-    if matches!(tag.as_str(), "script" | "style" | "noscript" | "template") {
+    if is_non_content_tag(&tag) {
         return true;
     }
     if get_attr(node, "hidden").is_some() {
@@ -206,15 +210,10 @@ fn is_full_cleanup_target(node: &Handle) -> bool {
 }
 
 fn is_main_cleanup_target(node: &Handle) -> bool {
-    if dom::element_name(node)
-        .is_some_and(|tag| matches!(tag.as_str(), "script" | "style" | "noscript" | "template"))
-    {
-        return true;
-    }
     let Some(tag) = dom::element_name(node) else {
         return false;
     };
-    if matches!(tag.as_str(), "nav" | "aside" | "footer" | "dialog") {
+    if is_non_content_tag(&tag) || matches!(tag.as_str(), "nav" | "aside" | "footer" | "dialog") {
         return true;
     }
     if let Some(role) = get_attr(node, "role")
@@ -333,22 +332,40 @@ fn extraction_fallback_warning() -> Warning {
     )
 }
 
+fn full_body_extraction(
+    html: &str,
+    base_url: &Url,
+    metadata: PageMetadata,
+    mode: ExtractionMode,
+) -> ExtractedContent {
+    let cleaned_html = clean_html(html, base_url, true);
+    let markdown = markdown::html_to_markdown(&cleaned_html);
+    let usable = policy::has_usable_markdown(&markdown);
+    let warnings = match mode {
+        ExtractionMode::FallbackFull => vec![extraction_fallback_warning()],
+        ExtractionMode::Main | ExtractionMode::Full => Vec::new(),
+    };
+    ExtractedContent {
+        mode,
+        cleaned_html,
+        base_url: base_url.clone(),
+        metadata,
+        warnings,
+        usable,
+    }
+}
+
 /// Extract main content (or whole body) from decoded HTML.
 pub(crate) fn extract_content(html: &str, final_url: &Url, full: bool) -> ExtractedContent {
     let base_url = document_base_url(html, final_url);
 
     if full {
-        let cleaned_html = clean_html(html, &base_url, true);
-        let markdown = markdown::html_to_markdown(&cleaned_html);
-        let usable = policy::has_usable_markdown(&markdown);
-        return ExtractedContent {
-            mode: ExtractionMode::Full,
-            cleaned_html,
-            base_url,
-            metadata: metadata_only(html, final_url),
-            warnings: Vec::new(),
-            usable,
-        };
+        return full_body_extraction(
+            html,
+            &base_url,
+            metadata_only(html, final_url),
+            ExtractionMode::Full,
+        );
     }
 
     let readability_config = Config {
@@ -386,30 +403,15 @@ pub(crate) fn extract_content(html: &str, final_url: &Url, full: bool) -> Extrac
                 usable: true,
             };
         }
-        let fallback_cleaned = clean_html(html, &base_url, true);
-        let fallback_md = markdown::html_to_markdown(&fallback_cleaned);
-        let usable = policy::has_usable_markdown(&fallback_md);
-        return ExtractedContent {
-            mode: ExtractionMode::FallbackFull,
-            cleaned_html: fallback_cleaned,
-            base_url,
-            warnings: vec![extraction_fallback_warning()],
-            metadata,
-            usable,
-        };
+        return full_body_extraction(html, &base_url, metadata, ExtractionMode::FallbackFull);
     }
 
-    let fallback_cleaned = clean_html(html, &base_url, true);
-    let fallback_md = markdown::html_to_markdown(&fallback_cleaned);
-    let usable = policy::has_usable_markdown(&fallback_md);
-    ExtractedContent {
-        mode: ExtractionMode::FallbackFull,
-        cleaned_html: fallback_cleaned,
-        base_url,
-        warnings: vec![extraction_fallback_warning()],
-        metadata: metadata_only(html, final_url),
-        usable,
-    }
+    full_body_extraction(
+        html,
+        &base_url,
+        metadata_only(html, final_url),
+        ExtractionMode::FallbackFull,
+    )
 }
 
 #[cfg(test)]

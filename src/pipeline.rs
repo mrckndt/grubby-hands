@@ -12,12 +12,12 @@ use url::Url;
 
 use crate::assets::process_images;
 use crate::bundle::{
-    TargetState, create_staging, inspect_target, lock_destination_blocking, replace_staged_bundle,
-    write_staging_bundle,
+    ReplaceOutcome, TargetState, create_staging, inspect_target, lock_destination_blocking,
+    replace_staged_bundle, write_staging_bundle,
 };
 #[cfg(feature = "browser")]
 use crate::config::BrowserEngine;
-use crate::config::{CaptureConfig, ValidUrl, validate_config};
+use crate::config::{CaptureConfig, ValidUrl, unsupported_render_mode_error, validate_config};
 use crate::error::{
     CaptureError, EntryError, EntryErrorCode, EntryStatus, RunErrorCode, Warning, WarningCode,
 };
@@ -65,20 +65,36 @@ fn run_err(
     }
 }
 
+fn run_failure_with_finalized(
+    display: &str,
+    started_at: &str,
+    code: RunErrorCode,
+    message: String,
+    finalized: Vec<CaptureEntry>,
+) -> CaptureError {
+    let partial = if finalized.is_empty() {
+        None
+    } else {
+        Some(partial_report(
+            display,
+            started_at,
+            &now_rfc3339(),
+            code,
+            &message,
+            finalized,
+        ))
+    };
+    run_err(code, message, partial)
+}
+
 /// Execute a validated capture run.
 pub(crate) async fn run_capture(
     urls: &[String],
     config: &CaptureConfig,
 ) -> Result<CaptureReport, CaptureError> {
     let validated = validate_config(urls, config).map_err(CaptureError::Config)?;
-    let plan = policy::resolve_render_plan(config.render_mode, cfg!(feature = "browser")).map_err(
-        |()| {
-            CaptureError::Config(crate::error::ConfigError::new(
-                crate::error::ConfigErrorCode::UnsupportedRenderMode,
-                "forced browser rendering is unavailable in this HTTP-only build",
-            ))
-        },
-    )?;
+    let plan = policy::resolve_render_plan(config.render_mode, cfg!(feature = "browser"))
+        .map_err(|()| CaptureError::Config(unsupported_render_mode_error()))?;
     let started_at = now_rfc3339();
 
     let http = HttpClient::new(config)
@@ -168,37 +184,25 @@ pub(crate) async fn run_capture(
 
     if let Some((code, message)) = run_failure {
         let finalized: Vec<CaptureEntry> = entries.into_iter().flatten().collect();
-        let partial = if finalized.is_empty() {
-            None
-        } else {
-            Some(partial_report(
-                &display,
-                &started_at,
-                &now_rfc3339(),
-                code,
-                &message,
-                finalized,
-            ))
-        };
-        return Err(run_err(code, message, partial));
+        return Err(run_failure_with_finalized(
+            &display,
+            &started_at,
+            code,
+            message,
+            finalized,
+        ));
     }
 
     let finalized: Vec<CaptureEntry> = entries.into_iter().flatten().collect();
     if finalized.len() != validated.urls.len() {
         let message = "internal error: missing per-URL outcomes".to_string();
-        let partial = if finalized.is_empty() {
-            None
-        } else {
-            Some(partial_report(
-                &display,
-                &started_at,
-                &now_rfc3339(),
-                RunErrorCode::InternalError,
-                &message,
-                finalized,
-            ))
-        };
-        return Err(run_err(RunErrorCode::InternalError, message, partial));
+        return Err(run_failure_with_finalized(
+            &display,
+            &started_at,
+            RunErrorCode::InternalError,
+            message,
+            finalized,
+        ));
     }
 
     let finished_at = now_rfc3339();
@@ -215,38 +219,23 @@ pub(crate) async fn run_capture(
     let write_result =
         tokio::task::spawn_blocking(move || write_manifest_atomic(&write_dest, &report_for_write))
             .await;
-    match write_result {
-        Ok(Ok(())) => Ok(report),
-        Ok(Err(message)) => {
-            let entry_list = report.entries.clone();
-            let partial = partial_report(
-                &display,
-                &started_at,
-                &now_rfc3339(),
-                RunErrorCode::ManifestWriteFailed,
-                &message,
-                entry_list,
-            );
-            Err(run_err(
-                RunErrorCode::ManifestWriteFailed,
-                message,
-                Some(partial),
-            ))
-        }
-        Err(join_err) => {
-            let message = format!("manifest write task failed: {join_err}");
-            let entry_list = report.entries.clone();
-            let partial = partial_report(
-                &display,
-                &started_at,
-                &now_rfc3339(),
-                RunErrorCode::InternalError,
-                &message,
-                entry_list,
-            );
-            Err(run_err(RunErrorCode::InternalError, message, Some(partial)))
-        }
-    }
+    let (code, message) = match write_result {
+        Ok(Ok(())) => return Ok(report),
+        Ok(Err(message)) => (RunErrorCode::ManifestWriteFailed, message),
+        Err(join_err) => (
+            RunErrorCode::InternalError,
+            format!("manifest write task failed: {join_err}"),
+        ),
+    };
+    let partial = partial_report(
+        &display,
+        &started_at,
+        &now_rfc3339(),
+        code,
+        &message,
+        report.entries.clone(),
+    );
+    Err(run_err(code, message, Some(partial)))
 }
 
 async fn process_url(ctx: &RunContext, url: &ValidUrl, bundle_name: &str) -> CaptureEntry {
@@ -416,14 +405,14 @@ async fn build_bundle(ctx: &RunContext, spec: BundleSpec<'_>) -> CaptureEntry {
     }
 
     match replace_staged_bundle(&ctx.destination, bundle_name, &staging, &source.normalized) {
-        crate::bundle::ReplaceOutcome::Committed => CaptureEntry::bundled(
+        ReplaceOutcome::Committed => CaptureEntry::bundled(
             source.original.clone(),
             final_url,
             status,
             bundle_name.to_string(),
             metadata.warnings.len() as u32,
         ),
-        crate::bundle::ReplaceOutcome::Collision => CaptureEntry::failed(
+        ReplaceOutcome::Collision => CaptureEntry::failed(
             source.original.clone(),
             Some(final_url),
             EntryError::new(
@@ -431,7 +420,7 @@ async fn build_bundle(ctx: &RunContext, spec: BundleSpec<'_>) -> CaptureEntry {
                 "target bundle path became foreign before replacement",
             ),
         ),
-        crate::bundle::ReplaceOutcome::Failed(message) => final_failure_entry(
+        ReplaceOutcome::Failed(message) => final_failure_entry(
             ctx,
             source,
             bundle_name,
@@ -457,7 +446,7 @@ async fn build_http_bundle_with_extracted(
     extracted: ExtractedContent,
     extra_warnings: Vec<Warning>,
 ) -> CaptureEntry {
-    let final_url = naming::normalized_final_url(&page.final_url);
+    let final_url = naming::normalized_url_string(&page.final_url);
     build_bundle(
         ctx,
         BundleSpec {
@@ -474,41 +463,16 @@ async fn build_http_bundle_with_extracted(
     .await
 }
 
-async fn process_http_only(ctx: &RunContext, url: &ValidUrl, bundle_name: &str) -> CaptureEntry {
-    let page = match fetch_http(ctx, url, bundle_name).await {
-        Ok(page) => page,
-        Err(entry) => return entry,
-    };
-    let final_url = naming::normalized_final_url(&page.final_url);
-    let decoded = decode_html(&page.body, page.content_type.as_deref());
-    let shell = policy::detect_js_shell(&decoded);
-    let extracted = extract_content(&decoded, &page.final_url, ctx.full);
-    if shell {
-        if !extracted.usable {
-            return final_failure_entry(
-                ctx,
-                url,
-                bundle_name,
-                Some(final_url),
-                EntryError::new(
-                    EntryErrorCode::RenderRequired,
-                    "page looks like a JavaScript shell, rendering is disabled, and the HTTP HTML did not yield usable Markdown",
-                ),
-            );
-        }
-        return build_http_bundle_with_extracted(
-            ctx,
-            url,
-            bundle_name,
-            page,
-            extracted,
-            vec![Warning::new(
-                WarningCode::RenderSkipped,
-                "page looks like a JavaScript shell, but rendering is disabled; kept Markdown from the HTTP HTML",
-            )],
-        )
-        .await;
-    }
+async fn build_http_page(
+    ctx: &RunContext,
+    url: &ValidUrl,
+    bundle_name: &str,
+    page: PageResponse,
+    decoded: &str,
+    extra_warnings: Vec<Warning>,
+) -> CaptureEntry {
+    let final_url = naming::normalized_url_string(&page.final_url);
+    let extracted = extract_content(decoded, &page.final_url, ctx.full);
     if !extracted.usable {
         return final_failure_entry(
             ctx,
@@ -521,7 +485,45 @@ async fn process_http_only(ctx: &RunContext, url: &ValidUrl, bundle_name: &str) 
             ),
         );
     }
-    build_http_bundle_with_extracted(ctx, url, bundle_name, page, extracted, Vec::new()).await
+    build_http_bundle_with_extracted(ctx, url, bundle_name, page, extracted, extra_warnings).await
+}
+
+async fn process_http_only(ctx: &RunContext, url: &ValidUrl, bundle_name: &str) -> CaptureEntry {
+    let page = match fetch_http(ctx, url, bundle_name).await {
+        Ok(page) => page,
+        Err(entry) => return entry,
+    };
+    let decoded = decode_html(&page.body, page.content_type.as_deref());
+    let shell = policy::detect_js_shell(&decoded);
+    if !shell {
+        return build_http_page(ctx, url, bundle_name, page, &decoded, Vec::new()).await;
+    }
+    let final_url = naming::normalized_url_string(&page.final_url);
+    let extracted = extract_content(&decoded, &page.final_url, ctx.full);
+    if !extracted.usable {
+        return final_failure_entry(
+            ctx,
+            url,
+            bundle_name,
+            Some(final_url),
+            EntryError::new(
+                EntryErrorCode::RenderRequired,
+                "page looks like a JavaScript shell, rendering is disabled, and the HTTP HTML did not yield usable Markdown",
+            ),
+        );
+    }
+    build_http_bundle_with_extracted(
+        ctx,
+        url,
+        bundle_name,
+        page,
+        extracted,
+        vec![Warning::new(
+            WarningCode::RenderSkipped,
+            "page looks like a JavaScript shell, but rendering is disabled; kept Markdown from the HTTP HTML",
+        )],
+    )
+    .await
 }
 
 #[cfg(feature = "browser")]
@@ -567,7 +569,7 @@ fn validate_browser_data(
             ));
         }
     };
-    let validated = match naming::validate_final_url(parsed) {
+    let validated = match naming::validate_http_url(parsed) {
         Ok(url) => url,
         Err(naming::UrlReject::NotHttp) => {
             return Err((
@@ -684,29 +686,7 @@ async fn process_auto(ctx: &RunContext, url: &ValidUrl, bundle_name: &str) -> Ca
     let decoded = decode_html(&page.body, page.content_type.as_deref());
     let shell = policy::detect_js_shell(&decoded);
     if !shell {
-        let final_url = naming::normalized_final_url(&page.final_url);
-        let extracted = extract_content(&decoded, &page.final_url, ctx.full);
-        if !extracted.usable {
-            return final_failure_entry(
-                ctx,
-                url,
-                bundle_name,
-                Some(final_url),
-                EntryError::new(
-                    EntryErrorCode::NoUsableContent,
-                    "extraction produced no usable Markdown content",
-                ),
-            );
-        }
-        return build_http_bundle_with_extracted(
-            ctx,
-            url,
-            bundle_name,
-            page,
-            extracted,
-            Vec::new(),
-        )
-        .await;
+        return build_http_page(ctx, url, bundle_name, page, &decoded, Vec::new()).await;
     }
 
     match ctx
@@ -720,7 +700,7 @@ async fn process_auto(ctx: &RunContext, url: &ValidUrl, bundle_name: &str) -> Ca
         },
         Err(browser_error) => {
             let error = browser_error_entry(ctx.engine, &browser_error);
-            let http_final_url = naming::normalized_final_url(&page.final_url);
+            let http_final_url = naming::normalized_url_string(&page.final_url);
             let extracted = extract_content(&decoded, &page.final_url, ctx.full);
             if extracted.usable {
                 let warning = Warning::new(

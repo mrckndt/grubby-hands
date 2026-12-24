@@ -398,6 +398,21 @@ impl Drop for TestDir {
     }
 }
 
+pub fn shell_usable_html() -> String {
+    "<!DOCTYPE html><html><head><title>Shell With Fallback</title></head><body>\
+     <div id=\"root\"></div><script src=\"/app.js\"></script>\
+     <p>Fallback paragraph with short meaningful prose.</p>\
+     </body></html>"
+        .to_string()
+}
+
+pub fn shell_unusable_html() -> String {
+    "<!DOCTYPE html><html><head><title>Shell Only</title></head><body>\
+     <div id=\"root\"></div><script src=\"/app.js\"></script>\
+     </body></html>"
+        .to_string()
+}
+
 pub fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_grubby-hands")
 }

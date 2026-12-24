@@ -52,7 +52,8 @@ pub(crate) fn parse_http_url(input: &str) -> Result<Url, UrlReject> {
     validate_http_url(url)
 }
 
-fn validate_http_url(url: Url) -> Result<Url, UrlReject> {
+/// Parse and validate a redirect, browser-final, or asset URL.
+pub(crate) fn validate_http_url(url: Url) -> Result<Url, UrlReject> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(UrlReject::NotHttp);
     }
@@ -65,11 +66,6 @@ fn validate_http_url(url: Url) -> Result<Url, UrlReject> {
     Ok(url)
 }
 
-/// Parse a redirect or browser-final URL, distinguishing non-HTTP from credentials.
-pub(crate) fn validate_final_url(url: Url) -> Result<Url, UrlReject> {
-    validate_http_url(url)
-}
-
 /// Normalized identity string: WHATWG serialization with the fragment removed.
 pub(crate) fn normalized_url_string(url: &Url) -> String {
     let mut cloned = url.clone();
@@ -77,12 +73,8 @@ pub(crate) fn normalized_url_string(url: &Url) -> String {
     cloned.as_str().to_string()
 }
 
-/// Normalize a final URL for output (fragment removed).
-pub(crate) fn normalized_final_url(url: &Url) -> String {
-    normalized_url_string(url)
-}
-
-fn sha256_hex_bytes(bytes: &[u8]) -> String {
+/// Full lowercase 64-character SHA-256 hex digest.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);
     for byte in digest {
@@ -92,14 +84,9 @@ fn sha256_hex_bytes(bytes: &[u8]) -> String {
     out
 }
 
-/// Full lowercase 64-character SHA-256 hex digest.
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    sha256_hex_bytes(bytes)
-}
-
 /// First `n` lowercase hex characters of SHA-256 over `text`.
 pub(crate) fn sha256_prefix(text: &str, n: usize) -> String {
-    let full = sha256_hex_bytes(text.as_bytes());
+    let full = sha256_hex(text.as_bytes());
     full[..n.min(full.len())].to_string()
 }
 
@@ -202,26 +189,20 @@ pub(crate) fn nonce16() -> String {
     format!("{:016x}", fastrand::u64(..))
 }
 
+fn parse_reserved_bundle_name<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = name.strip_prefix(prefix)?;
+    let (bundle, nonce) = rest.rsplit_once('.')?;
+    (is_nonce16(nonce) && is_bundle_name_charset(bundle)).then_some(bundle)
+}
+
 /// Parse a staging directory name, returning the bundle name when it matches exactly.
 pub(crate) fn parse_staging_name(name: &str) -> Option<&str> {
-    let rest = name.strip_prefix(STAGING_PREFIX)?;
-    let (bundle, nonce) = rest.rsplit_once('.')?;
-    if is_nonce16(nonce) && is_bundle_name_charset(bundle) {
-        Some(bundle)
-    } else {
-        None
-    }
+    parse_reserved_bundle_name(name, STAGING_PREFIX)
 }
 
 /// Parse a trash directory name, returning the bundle name when it matches exactly.
 pub(crate) fn parse_trash_name(name: &str) -> Option<&str> {
-    let rest = name.strip_prefix(TRASH_PREFIX)?;
-    let (bundle, nonce) = rest.rsplit_once('.')?;
-    if is_nonce16(nonce) && is_bundle_name_charset(bundle) {
-        Some(bundle)
-    } else {
-        None
-    }
+    parse_reserved_bundle_name(name, TRASH_PREFIX)
 }
 
 /// Whether a name is an exact manifest temp file name.

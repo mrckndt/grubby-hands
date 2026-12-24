@@ -46,33 +46,21 @@ fn non_ws_chars(text: &str) -> usize {
 }
 
 fn readable_text_outside_ignored(node: &Handle, out: &mut String) {
-    match &node.data {
-        NodeData::Text { contents } => out.push_str(&contents.borrow()),
-        NodeData::Element { .. } => {
-            if let Some(tag) = element_name(node)
-                && is_ignored_text_tag(&tag)
-            {
-                return;
-            }
-            let mut stack: Vec<Handle> = node.children.borrow().iter().rev().cloned().collect();
-            while let Some(child) = stack.pop() {
-                match &child.data {
-                    NodeData::Text { contents } => out.push_str(&contents.borrow()),
-                    NodeData::Element { .. } => {
-                        let skip =
-                            element_name(&child).is_some_and(|tag| is_ignored_text_tag(&tag));
-                        if !skip {
-                            let children = child.children.borrow();
-                            for c in children.iter().rev() {
-                                stack.push(c.clone());
-                            }
-                        }
-                    }
-                    _ => {}
+    let mut stack = vec![node.clone()];
+    while let Some(current) = stack.pop() {
+        match &current.data {
+            NodeData::Text { contents } => out.push_str(&contents.borrow()),
+            NodeData::Element { .. } => {
+                if element_name(&current).is_some_and(|tag| is_ignored_text_tag(&tag)) {
+                    continue;
+                }
+                let children = current.children.borrow();
+                for child in children.iter().rev() {
+                    stack.push(child.clone());
                 }
             }
+            _ => {}
         }
-        _ => {}
     }
 }
 

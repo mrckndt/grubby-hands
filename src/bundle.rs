@@ -367,6 +367,14 @@ pub(crate) enum ReplaceOutcome {
     Failed(String),
 }
 
+fn trash_restore_detail(restored: bool) -> &'static str {
+    if restored {
+        "previous bundle restored"
+    } else {
+        "previous bundle remains in trash for next-run recovery"
+    }
+}
+
 fn unique_trash_path(destination: &Path, bundle_name: &str) -> PathBuf {
     for _ in 0..8 {
         let candidate = destination.join(naming::trash_name(bundle_name, &naming::nonce16()));
@@ -422,11 +430,7 @@ pub(crate) fn replace_staged_bundle(
             if let Err(err) = fs::rename(staging, &target) {
                 let restored = fs::rename(&trash, &target).is_ok();
                 remove_dir_best_effort(staging);
-                let detail = if restored {
-                    "previous bundle restored".to_string()
-                } else {
-                    "previous bundle remains in trash for next-run recovery".to_string()
-                };
+                let detail = trash_restore_detail(restored);
                 return ReplaceOutcome::Failed(format!(
                     "failed to move staged bundle into place: {err} ({detail})"
                 ));
@@ -438,11 +442,7 @@ pub(crate) fn replace_staged_bundle(
                 }
                 let restored = fs::rename(&trash, &target).is_ok();
                 remove_dir_best_effort(staging);
-                let detail = if restored {
-                    "previous bundle restored".to_string()
-                } else {
-                    "previous bundle remains in trash for next-run recovery".to_string()
-                };
+                let detail = trash_restore_detail(restored);
                 return ReplaceOutcome::Failed(format!(
                     "failed to sync destination after bundle swap: {err} ({detail})"
                 ));

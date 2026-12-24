@@ -291,6 +291,17 @@ struct RetryableFailure {
     final_url: Option<String>,
 }
 
+impl RetryableFailure {
+    fn request_failed(reason: String, final_url: Option<String>) -> Self {
+        Self {
+            status: None,
+            reason,
+            retry_after: None,
+            final_url,
+        }
+    }
+}
+
 enum Hop {
     Redirect(String),
     Complete {
@@ -441,7 +452,7 @@ impl HttpClient {
                             final_url: None,
                         };
                     };
-                    let validated = match naming::validate_final_url(joined) {
+                    let validated = match naming::validate_http_url(joined) {
                         Ok(url) => url,
                         Err(UrlReject::NotHttp) => {
                             return AttemptOutcome::Terminal {
@@ -553,18 +564,11 @@ impl HttpClient {
         };
         match tokio::time::timeout(self.timeout, future).await {
             Ok(Ok(hop)) => hop,
-            Ok(Err(message)) => Hop::Retryable(RetryableFailure {
-                status: None,
-                reason: message,
-                retry_after: None,
-                final_url: None,
-            }),
-            Err(_) => Hop::Retryable(RetryableFailure {
-                status: None,
-                reason: format!("HTTP request timed out after {:?}", self.timeout),
-                retry_after: None,
-                final_url: None,
-            }),
+            Ok(Err(message)) => Hop::Retryable(RetryableFailure::request_failed(message, None)),
+            Err(_) => Hop::Retryable(RetryableFailure::request_failed(
+                format!("HTTP request timed out after {:?}", self.timeout),
+                None,
+            )),
         }
     }
 
@@ -635,7 +639,7 @@ impl HttpClient {
                             format!("image redirect target is not a valid URL: {location}"),
                         ));
                     };
-                    let validated = match naming::validate_final_url(joined) {
+                    let validated = match naming::validate_http_url(joined) {
                         Ok(url) => url,
                         Err(UrlReject::NotHttp) => {
                             return ImageAttemptOutcome::Terminal(ImageFetchError::DownloadFailed(
@@ -746,18 +750,13 @@ impl HttpClient {
         };
         match tokio::time::timeout(self.timeout, future).await {
             Ok(Ok(hop)) => hop,
-            Ok(Err(message)) => ImageHop::Retryable(RetryableFailure {
-                status: None,
-                reason: message,
-                retry_after: None,
-                final_url: None,
-            }),
-            Err(_) => ImageHop::Retryable(RetryableFailure {
-                status: None,
-                reason: format!("image request timed out after {:?}", self.timeout),
-                retry_after: None,
-                final_url: None,
-            }),
+            Ok(Err(message)) => {
+                ImageHop::Retryable(RetryableFailure::request_failed(message, None))
+            }
+            Err(_) => ImageHop::Retryable(RetryableFailure::request_failed(
+                format!("image request timed out after {:?}", self.timeout),
+                None,
+            )),
         }
     }
 }
@@ -794,38 +793,38 @@ fn image_retryable_terminal(failure: RetryableFailure) -> ImageFetchError {
     ImageFetchError::DownloadFailed(failure.reason)
 }
 
+fn decode_with(encoding: &'static Encoding, bytes: &[u8]) -> String {
+    let (decoded, _) = encoding.decode_without_bom_handling(bytes);
+    decoded.into_owned()
+}
+
 /// Decode HTML bytes for extraction using the documented precedence:
 /// BOM, HTTP charset, in-document meta charset, statistical detection, UTF-8 fallback.
 pub(crate) fn decode_html(bytes: &[u8], content_type: Option<&str>) -> String {
     // 1. Byte-order mark.
     if let Some((encoding, bom_len)) = Encoding::for_bom(bytes) {
-        let (decoded, _) = encoding.decode_without_bom_handling(&bytes[bom_len..]);
-        return decoded.into_owned();
+        return decode_with(encoding, &bytes[bom_len..]);
     }
     // 2. HTTP Content-Type charset.
     if let Some(label) = content_type.and_then(charset_from_content_type)
         && let Some(encoding) = Encoding::for_label(label.as_bytes())
     {
-        let (decoded, _) = encoding.decode_without_bom_handling(bytes);
-        return decoded.into_owned();
+        return decode_with(encoding, bytes);
     }
     // 3. In-document <meta charset> or <meta http-equiv="content-type">.
     if let Some(label) = charset_from_meta(bytes)
         && let Some(encoding) = Encoding::for_label(label.as_bytes())
     {
-        let (decoded, _) = encoding.decode_without_bom_handling(bytes);
-        return decoded.into_owned();
+        return decode_with(encoding, bytes);
     }
     // 4. Statistical detection / UTF-8 when nothing declared.
     if std::str::from_utf8(bytes).is_ok() {
-        let (decoded, _) = encoding_rs::UTF_8.decode_without_bom_handling(bytes);
-        return decoded.into_owned();
+        return decode_with(encoding_rs::UTF_8, bytes);
     }
     let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
     detector.feed(bytes, true);
     let encoding = detector.guess(None, chardetng::Utf8Detection::Allow);
-    let (decoded, _) = encoding.decode_without_bom_handling(bytes);
-    decoded.into_owned()
+    decode_with(encoding, bytes)
 }
 
 fn charset_from_content_type(value: &str) -> Option<String> {

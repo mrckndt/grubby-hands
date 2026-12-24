@@ -24,26 +24,23 @@ pub(crate) fn yaml_quoted(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
 }
 
+fn push_yaml_field(out: &mut String, key: &str, value: &str) {
+    out.push_str(key);
+    out.push_str(": ");
+    out.push_str(&yaml_quoted(value));
+    out.push('\n');
+}
+
 /// Render `index.md`: YAML frontmatter followed by the Markdown body.
 pub(crate) fn render_index_markdown(front: &Frontmatter<'_>, body: &str) -> String {
     let mut out = String::from("---\n");
     if let Some(title) = front.title {
-        out.push_str("title: ");
-        out.push_str(&yaml_quoted(title));
-        out.push('\n');
+        push_yaml_field(&mut out, "title", title);
     }
-    out.push_str("source_url: ");
-    out.push_str(&yaml_quoted(front.source_url));
-    out.push('\n');
-    out.push_str("final_url: ");
-    out.push_str(&yaml_quoted(front.final_url));
-    out.push('\n');
-    out.push_str("fetched_at: ");
-    out.push_str(&yaml_quoted(front.fetched_at));
-    out.push('\n');
-    out.push_str("fetch_mode: ");
-    out.push_str(&yaml_quoted(front.fetch_mode));
-    out.push('\n');
+    push_yaml_field(&mut out, "source_url", front.source_url);
+    push_yaml_field(&mut out, "final_url", front.final_url);
+    push_yaml_field(&mut out, "fetched_at", front.fetched_at);
+    push_yaml_field(&mut out, "fetch_mode", front.fetch_mode);
     out.push_str("---\n\n");
     out.push_str(body.trim());
     out.push('\n');

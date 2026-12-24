@@ -271,10 +271,13 @@ fn scan_surviving_placeholders(markdown_body: &str, source_count: usize) -> Vec<
     order
 }
 
+fn data_uri_body(uri: &str) -> &str {
+    if uri.len() >= 5 { &uri[5..] } else { "" }
+}
+
 /// Parse the normalized media type of a `data:` URI (even if the URI is malformed).
 fn data_uri_normalized_media(uri: &str) -> String {
-    let body = if uri.len() >= 5 { &uri[5..] } else { "" };
-    let metadata = body.split(',').next().unwrap_or("");
+    let metadata = data_uri_body(uri).split(',').next().unwrap_or("");
     let media = metadata.split(';').next().unwrap_or("");
     naming::normalized_media_type(media)
 }
@@ -286,8 +289,7 @@ enum DataUriDecode {
 }
 
 fn decode_data_uri_payload(uri: &str) -> DataUriDecode {
-    let body = if uri.len() >= 5 { &uri[5..] } else { "" };
-    let Some((metadata, payload)) = body.split_once(',') else {
+    let Some((metadata, payload)) = data_uri_body(uri).split_once(',') else {
         return DataUriDecode::Invalid("data URI is missing a comma separator".to_string());
     };
     let is_base64 = metadata
@@ -382,15 +384,7 @@ async fn resolve_source_uri(
 ) -> SourceOutcome {
     if is_data_uri(source_uri) {
         let normalized = data_uri_normalized_media(source_uri);
-        let Some(recognized) = naming::recognized_image_media_type(&normalized) else {
-            return data_failure_outcome(
-                source_uri,
-                &normalized,
-                WarningCode::ImageUnsupportedSource,
-                "",
-            );
-        };
-        let Some(extension) = naming::image_extension_for_media_type(&recognized) else {
+        let Some(extension) = naming::image_extension_for_media_type(&normalized) else {
             return data_failure_outcome(
                 source_uri,
                 &normalized,
@@ -400,11 +394,11 @@ async fn resolve_source_uri(
         };
         return match decode_data_uri_payload(source_uri) {
             DataUriDecode::Bytes(bytes) => {
-                let identifier = naming::data_identifier(source_uri, &recognized);
+                let identifier = naming::data_identifier(source_uri, &normalized);
                 SourceOutcome::Success(SourceSuccess {
                     source_uri: source_uri.to_string(),
                     asset_url: identifier,
-                    media_type: recognized,
+                    media_type: normalized,
                     extension: extension.to_string(),
                     bytes,
                     is_data: true,
@@ -492,11 +486,7 @@ pub(crate) fn assign_asset_filenames(items: &[(String, String, String)]) -> Vec<
         for group in groups.values() {
             if group.len() > 1 {
                 for &i in group {
-                    let next = if lengths[i] >= 64 {
-                        64
-                    } else {
-                        (lengths[i] + 4).min(64)
-                    };
+                    let next = (lengths[i] + 4).min(64);
                     if next != lengths[i] {
                         lengths[i] = next;
                         changed = true;

@@ -671,23 +671,6 @@ fn bundle_and_manifest_failures_on_read_only_destination_preserve_prior_manifest
     assert_eq!(server.logs().len(), 1);
 }
 
-#[cfg(feature = "browser")]
-fn shell_usable_html() -> String {
-    "<!DOCTYPE html><html><head><title>Shell With Fallback</title></head><body>\
-     <div id=\"root\"></div><script src=\"/app.js\"></script>\
-     <p>Fallback paragraph with short meaningful prose.</p>\
-     </body></html>"
-        .to_string()
-}
-
-#[cfg(feature = "browser")]
-fn shell_unusable_html() -> String {
-    "<!DOCTYPE html><html><head><title>Shell Only</title></head><body>\
-     <div id=\"root\"></div><script src=\"/app.js\"></script>\
-     </body></html>"
-        .to_string()
-}
-
 #[test]
 fn retention_keeps_last_good_bundle_and_partial_replaces_it() {
     let mode = Arc::new(AtomicUsize::new(0));

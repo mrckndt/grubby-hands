@@ -274,26 +274,18 @@ fn print_entries(report: &CaptureReport) {
 
 fn print_entry(destination: &str, entry: &CaptureEntry) {
     match entry.status {
-        EntryStatus::Complete => {
+        EntryStatus::Complete | EntryStatus::Partial => {
             let bundle = entry
                 .bundle
                 .as_deref()
                 .map(|rel| join_display(destination, rel))
                 .unwrap_or_else(|| "-".to_string());
             println!(
-                "complete  {} -> {} (warnings: {})",
-                entry.source_url, bundle, entry.warnings
-            );
-        }
-        EntryStatus::Partial => {
-            let bundle = entry
-                .bundle
-                .as_deref()
-                .map(|rel| join_display(destination, rel))
-                .unwrap_or_else(|| "-".to_string());
-            println!(
-                "partial   {} -> {} (warnings: {})",
-                entry.source_url, bundle, entry.warnings
+                "{:<9} {} -> {} (warnings: {})",
+                entry.status.as_str(),
+                entry.source_url,
+                bundle,
+                entry.warnings
             );
         }
         EntryStatus::Failed => {

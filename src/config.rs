@@ -163,16 +163,20 @@ fn invalid(message: impl Into<String>) -> ConfigError {
     ConfigError::new(ConfigErrorCode::InvalidInput, message)
 }
 
+pub(crate) fn unsupported_render_mode_error() -> ConfigError {
+    ConfigError::new(
+        ConfigErrorCode::UnsupportedRenderMode,
+        "forced browser rendering is unavailable in this HTTP-only build",
+    )
+}
+
 /// Validate configuration and inputs before any filesystem or network work.
 pub(crate) fn validate_config(
     urls: &[String],
     config: &CaptureConfig,
 ) -> Result<ValidatedCapture, ConfigError> {
     if config.render_mode == RenderMode::Always && !cfg!(feature = "browser") {
-        return Err(ConfigError::new(
-            ConfigErrorCode::UnsupportedRenderMode,
-            "forced browser rendering is unavailable in this HTTP-only build",
-        ));
+        return Err(unsupported_render_mode_error());
     }
     if urls.is_empty() {
         return Err(invalid("at least one URL is required"));

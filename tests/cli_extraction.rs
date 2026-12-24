@@ -271,21 +271,6 @@ fn unusable_non_shell_pages_fail_with_no_usable_content_and_fetch_no_images() {
     }
 }
 
-fn shell_usable_html() -> String {
-    "<!DOCTYPE html><html><head><title>Shell With Fallback</title></head><body>\
-     <div id=\"root\"></div><script src=\"/app.js\"></script>\
-     <p>Fallback paragraph with short meaningful prose.</p>\
-     </body></html>"
-        .to_string()
-}
-
-fn shell_unusable_html() -> String {
-    "<!DOCTYPE html><html><head><title>Shell Only</title></head><body>\
-     <div id=\"root\"></div><script src=\"/app.js\"></script>\
-     </body></html>"
-        .to_string()
-}
-
 #[test]
 fn render_disabled_shell_policy_is_explicit() {
     let usable = shell_usable_html();
