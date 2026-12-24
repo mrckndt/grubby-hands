@@ -311,15 +311,150 @@ mod tests {
             BrowserError::Missing
         ));
         let other = PlaywrightError::LaunchFailed("missing shared library".to_string());
-        assert!(matches!(
-            classify_launch_error(BrowserEngine::Firefox, other),
-            BrowserError::CaptureFailed(_)
-        ));
+        match classify_launch_error(BrowserEngine::Firefox, other) {
+            BrowserError::CaptureFailed(message) => {
+                assert!(message.contains("failed to launch browser engine"));
+                assert!(message.contains("firefox"));
+                assert!(message.contains("missing shared library"));
+            }
+            BrowserError::Missing => {
+                panic!("an engine-present launch failure must not be classified as missing")
+            }
+        }
     }
 
     #[test]
     fn backend_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<PlaywrightBackend>();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires installed Playwright chromium; run `grubby-hands install-browser chromium` first"]
+    async fn browser_capture_holds_scheduler_permit_and_host_gate() {
+        use std::io::{Read as _, Write as _};
+        use tokio::sync::oneshot;
+
+        fn fixture_page() -> (Url, oneshot::Receiver<()>, std::thread::JoinHandle<()>) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fixture");
+            let addr = listener.local_addr().expect("fixture addr");
+            let (tx, rx) = oneshot::channel();
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut request = [0u8; 4096];
+                    let _ = stream.read(&mut request);
+                    let _ = tx.send(());
+                    let body = "<!DOCTYPE html><html><head><title>Gate</title></head><body>\
+                        <main><article><h1>Gate</h1><p>This page keeps mutating so the capture \
+                        holds scheduler permits for a deterministic window.</p></article></main>\
+                        <script>setInterval(function () { \
+                        document.body.setAttribute('data-tick', String(Date.now())); \
+                        }, 50);</script></body></html>";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+            (
+                Url::parse(&format!("http://{addr}/page")).expect("fixture url"),
+                rx,
+                handle,
+            )
+        }
+
+        let backend = Arc::new(PlaywrightBackend::new());
+
+        // Host gate: with two global permits, a same-host acquire still waits for the capture.
+        let scheduler = Arc::new(Scheduler::new(2, Duration::ZERO));
+        let (url, arrived, server) = fixture_page();
+        let capture_backend = Arc::clone(&backend);
+        let capture_scheduler = Arc::clone(&scheduler);
+        let capture_url = url.clone();
+        let capture = tokio::spawn(async move {
+            capture_backend
+                .capture(
+                    &capture_url,
+                    BrowserEngine::Chromium,
+                    Duration::from_secs(10),
+                    &capture_scheduler,
+                )
+                .await
+                .map(|_| ())
+                .map_err(|err| format!("{err:?}"))
+        });
+        arrived.await.expect("browser request arrived");
+        let probe_start = Instant::now();
+        let same_host_probe = {
+            let scheduler = Arc::clone(&scheduler);
+            let url = url.clone();
+            tokio::spawn(async move {
+                let permit = scheduler.acquire(&url, RequestKind::Page).await;
+                drop(permit);
+                Instant::now()
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !same_host_probe.is_finished(),
+            "same-host acquire must wait for the held host gate"
+        );
+        let capture_result = capture.await.expect("capture task");
+        assert!(capture_result.is_ok(), "capture failed: {capture_result:?}");
+        let acquired = same_host_probe.await.expect("probe task");
+        let elapsed = acquired.duration_since(probe_start);
+        assert!(
+            elapsed >= Duration::from_millis(1000),
+            "host gate released too early: {elapsed:?}"
+        );
+        server.join().expect("fixture thread");
+
+        // Global permit: with one permit, another host still waits for the capture to finish.
+        let scheduler = Arc::new(Scheduler::new(1, Duration::ZERO));
+        let (url, arrived, server) = fixture_page();
+        let capture_backend = Arc::clone(&backend);
+        let capture_scheduler = Arc::clone(&scheduler);
+        let capture_url = url.clone();
+        let capture = tokio::spawn(async move {
+            capture_backend
+                .capture(
+                    &capture_url,
+                    BrowserEngine::Chromium,
+                    Duration::from_secs(10),
+                    &capture_scheduler,
+                )
+                .await
+                .map(|_| ())
+                .map_err(|err| format!("{err:?}"))
+        });
+        arrived.await.expect("browser request arrived");
+        let probe_start = Instant::now();
+        let other_host_url = Url::parse("http://example.invalid/other").expect("probe url");
+        let other_host_probe = {
+            let scheduler = Arc::clone(&scheduler);
+            tokio::spawn(async move {
+                let permit = scheduler.acquire(&other_host_url, RequestKind::Asset).await;
+                drop(permit);
+                Instant::now()
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !other_host_probe.is_finished(),
+            "other-host acquire must wait for the global permit"
+        );
+        let capture_result = capture.await.expect("capture task");
+        assert!(capture_result.is_ok(), "capture failed: {capture_result:?}");
+        let acquired = other_host_probe.await.expect("probe task");
+        let elapsed = acquired.duration_since(probe_start);
+        assert!(
+            elapsed >= Duration::from_millis(1000),
+            "global permit released too early: {elapsed:?}"
+        );
+        server.join().expect("fixture thread");
+        backend.close().await;
     }
 }

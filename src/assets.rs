@@ -178,7 +178,9 @@ fn select_picture_source(img: &Handle) -> String {
 }
 
 fn is_data_uri(raw: &str) -> bool {
-    raw.len() >= 5 && raw[..5].eq_ignore_ascii_case("data:")
+    raw.as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"data:"))
 }
 
 fn resolve_reference(raw: &str, base_url: &Url) -> String {
@@ -272,7 +274,7 @@ fn scan_surviving_placeholders(markdown_body: &str, source_count: usize) -> Vec<
 }
 
 fn data_uri_body(uri: &str) -> &str {
-    if uri.len() >= 5 { &uri[5..] } else { "" }
+    uri.get(5..).unwrap_or("")
 }
 
 /// Parse the normalized media type of a `data:` URI (even if the URI is malformed).
@@ -375,6 +377,24 @@ fn plain_failure_outcome(source_uri: &str, code: WarningCode, message: String) -
         warning: Warning::with_url(code, message, source_uri.to_string()),
         replacement: source_uri.to_string(),
     })
+}
+
+fn task_failure_outcome(source_uri: &str, detail: &str) -> SourceOutcome {
+    if is_data_uri(source_uri) {
+        let normalized = data_uri_normalized_media(source_uri);
+        data_failure_outcome(
+            source_uri,
+            &normalized,
+            WarningCode::ImageDownloadFailed,
+            detail,
+        )
+    } else {
+        plain_failure_outcome(
+            source_uri,
+            WarningCode::ImageDownloadFailed,
+            detail.to_string(),
+        )
+    }
 }
 
 async fn resolve_source_uri(
@@ -517,6 +537,36 @@ pub(crate) fn assign_asset_filenames(items: &[(String, String, String)]) -> Vec<
     names
 }
 
+fn rewrite_placeholders(markdown: &str, replacements: &[Option<String>]) -> String {
+    const TOKEN: &str = "grubbyhandsassetplaceholder";
+    let mut out = String::with_capacity(markdown.len());
+    let bytes = markdown.as_bytes();
+    let mut cursor = 0usize;
+    while let Some(rel) = markdown[cursor..].find(TOKEN) {
+        let start = cursor + rel;
+        let digits_start = start + TOKEN.len();
+        let mut end = digits_start;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end > digits_start
+            && end < bytes.len()
+            && bytes[end] == b'x'
+            && let Ok(index) = markdown[digits_start..end].parse::<usize>()
+            && let Some(Some(replacement)) = replacements.get(index)
+        {
+            out.push_str(&markdown[cursor..start]);
+            out.push_str(replacement);
+            cursor = end + 1;
+            continue;
+        }
+        out.push_str(&markdown[cursor..digits_start]);
+        cursor = digits_start;
+    }
+    out.push_str(&markdown[cursor..]);
+    out
+}
+
 /// Run the full image pipeline: normalize sources, convert to Markdown, resolve only
 /// surviving placeholders, and rewrite them to local paths or bounded failure markers.
 pub(crate) async fn process_images(
@@ -529,21 +579,70 @@ pub(crate) async fn process_images(
     let preliminary = markdown::html_to_markdown(&normalized_html);
     let surviving = scan_surviving_placeholders(&preliminary, sources.len());
 
-    let mut outcome_by_source: HashMap<String, usize> = HashMap::new();
-    let mut outcomes: Vec<SourceOutcome> = Vec::new();
+    // Deduplicate surviving sources in first-appearance order before resolving.
+    let mut unique_sources: Vec<String> = Vec::new();
+    let mut source_index: HashMap<String, usize> = HashMap::new();
     let mut placeholder_to_outcome: Vec<Option<usize>> = vec![None; sources.len()];
     for &placeholder_idx in &surviving {
         let resolved = &sources[placeholder_idx].resolved;
-        if let Some(&existing) = outcome_by_source.get(resolved) {
-            placeholder_to_outcome[placeholder_idx] = Some(existing);
-            continue;
-        }
-        let outcome = resolve_source_uri(resolved, http, scheduler).await;
-        let outcome_idx = outcomes.len();
-        outcomes.push(outcome);
-        outcome_by_source.insert(resolved.clone(), outcome_idx);
+        let outcome_idx = match source_index.get(resolved) {
+            Some(&existing) => existing,
+            None => {
+                let idx = unique_sources.len();
+                unique_sources.push(resolved.clone());
+                source_index.insert(resolved.clone(), idx);
+                idx
+            }
+        };
         placeholder_to_outcome[placeholder_idx] = Some(outcome_idx);
     }
+
+    // Resolve unique sources with bounded concurrency; HTTP image fetches also share
+    // the run scheduler's global permits and per-host gates.
+    let mut slots: Vec<Option<SourceOutcome>> = (0..unique_sources.len()).map(|_| None).collect();
+    let concurrency = scheduler.concurrency().max(1);
+    let shared_http = std::sync::Arc::new(http.clone());
+    let mut join_set: tokio::task::JoinSet<(usize, SourceOutcome)> = tokio::task::JoinSet::new();
+    let mut task_ids: HashMap<tokio::task::Id, usize> = HashMap::new();
+    let mut next = 0usize;
+    while next < unique_sources.len() || !join_set.is_empty() {
+        while next < unique_sources.len() && join_set.len() < concurrency {
+            let idx = next;
+            let source = unique_sources[next].clone();
+            let http = std::sync::Arc::clone(&shared_http);
+            let scheduler = std::sync::Arc::clone(scheduler);
+            let handle = join_set.spawn(async move {
+                let outcome = resolve_source_uri(&source, &http, &scheduler).await;
+                (idx, outcome)
+            });
+            task_ids.insert(handle.id(), idx);
+            next += 1;
+        }
+        let Some(joined) = join_set.join_next_with_id().await else {
+            break;
+        };
+        match joined {
+            Ok((id, (idx, outcome))) => {
+                task_ids.remove(&id);
+                slots[idx] = Some(outcome);
+            }
+            Err(join_err) => {
+                let detail = format!("image resolution task failed unexpectedly: {join_err}");
+                if let Some(idx) = task_ids.remove(&join_err.id()) {
+                    slots[idx] = Some(task_failure_outcome(&unique_sources[idx], &detail));
+                }
+            }
+        }
+    }
+    let outcomes: Vec<SourceOutcome> = slots
+        .into_iter()
+        .zip(unique_sources.iter())
+        .map(|(slot, source)| {
+            slot.unwrap_or_else(|| {
+                task_failure_outcome(source, "image source resolution produced no outcome")
+            })
+        })
+        .collect();
 
     // Assign filenames to successful outcomes in first-appearance order.
     let mut filename_by_outcome: Vec<Option<String>> = vec![None; outcomes.len()];
@@ -591,8 +690,8 @@ pub(crate) async fn process_images(
         }
     }
 
-    // Rewrite placeholders in the Markdown body.
-    let mut markdown_body = preliminary;
+    // Build replacement strings, then rewrite all placeholders in one pass.
+    let mut replacements: Vec<Option<String>> = vec![None; sources.len()];
     for (placeholder_idx, outcome_slot) in placeholder_to_outcome.iter().enumerate() {
         let Some(outcome_idx) = *outcome_slot else {
             continue;
@@ -606,8 +705,9 @@ pub(crate) async fn process_images(
             }
             SourceOutcome::Failure(failure) => failure.replacement.clone(),
         };
-        markdown_body = markdown_body.replace(&placeholder_token(placeholder_idx), &replacement);
+        replacements[placeholder_idx] = Some(replacement);
     }
+    let markdown_body = rewrite_placeholders(&preliminary, &replacements);
 
     ImageResolution {
         markdown: markdown_body,
@@ -730,6 +830,49 @@ mod tests {
             "{md}"
         );
         assert!(md.contains("grubbyhandsassetplaceholder0"), "{md}");
+    }
+
+    #[test]
+    fn non_ascii_image_sources_and_data_prefix_checks_are_char_boundary_safe() {
+        let base = Url::parse("https://example.com/dir/page").unwrap();
+        for src in ["图片.png", "ééé.png", "日本", "数据:图.png"] {
+            let html = format!(r#"<p>Text</p><img src="{src}" alt="x">"#);
+            let (normalized, sources) = normalize_content_images(&html, &base);
+            assert_eq!(sources.len(), 1, "src {src}");
+            assert!(
+                normalized.contains("grubbyhandsassetplaceholder0"),
+                "src {src}: {normalized}"
+            );
+            assert!(!is_data_uri(src), "src {src}");
+        }
+        assert!(is_data_uri("data:image/png;base64,AAAA"));
+        assert!(is_data_uri("DATA:image/png;base64,AAAA"));
+        assert!(!is_data_uri("图片.png"));
+        assert!(!is_data_uri("数据:image/png"));
+        assert_eq!(
+            data_uri_body("data:image/png;base64,AAAA"),
+            "image/png;base64,AAAA"
+        );
+        assert_eq!(data_uri_body("图片"), "");
+    }
+
+    #[test]
+    fn placeholder_rewrite_is_single_pass_and_exact() {
+        let replacements = vec![
+            Some("assets/one.png".to_string()),
+            Some("assets/grubbyhandsassetplaceholder0x.png".to_string()),
+            None,
+        ];
+        let markdown = "A grubbyhandsassetplaceholder0x B grubbyhandsassetplaceholder1x \
+            C grubbyhandsassetplaceholder2x D grubbyhandsassetplaceholder10x \
+            E grubbyhandsassetplaceholder1y F grubbyhandsassetplaceholder0";
+        let rewritten = rewrite_placeholders(markdown, &replacements);
+        assert_eq!(
+            rewritten,
+            "A assets/one.png B assets/grubbyhandsassetplaceholder0x.png \
+             C grubbyhandsassetplaceholder2x D grubbyhandsassetplaceholder10x \
+             E grubbyhandsassetplaceholder1y F grubbyhandsassetplaceholder0"
+        );
     }
 
     #[tokio::test]

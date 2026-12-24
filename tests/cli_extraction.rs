@@ -228,13 +228,16 @@ fn unusable_non_shell_pages_fail_with_no_usable_content_and_fetch_no_images() {
         "/imageonly" => Response::html(
             "<!DOCTYPE html><html><head><title>Image</title></head><body><img src=\"/should-not-fetch.png\" alt=\"alt text alone\"></body></html>",
         ),
+        "/imageonlybrackets" => Response::html(
+            "<!DOCTYPE html><html><head><title>Image</title></head><body><img src=\"/should-not-fetch.png\" alt=\"diagram [v2]\"></body></html>",
+        ),
         "/should-not-fetch.png" => Response::new(200)
             .with_header("Content-Type", "image/png")
             .with_body(vec![1, 2, 3]),
         _ => Response::new(404).without_content_type(),
     });
     let dir = TestDir::new("unusable");
-    for path in ["/empty", "/imageonly"] {
+    for path in ["/empty", "/imageonly", "/imageonlybrackets"] {
         let dest = dir.join(path.trim_start_matches('/'));
         let run = run_cli(
             &[

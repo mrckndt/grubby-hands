@@ -134,6 +134,30 @@ fn preflight_usage_errors_exit_2_without_network_or_filesystem_effects() {
             "--dir".into(),
             dest_str.into(),
             "--json".into(),
+            "--concurrency".into(),
+            usize::MAX.to_string(),
+            url.clone(),
+        ],
+        vec![
+            "--dir".into(),
+            dest_str.into(),
+            "--json".into(),
+            "--delay".into(),
+            "1000000000s".into(),
+            url.clone(),
+        ],
+        vec![
+            "--dir".into(),
+            dest_str.into(),
+            "--json".into(),
+            "--timeout".into(),
+            "1000000000s".into(),
+            url.clone(),
+        ],
+        vec![
+            "--dir".into(),
+            dest_str.into(),
+            "--json".into(),
             "--retries".into(),
             "-1".into(),
             url.clone(),
@@ -1453,6 +1477,128 @@ fn retry_policy_retry_after_and_transport_failures() {
     let report = run.json();
     assert_eq!(report["entries"][0]["status"], "complete");
     assert_eq!(count_slow.load(Ordering::SeqCst), 2);
+
+    // Retries through a cross-host redirect wait out Retry-After/backoff before
+    // restarting from the original host, while the failed host keeps its cooldown.
+    let cross_fail_count = Arc::new(AtomicUsize::new(0));
+    let cross_fail_for_handler = cross_fail_count.clone();
+    let cross_backoff_count = Arc::new(AtomicUsize::new(0));
+    let cross_backoff_for_handler = cross_backoff_count.clone();
+    let cross_target = Server::new(move |req| match req.path.as_str() {
+        "/fail-retry-after" => {
+            let n = cross_fail_for_handler.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Response::new(503)
+                    .with_header("Content-Type", "text/html")
+                    .with_header("Retry-After", "1")
+            } else {
+                Response::html(valid_page())
+            }
+        }
+        "/fail-backoff" => {
+            let n = cross_backoff_for_handler.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Response::new(503).with_header("Content-Type", "text/html")
+            } else {
+                Response::html(valid_page())
+            }
+        }
+        _ => Response::new(404).without_content_type(),
+    });
+    let cross_target_base = cross_target.base();
+    let cross_source = Server::new({
+        let base = cross_target_base.clone();
+        move |req| match req.path.as_str() {
+            "/start-retry-after" => Response::redirect(302, &format!("{base}/fail-retry-after")),
+            "/start-backoff" => Response::redirect(302, &format!("{base}/fail-backoff")),
+            _ => Response::new(404).without_content_type(),
+        }
+    });
+    let dest = dir.join("cross-host-retry-after");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "1",
+            "--no-render",
+            &cross_source.url("/start-retry-after"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let source_logs: Vec<_> = cross_source
+        .logs()
+        .into_iter()
+        .filter(|log| log.path == "/start-retry-after")
+        .collect();
+    let target_logs: Vec<_> = cross_target
+        .logs()
+        .into_iter()
+        .filter(|log| log.path == "/fail-retry-after")
+        .collect();
+    assert_eq!(source_logs.len(), 2);
+    assert_eq!(target_logs.len(), 2);
+    let gap = source_logs[1]
+        .started
+        .duration_since(target_logs[0].finished.unwrap());
+    assert!(
+        gap >= Duration::from_millis(850),
+        "cross-host Retry-After gap was {gap:?}"
+    );
+    cross_source.clear_logs();
+    cross_target.clear_logs();
+
+    let dest = dir.join("cross-host-backoff");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "1",
+            "--no-render",
+            &cross_source.url("/start-backoff"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let source_logs: Vec<_> = cross_source
+        .logs()
+        .into_iter()
+        .filter(|log| log.path == "/start-backoff")
+        .collect();
+    let target_logs: Vec<_> = cross_target
+        .logs()
+        .into_iter()
+        .filter(|log| log.path == "/fail-backoff")
+        .collect();
+    assert_eq!(source_logs.len(), 2);
+    assert_eq!(target_logs.len(), 2);
+    let gap = source_logs[1]
+        .started
+        .duration_since(target_logs[0].finished.unwrap());
+    assert!(
+        gap >= Duration::from_millis(100),
+        "cross-host backoff gap was {gap:?}"
+    );
 
     // Transport failure exhausted -> http_request_failed (no http_status).
     let drop_server = Server::new(|req| match req.path.as_str() {

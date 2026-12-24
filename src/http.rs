@@ -94,15 +94,23 @@ pub(crate) struct Scheduler {
     global: Arc<Semaphore>,
     hosts: Mutex<HashMap<String, Arc<HostSched>>>,
     delay: Duration,
+    concurrency: usize,
 }
 
 impl Scheduler {
     pub(crate) fn new(concurrency: usize, delay: Duration) -> Self {
+        let concurrency = concurrency.max(1);
         Self {
-            global: Arc::new(Semaphore::new(concurrency.max(1))),
+            global: Arc::new(Semaphore::new(concurrency)),
             hosts: Mutex::new(HashMap::new()),
             delay,
+            concurrency,
         }
+    }
+
+    /// Effective global permit count configured for this scheduler.
+    pub(crate) fn concurrency(&self) -> usize {
+        self.concurrency
     }
 
     fn host_for(&self, key: &str) -> Arc<HostSched> {
@@ -345,6 +353,7 @@ enum ImageAttemptOutcome {
 }
 
 /// Plain HTTP client bound to one run's timeout and user agent.
+#[derive(Clone)]
 pub(crate) struct HttpClient {
     client: reqwest::Client,
     timeout: Duration,
@@ -406,6 +415,9 @@ impl HttpClient {
                     };
                     permit.set_cooldown(delay);
                     drop(permit);
+                    // Wait out the retry delay before restarting from the original URL,
+                    // which may be a different host than the failed final redirect hop.
+                    tokio::time::sleep(delay).await;
                     attempt += 1;
                 }
             }
@@ -603,6 +615,9 @@ impl HttpClient {
                     };
                     permit.set_cooldown(delay);
                     drop(permit);
+                    // Wait out the retry delay before restarting from the original URL,
+                    // which may be a different host than the failed final redirect hop.
+                    tokio::time::sleep(delay).await;
                     attempt += 1;
                 }
             }

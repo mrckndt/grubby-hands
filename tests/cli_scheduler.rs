@@ -321,6 +321,89 @@ fn host_cooldown_blocks_host_requests_and_releases_global_permits() {
 }
 
 #[test]
+fn content_images_resolve_concurrently_with_preserved_first_appearance_order() {
+    let targets: Vec<Server> = [
+        ("img1.png", 250u64, b"image-one".to_vec()),
+        ("img2.png", 50, b"image-two".to_vec()),
+        ("img3.png", 50, b"image-three".to_vec()),
+    ]
+    .into_iter()
+    .map(|(_path, delay, body)| {
+        Server::new(move |_| {
+            Response::new(200)
+                .with_header("Content-Type", "image/png")
+                .with_body(body.clone())
+                .with_delay(Duration::from_millis(delay))
+        })
+    })
+    .collect();
+    let images = targets
+        .iter()
+        .enumerate()
+        .map(|(idx, server)| {
+            format!(
+                r#"<p><img src="{}" alt="image {}"></p>"#,
+                server.url(&format!("/img{}.png", idx + 1)),
+                idx + 1
+            )
+        })
+        .collect::<String>();
+    let page_html = format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Image Concurrency</title></head><body><main><article><h1>Image Concurrency</h1><p>This technical article has enough readable prose for readability extraction to keep it as the main content of the page.</p>{images}<p>Trailing paragraph with additional words so the article is clearly the main content block.</p></article></main></body></html>"
+    );
+    let page_server = Server::new(move |_| Response::html(page_html.clone()));
+    let dir = TestDir::new("image-concurrency");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--concurrency",
+            "2",
+            "--no-render",
+            &page_server.url("/page"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    assert_eq!(report["entries"][0]["status"], "complete", "{report}");
+    let bundle = dest.join(report["entries"][0]["bundle"].as_str().unwrap());
+    let metadata = read_json(&bundle.join("metadata.json"));
+    let assets = metadata["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 3, "{assets:#?}");
+    for (idx, asset) in assets.iter().enumerate() {
+        assert_eq!(
+            asset["url"],
+            targets[idx].url(&format!("/img{}.png", idx + 1)),
+            "assets must stay in first-appearance order: {assets:#?}"
+        );
+    }
+    let mut all_image_logs = Vec::new();
+    for (idx, target) in targets.iter().enumerate() {
+        let logs = target.logs();
+        assert_eq!(logs.len(), 1, "target {idx} logs: {logs:#?}");
+        all_image_logs.extend(logs);
+    }
+    assert_eq!(
+        max_overlap(&all_image_logs),
+        2,
+        "content image resolution must be concurrent but bounded by --concurrency: {all_image_logs:#?}"
+    );
+}
+
+#[test]
 fn cross_host_redirects_serialize_on_the_target_host() {
     let target =
         Server::new(|_| Response::html(plain_article()).with_delay(Duration::from_millis(200)));

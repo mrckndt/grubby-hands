@@ -652,6 +652,54 @@ fn image_fetches_obey_retry_policy_and_redirect_limits() {
 }
 
 #[test]
+fn non_ascii_image_sources_are_resolved_without_panicking() {
+    let server = Server::new(|req| match req.path.as_str() {
+        "/page" => Response::html(article_with_images(
+            r#"<p><img src="图片.png" alt="unicode"></p>"#,
+        )),
+        _ => Response::new(200)
+            .with_header("Content-Type", "image/png")
+            .with_body(b"png-bytes".to_vec()),
+    });
+    let dir = TestDir::new("non-ascii-image");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/page"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    assert_eq!(report["entries"][0]["status"], "complete", "{report}");
+    let bundle = dest.join(report["entries"][0]["bundle"].as_str().unwrap());
+    let metadata = read_json(&bundle.join("metadata.json"));
+    let assets = metadata["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 1, "{assets:#?}");
+    let asset_url = assets[0]["url"].as_str().unwrap();
+    assert!(
+        asset_url.starts_with(&server.base()) && asset_url.contains("%E5%9B%BE%E7%89%87.png"),
+        "{asset_url}"
+    );
+    let index_text = fs::read_to_string(bundle.join("index.md")).unwrap();
+    assert!(index_text.contains(assets[0]["path"].as_str().unwrap()));
+}
+
+#[test]
 fn oversized_data_image_is_bounded_in_outputs() {
     let big = vec![b'A'; 4 * 1024 * 1024 + 32];
     let uri = format!("data:image/png;base64,{}", b64(&big));

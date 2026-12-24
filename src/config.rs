@@ -14,6 +14,8 @@ pub(crate) const DEFAULT_CONCURRENCY: usize = 4;
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default `--retries`: HTTP retries after the initial attempt.
 pub(crate) const DEFAULT_RETRIES: u32 = 2;
+/// Maximum accepted delay/timeout duration, well inside `Instant` and Tokio timer bounds.
+const MAX_CONFIG_DURATION: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// The default user agent: `grubby-hands/<version>`.
 pub(crate) fn default_user_agent() -> String {
@@ -184,8 +186,20 @@ pub(crate) fn validate_config(
     if config.concurrency == 0 {
         return Err(invalid("concurrency must be at least 1"));
     }
+    if config.concurrency > tokio::sync::Semaphore::MAX_PERMITS {
+        return Err(invalid(format!(
+            "concurrency must be at most {}",
+            tokio::sync::Semaphore::MAX_PERMITS
+        )));
+    }
     if config.timeout.is_zero() {
         return Err(invalid("timeout must be greater than zero"));
+    }
+    if config.delay > MAX_CONFIG_DURATION {
+        return Err(invalid("delay must not exceed 365 days"));
+    }
+    if config.timeout > MAX_CONFIG_DURATION {
+        return Err(invalid("timeout must not exceed 365 days"));
     }
     let mut validated = Vec::with_capacity(urls.len());
     let mut seen = std::collections::HashSet::new();
@@ -268,6 +282,38 @@ mod tests {
                 .code,
             ConfigErrorCode::InvalidInput
         );
+        let too_many_permits = cfg
+            .clone()
+            .with_concurrency(tokio::sync::Semaphore::MAX_PERMITS + 1);
+        assert_eq!(
+            validate_config(&["https://example.com".into()], &too_many_permits)
+                .unwrap_err()
+                .code,
+            ConfigErrorCode::InvalidInput
+        );
+        let max_ok = cfg
+            .clone()
+            .with_concurrency(tokio::sync::Semaphore::MAX_PERMITS);
+        assert!(validate_config(&["https://example.com".into()], &max_ok).is_ok());
+        let huge_delay = cfg.clone().with_delay(Duration::MAX);
+        assert_eq!(
+            validate_config(&["https://example.com".into()], &huge_delay)
+                .unwrap_err()
+                .code,
+            ConfigErrorCode::InvalidInput
+        );
+        let huge_timeout = cfg.clone().with_timeout(Duration::MAX);
+        assert_eq!(
+            validate_config(&["https://example.com".into()], &huge_timeout)
+                .unwrap_err()
+                .code,
+            ConfigErrorCode::InvalidInput
+        );
+        let max_duration = cfg
+            .clone()
+            .with_delay(MAX_CONFIG_DURATION)
+            .with_timeout(MAX_CONFIG_DURATION);
+        assert!(validate_config(&["https://example.com".into()], &max_duration).is_ok());
     }
 
     #[test]

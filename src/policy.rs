@@ -256,18 +256,18 @@ fn strip_images_and_markup(line: &str) -> String {
         }
         // Markdown images: ![alt](target) or ![alt][ref]
         if line[i..].starts_with("![")
-            && let Some(close) = line[i + 2..].find(']')
+            && let Some(close) = find_matching_bracket(&line[i + 1..])
         {
-            let after = i + 2 + close + 1;
+            let after = i + 1 + close + 1;
             if line[after..].starts_with('(') {
                 if let Some(end) = find_matching_paren(&line[after..]) {
                     i = after + end + 1;
                     continue;
                 }
             } else if line[after..].starts_with('[')
-                && let Some(end) = line[after + 1..].find(']')
+                && let Some(end) = find_matching_bracket(&line[after..])
             {
-                i = after + 1 + end + 2;
+                i = after + end + 1;
                 continue;
             }
         }
@@ -291,6 +291,33 @@ fn find_matching_paren(s: &str) -> Option<usize> {
             '\\' => escaped = true,
             '(' => depth += 1,
             ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_matching_bracket(s: &str) -> Option<usize> {
+    // s starts with '['; find its matching ']', honoring nested brackets and escapes.
+    if !s.starts_with('[') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '[' => depth += 1,
+            ']' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
                     return Some(idx);
@@ -598,6 +625,16 @@ mod tests {
         assert!(!has_usable_markdown("![alt text only](image.png)"));
         assert!(!has_usable_markdown("![one](a.png) ![two](b.png)"));
         assert!(!has_usable_markdown("![](a.png)"));
+        assert!(!has_usable_markdown("![diagram [v2]](x.png)"));
+        assert!(!has_usable_markdown("![diagram \\[v2\\]](x.png)"));
+        assert!(!has_usable_markdown("![diagram [v2]][ref]"));
+        assert!(!has_usable_markdown("# ![diagram [v2]](x.png)"));
+        assert!(!has_usable_markdown("- ![diagram [v2]](x.png)"));
+        assert!(!has_usable_markdown("> ![diagram [v2]](x.png)"));
+        assert!(!has_usable_markdown(
+            "| ![diagram [v2]](x.png) | |\n| --- | --- |"
+        ));
+        assert!(has_usable_markdown("![diagram [v2]](x.png) Caption text"));
         assert!(!has_usable_markdown("```\n   \n```"));
         assert!(!has_usable_markdown(
             "|  |  |\n| --- | --- |\n| ![x](a.png) | |"

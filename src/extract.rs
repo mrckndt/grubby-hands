@@ -172,13 +172,23 @@ fn document_base_url(html: &str, final_url: &Url) -> Url {
     final_url.clone()
 }
 
+fn strip_css_priority(value: &str) -> &str {
+    let trimmed = value.trim();
+    if let Some(bang) = trimmed.rfind('!')
+        && trimmed[bang + 1..].trim().eq_ignore_ascii_case("important")
+    {
+        return trimmed[..bang].trim_end();
+    }
+    trimmed
+}
+
 fn style_declares_hidden(style: &str) -> bool {
     for declaration in style.split(';') {
         let Some((prop, value)) = declaration.split_once(':') else {
             continue;
         };
         let prop = prop.trim().to_ascii_lowercase();
-        let value = value.trim().to_ascii_lowercase();
+        let value = strip_css_priority(value).to_ascii_lowercase();
         let first_token = value.split_whitespace().next().unwrap_or("");
         if prop == "display" && first_token == "none" {
             return true;
@@ -429,7 +439,9 @@ mod tests {
             <h1>Kept heading</h1>
             <p style="color: red">Visible paragraph with <a href="/docs/a?x=1#frag">link</a>.</p>
             <p style="display: none">Inline hidden display</p>
+            <p style="display:none!important">Compact hidden display</p>
             <p style="visibility:hidden !important">Inline hidden visibility</p>
+            <p style="visibility:hidden!important">Compact hidden visibility</p>
             <p hidden>Attribute hidden</p>
             <div aria-hidden="true">Aria hidden only is kept</div>
             <div class="css-hidden">External CSS hidden is kept</div>
@@ -451,7 +463,9 @@ mod tests {
         assert!(cleaned.contains("Aria hidden only is kept"));
         assert!(cleaned.contains("External CSS hidden is kept"));
         assert!(!cleaned.contains("Inline hidden display"));
+        assert!(!cleaned.contains("Compact hidden display"));
         assert!(!cleaned.contains("Inline hidden visibility"));
+        assert!(!cleaned.contains("Compact hidden visibility"));
         assert!(!cleaned.contains("Attribute hidden"));
         assert!(!cleaned.contains("alert(1)"));
         assert!(!cleaned.contains(".x { color"));
@@ -540,6 +554,7 @@ mod tests {
         for html in [
             "<html><body></body></html>",
             "<html><body><img src=\"/only.png\" alt=\"Only alt text\"></body></html>",
+            "<html><body><img src=\"/only.png\" alt=\"diagram [v2]\"></body></html>",
             "<html><body><script>var app = 1;</script></body></html>",
         ] {
             let result = extract_content(html, &url("https://example.com/empty"), false);
@@ -553,11 +568,16 @@ mod tests {
         assert!(style_declares_hidden(
             "color:red; DISPLAY : NONE !important"
         ));
+        assert!(style_declares_hidden("display:none!important"));
+        assert!(style_declares_hidden("visibility:hidden!important"));
+        assert!(style_declares_hidden("color:red; DISPLAY:NONE ! important"));
         assert!(style_declares_hidden("visibility:hidden"));
         assert!(!style_declares_hidden(
             "display: block; visibility: visible"
         ));
         assert!(!style_declares_hidden("display: inline"));
+        assert!(!style_declares_hidden("display:block!important"));
+        assert!(!style_declares_hidden("visibility:visible!important"));
         assert!(!style_declares_hidden(""));
         assert!(!style_declares_hidden("aria-hidden: true"));
     }

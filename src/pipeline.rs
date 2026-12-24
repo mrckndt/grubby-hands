@@ -176,7 +176,7 @@ pub(crate) async fn run_capture(
         }
     }
     if run_failure.is_some() {
-        while join_set.join_next().await.is_some() {}
+        drain_completed_outcomes(&mut join_set, &mut entries).await;
     }
 
     #[cfg(feature = "browser")]
@@ -236,6 +236,17 @@ pub(crate) async fn run_capture(
         report.entries.clone(),
     );
     Err(run_err(code, message, Some(partial)))
+}
+
+async fn drain_completed_outcomes(
+    join_set: &mut JoinSet<(usize, CaptureEntry)>,
+    entries: &mut [Option<CaptureEntry>],
+) {
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok((idx, entry)) = joined {
+            entries[idx] = Some(entry);
+        }
+    }
 }
 
 async fn process_url(ctx: &RunContext, url: &ValidUrl, bundle_name: &str) -> CaptureEntry {
@@ -747,9 +758,290 @@ async fn process_forced(ctx: &RunContext, url: &ValidUrl, bundle_name: &str) -> 
     }
 }
 
+#[cfg(test)]
+mod outcome_tests {
+    use super::*;
+    use crate::error::EntryErrorCode;
+    use crate::manifest::CaptureEntry;
+
+    #[tokio::test]
+    async fn drain_records_completed_entries_after_abort() {
+        let mut join_set: JoinSet<(usize, CaptureEntry)> = JoinSet::new();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        join_set.spawn(async move {
+            let _ = tx.send(());
+            (
+                1usize,
+                CaptureEntry::failed(
+                    "https://example.com/done",
+                    None,
+                    EntryError::new(EntryErrorCode::NoUsableContent, "done"),
+                ),
+            )
+        });
+        rx.await.expect("completed task signalled");
+        tokio::task::yield_now().await;
+        join_set.spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            (
+                0usize,
+                CaptureEntry::failed(
+                    "https://example.com/pending",
+                    None,
+                    EntryError::new(EntryErrorCode::NoUsableContent, "pending"),
+                ),
+            )
+        });
+        join_set.abort_all();
+
+        let mut entries: Vec<Option<CaptureEntry>> = vec![None, None];
+        drain_completed_outcomes(&mut join_set, &mut entries).await;
+        assert!(entries[0].is_none(), "aborted task must not contribute");
+        let done = entries[1].as_ref().expect("completed task entry preserved");
+        assert_eq!(done.source_url, "https://example.com/done");
+        assert_eq!(done.status, crate::error::EntryStatus::Failed);
+    }
+}
+
 #[cfg(all(test, feature = "browser"))]
 mod tests {
     use super::*;
+    use crate::browser_api::BrowserFuture;
+    use std::fs;
+    use std::io::{Read, Write};
+
+    struct FakeBrowser {
+        result: Result<BrowserCaptureData, BrowserError>,
+    }
+
+    impl BrowserBackend for FakeBrowser {
+        fn capture<'a>(
+            &'a self,
+            _url: &'a Url,
+            _engine: BrowserEngine,
+            _timeout: Duration,
+            _scheduler: &'a Arc<Scheduler>,
+        ) -> BrowserFuture<'a, Result<BrowserCaptureData, BrowserError>> {
+            let result = self.result.clone();
+            Box::pin(async move { result })
+        }
+
+        fn close<'a>(&'a self) -> BrowserFuture<'a, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    fn fake_context(
+        destination: PathBuf,
+        plan: RenderPlan,
+        result: Result<BrowserCaptureData, BrowserError>,
+    ) -> RunContext {
+        let config = CaptureConfig::new(&destination)
+            .with_delay(Duration::ZERO)
+            .with_retries(0)
+            .with_timeout(Duration::from_secs(5));
+        RunContext {
+            http: HttpClient::new(&config).expect("test HTTP client"),
+            scheduler: Arc::new(Scheduler::new(1, Duration::ZERO)),
+            destination,
+            full: false,
+            plan,
+            engine: BrowserEngine::Chromium,
+            timeout: Duration::from_secs(5),
+            browser: Arc::new(FakeBrowser { result }),
+        }
+    }
+
+    fn valid_url(raw: &str) -> ValidUrl {
+        let parsed = naming::parse_http_url(raw).expect("valid test URL");
+        let normalized = naming::normalized_url_string(&parsed);
+        ValidUrl {
+            original: raw.to_string(),
+            parsed,
+            normalized,
+        }
+    }
+
+    fn serve_html_once(body: String) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fixture");
+        let port = listener.local_addr().expect("fixture addr").port();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{port}/page"), handle)
+    }
+
+    fn shell_usable_html() -> String {
+        "<!DOCTYPE html><html><head><title>Shell</title></head><body>\
+         <div id=\"root\"></div><script src=\"/app.js\"></script>\
+         <p>Fallback paragraph with short meaningful prose.</p></body></html>"
+            .to_string()
+    }
+
+    fn shell_unusable_html() -> String {
+        "<!DOCTYPE html><html><head><title>Shell</title></head><body>\
+         <div id=\"root\"></div><script src=\"/app.js\"></script></body></html>"
+            .to_string()
+    }
+
+    fn test_destination(label: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp/unit-pipeline")
+            .join(format!("{label}-{}", std::process::id()))
+    }
+
+    #[tokio::test]
+    async fn fake_browser_launch_failure_reports_browser_capture_failed_without_fallback() {
+        let launch_failure = Err(BrowserError::CaptureFailed(
+            "failed to launch browser engine 'chromium': missing shared library".to_string(),
+        ));
+
+        // Forced mode: launch failure is a failed browser_capture_failed entry.
+        let dest = test_destination("forced-launch-failure");
+        let ctx = fake_context(dest.clone(), RenderPlan::Forced, launch_failure.clone());
+        let url = valid_url("https://example.com/page");
+        let entry = process_forced(&ctx, &url, "example.com-page-00000000").await;
+        assert_eq!(entry.status, crate::error::EntryStatus::Failed);
+        assert_eq!(entry.bundle, None);
+        let error = entry.error.expect("failed entry error");
+        assert_eq!(error.code, EntryErrorCode::BrowserCaptureFailed);
+        assert!(error.message.contains("chromium"));
+        assert!(error.message.contains("prerequisites"));
+        assert!(
+            error
+                .message
+                .contains("grubby-hands install-browser chromium")
+        );
+
+        // Auto mode with unusable HTTP fallback: same hard browser_capture_failed error.
+        let (url, server) = serve_html_once(shell_unusable_html());
+        let dest = test_destination("auto-unusable-launch-failure");
+        let ctx = fake_context(dest.clone(), RenderPlan::Auto, launch_failure.clone());
+        let entry = process_auto(&ctx, &valid_url(&url), "127.0.0.1-page-00000000").await;
+        server.join().expect("fixture thread");
+        assert_eq!(entry.status, crate::error::EntryStatus::Failed);
+        assert_eq!(entry.bundle, None);
+        let error = entry.error.expect("failed entry error");
+        assert_eq!(error.code, EntryErrorCode::BrowserCaptureFailed);
+        assert!(error.message.contains("chromium"));
+        assert!(error.message.contains("prerequisites"));
+        assert!(!dest.exists());
+
+        // Auto mode with usable HTTP HTML: launch failure falls back to the HTTP bundle.
+        let (url, server) = serve_html_once(shell_usable_html());
+        let dest = test_destination("auto-usable-launch-failure");
+        let _ = fs::remove_dir_all(&dest);
+        fs::create_dir_all(&dest).expect("create test destination");
+        let ctx = fake_context(dest.clone(), RenderPlan::Auto, launch_failure);
+        let entry = process_auto(&ctx, &valid_url(&url), "127.0.0.1-page-00000000").await;
+        server.join().expect("fixture thread");
+        assert_eq!(entry.status, crate::error::EntryStatus::Partial);
+        assert_eq!(entry.error, None);
+        assert_eq!(entry.warnings, 1);
+        let bundle = dest.join(entry.bundle.as_deref().expect("bundle path"));
+        let metadata = read_json(&bundle.join("metadata.json"));
+        assert_eq!(metadata["fetch"]["mode"], "http");
+        assert_eq!(metadata["warnings"][0]["code"], "render_fallback_failed");
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[tokio::test]
+    async fn fake_browser_validation_hard_failures_do_not_fall_back_to_http_in_auto() {
+        let oversized = "x".repeat(MAX_DOM_BYTES + 1);
+        let cases = [
+            (
+                data("data:text/html,hello", Some(200), None, "<p>x</p>"),
+                EntryErrorCode::NonHttpUrl,
+                None,
+            ),
+            (
+                data(
+                    "https://user:pass@example.com/x",
+                    Some(200),
+                    Some("text/html"),
+                    "<p>x</p>",
+                ),
+                EntryErrorCode::CredentialsInUrl,
+                None,
+            ),
+            (
+                data(
+                    "https://example.com/big",
+                    Some(200),
+                    Some("text/html"),
+                    &oversized,
+                ),
+                EntryErrorCode::BodyTooLarge,
+                None,
+            ),
+            (
+                data(
+                    "https://example.com/missing",
+                    Some(404),
+                    Some("text/html"),
+                    "<p>not found</p>",
+                ),
+                EntryErrorCode::HttpStatus,
+                Some(404),
+            ),
+            (
+                data(
+                    "https://example.com/plain",
+                    Some(200),
+                    Some("text/plain"),
+                    "text",
+                ),
+                EntryErrorCode::UnsupportedMediaType,
+                None,
+            ),
+            (
+                data(
+                    "https://example.com/empty",
+                    Some(200),
+                    Some("text/html"),
+                    "<html><body></body></html>",
+                ),
+                EntryErrorCode::NoUsableContent,
+                None,
+            ),
+        ];
+
+        for (idx, (browser_data, expected_code, expected_status)) in cases.into_iter().enumerate() {
+            let (url, server) = serve_html_once(shell_usable_html());
+            let dest = test_destination(&format!("auto-hard-failure-{idx}"));
+            let _ = fs::remove_dir_all(&dest);
+            let ctx = fake_context(dest.clone(), RenderPlan::Auto, Ok(browser_data));
+            let entry = process_auto(&ctx, &valid_url(&url), "127.0.0.1-page-00000000").await;
+            server.join().expect("fixture thread");
+            assert_eq!(
+                entry.status,
+                crate::error::EntryStatus::Failed,
+                "case {idx}: {entry:?}"
+            );
+            assert_eq!(entry.bundle, None, "case {idx}");
+            assert!(!entry.retained, "case {idx}");
+            assert_eq!(entry.warnings, 0, "case {idx}");
+            let error = entry.error.expect("failed entry error");
+            assert_eq!(error.code, expected_code, "case {idx}");
+            assert_eq!(error.http_status, expected_status, "case {idx}");
+            assert!(!dest.exists(), "case {idx} must not create a bundle");
+        }
+    }
+
+    fn read_json(path: &std::path::Path) -> serde_json::Value {
+        let text = fs::read_to_string(path).expect("read metadata json");
+        serde_json::from_str(&text).expect("parse metadata json")
+    }
 
     fn data(
         final_url: &str,

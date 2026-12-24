@@ -226,6 +226,48 @@ fn browser_outcome_hard_failures_have_no_http_fallback() {
 
 #[test]
 #[ignore = "requires installed Playwright chromium; run `grubby-hands install-browser chromium` first"]
+fn forced_render_credential_bearing_final_url_fails_credentials_in_url() {
+    let server = Server::new(|req| match req.path.as_str() {
+        "/cred" => {
+            let host = req.header("host").unwrap_or("127.0.0.1").to_string();
+            Response::redirect(302, &format!("http://user:pass@{host}/final"))
+        }
+        "/final" => Response::html(rendered_article_html()),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("real-browser-credentials");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--render",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            &server.url("/cred"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        1,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "failed", "{entry}");
+    assert_eq!(entry["bundle"], serde_json::Value::Null);
+    assert_eq!(entry["retained"], false);
+    assert_eq!(entry["error"]["code"], "credentials_in_url", "{entry}");
+}
+
+#[test]
+#[ignore = "requires installed Playwright chromium; run `grubby-hands install-browser chromium` first"]
 fn forced_render_failure_retains_prior_bundle_without_http_fallback() {
     let call = Arc::new(AtomicUsize::new(0));
     let call_for_server = call.clone();
@@ -406,6 +448,187 @@ fn navigation_timeout_fails_while_settle_expiry_captures_current_dom() {
 
 #[test]
 #[ignore = "requires installed Playwright chromium; run `grubby-hands install-browser chromium` first"]
+fn forced_render_oversized_rendered_dom_fails_body_too_large() {
+    let server = Server::new(|req| match req.path.as_str() {
+        "/big-dom" => Response::html(
+            r#"<!DOCTYPE html><html><head><title>Big DOM</title></head><body>
+            <main><article><h1>Big DOM</h1><p>Initial small server HTML.</p></article></main>
+            <script>
+              var target = document.createElement('div');
+              target.id = 'huge';
+              target.textContent = 'x'.repeat(9 * 1024 * 1024);
+              document.body.appendChild(target);
+            </script>
+            </body></html>"#,
+        ),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("real-browser-oversize");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--render",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            &server.url("/big-dom"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        1,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "failed", "{entry}");
+    assert_eq!(entry["bundle"], serde_json::Value::Null);
+    assert_eq!(entry["retained"], false);
+    assert_eq!(entry["error"]["code"], "body_too_large", "{entry}");
+    assert!(
+        server.logs().iter().any(|log| {
+            log.path == "/big-dom"
+                && log
+                    .user_agent
+                    .as_deref()
+                    .is_some_and(|ua| !ua.starts_with("grubby-hands"))
+        }),
+        "oversized DOM must come from a browser capture"
+    );
+}
+
+#[test]
+#[ignore = "requires installed Playwright chromium; run `grubby-hands install-browser chromium` first"]
+fn auto_browser_final_url_outside_http_fails_without_http_fallback() {
+    let server = Server::new(|req| match req.path.as_str() {
+        "/redirect-away" => Response::html(
+            r#"<!DOCTYPE html><html><head><title>Redirect Away</title></head><body>
+            <div id="root"></div>
+            <script>
+              window.addEventListener('load', function () {
+                setInterval(function () { document.body.setAttribute('data-tick', String(Date.now())); }, 50);
+                setTimeout(function () { location.href = 'about:blank'; }, 300);
+              });
+            </script>
+            <p>Fallback paragraph with short meaningful prose.</p>
+            </body></html>"#,
+        ),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("real-browser-final-url");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            &server.url("/redirect-away"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        1,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "failed", "{entry}");
+    assert_eq!(entry["bundle"], serde_json::Value::Null);
+    assert_eq!(entry["retained"], false);
+    assert_eq!(entry["error"]["code"], "non_http_url", "{entry}");
+    let logs = server.logs();
+    assert!(
+        logs.iter().any(|log| log.path == "/redirect-away"
+            && log
+                .user_agent
+                .as_deref()
+                .is_some_and(|ua| ua.starts_with("grubby-hands"))),
+        "auto mode must perform the HTTP pre-fetch: {logs:#?}"
+    );
+    assert!(
+        logs.iter().any(|log| log.path == "/redirect-away"
+            && log
+                .user_agent
+                .as_deref()
+                .is_some_and(|ua| !ua.starts_with("grubby-hands"))),
+        "auto mode must use the browser for the JS shell: {logs:#?}"
+    );
+}
+
+#[test]
+#[ignore = "requires installed Playwright chromium; run `grubby-hands install-browser chromium` first"]
+fn auto_browser_hard_failure_does_not_fall_back_to_usable_http() {
+    let server = Server::new(|req| match req.path.as_str() {
+        "/clear" => Response::html(
+            r#"<!DOCTYPE html><html><head><title>Clear</title></head><body>
+            <div id="root"></div>
+            <script>
+              window.addEventListener('load', function () {
+                setTimeout(function () { document.body.innerHTML = ''; }, 10);
+              });
+            </script>
+            <p>Fallback paragraph with short meaningful prose.</p>
+            </body></html>"#,
+        ),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("real-browser-auto-hard");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            &server.url("/clear"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        1,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "failed", "{entry}");
+    assert_eq!(entry["bundle"], serde_json::Value::Null);
+    assert_eq!(entry["retained"], false);
+    assert_eq!(entry["warnings"], 0);
+    assert_eq!(entry["error"]["code"], "no_usable_content", "{entry}");
+    assert!(
+        server.logs().iter().any(|log| {
+            log.path == "/clear"
+                && log
+                    .user_agent
+                    .as_deref()
+                    .is_some_and(|ua| !ua.starts_with("grubby-hands"))
+        }),
+        "hard browser failure must come from a browser capture"
+    );
+}
+
+#[test]
+#[ignore = "requires installed Playwright chromium; run `grubby-hands install-browser chromium` first"]
 fn browser_captures_use_fresh_contexts_sequentially() {
     let server = Server::new(|req| match req.path.as_str() {
         "/set-cookie" => Response::html(
@@ -458,6 +681,17 @@ fn browser_captures_use_fresh_contexts_sequentially() {
     assert!(
         !raw.contains("grubby_test=1"),
         "fresh context must not see cookie from first capture: {raw}"
+    );
+    let logs = server.logs();
+    assert_eq!(
+        logs.len(),
+        2,
+        "each forced capture navigates once: {logs:#?}"
+    );
+    assert_eq!(
+        max_overlap(&logs),
+        1,
+        "browser captures and their host gate must stay sequential: {logs:#?}"
     );
 }
 
@@ -537,6 +771,27 @@ fn forced_render_webkit_records_engine() {
     assert_eq!(metadata["fetch"]["mode"], "browser");
     assert_eq!(metadata["fetch"]["browser"], "webkit");
     assert_eq!(metadata["fetch"]["render_reason"], "forced");
+}
+
+#[test]
+#[ignore = "opt-in: requires installed Playwright chromium; runs the installer and smoke test"]
+fn install_browser_cli_succeeds_and_smoke_tests() {
+    let dir = TestDir::new("real-browser-install");
+    let run = run_cli(&["install-browser", "chromium"], dir.path());
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stdout
+            .contains("installed chromium and verified headless launch"),
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
 }
 
 #[test]
