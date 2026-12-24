@@ -1,0 +1,48 @@
+[package]
+name = "grubby-hands"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Capture explicit public web pages into LLM-ready Markdown bundles"
+license = "MIT"
+publish = false
+
+[lib]
+name = "grubby_hands"
+path = "src/lib.rs"
+
+[[bin]]
+name = "grubby-hands"
+path = "src/main.rs"
+required-features = []
+
+[features]
+default = ["browser"]
+browser = ["dep:playwright-rs"]
+
+[dependencies]
+base64 = "0.22"
+chardetng = "1"
+clap = { version = "4.6", features = ["derive"] }
+dom_smoothie = "0.20"
+encoding_rs = "0.8"
+fastrand = "2"
+fs2 = "0.4"
+html5ever = "0.40"
+httpdate = "1"
+htmd = "0.8"
+humantime = "2"
+markup5ever = "0.40"
+markup5ever_rcdom = "0.40.1"
+percent-encoding = "2"
+playwright-rs = { version = "0.22", optional = true, default-features = false, features = ["ring"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "gzip", "brotli", "deflate", "zstd", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+time = { version = "0.3", features = ["formatting"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "sync", "fs", "io-util", "net"] }
+url = "2.5"
+
+[dev-dependencies]
+flate2 = "1"

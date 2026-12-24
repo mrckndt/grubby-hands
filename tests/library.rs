@@ -1,0 +1,603 @@
+mod common;
+
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+use common::*;
+use grubby_hands::{
+    BrowserEngine, CaptureConfig, CaptureError, CaptureReport, ConfigErrorCode, EntryError,
+    EntryErrorCode, EntryStatus, RenderMode, RunErrorCode, RunErrorInfo,
+};
+
+fn article_html(title: &str) -> String {
+    format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>{title}</title></head><body><main><article><h1>{title}</h1><p>This is a technical library fixture article with enough readable prose for readability extraction to keep it as the main content block.</p></article></main></body></html>"
+    )
+}
+
+fn quiet_config(dest: &Path) -> CaptureConfig {
+    CaptureConfig::new(dest)
+        .with_render_mode(RenderMode::Never)
+        .with_delay(Duration::ZERO)
+        .with_retries(0)
+        .with_concurrency(2)
+        .with_timeout(Duration::from_secs(10))
+}
+
+fn expect_config_error(result: Result<CaptureReport, CaptureError>) -> grubby_hands::ConfigError {
+    match result {
+        Err(CaptureError::Config(err)) => err,
+        other => panic!("expected CaptureError::Config, got {other:?}"),
+    }
+}
+
+fn expect_run_error(
+    result: Result<CaptureReport, CaptureError>,
+) -> (RunErrorCode, String, Option<CaptureReport>) {
+    match result {
+        Err(CaptureError::Run {
+            code,
+            message,
+            partial_report,
+        }) => (code, message, partial_report),
+        other => panic!("expected CaptureError::Run, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn async_capture_writes_bundle_manifest_and_report() {
+    let png = b"\x89PNG\r\n\x1a\nlibrary-png".to_vec();
+    let png_for_handler = png.clone();
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/docs/page" => Response::html(
+            "<!DOCTYPE html><html><head><title>Library Page</title><meta property=\"og:site_name\" content=\"Lib Docs\"></head><body><main><article><h1>Library Page</h1><p>This library fixture article has enough technical prose for readability extraction to keep it as the main content and includes an image below.</p><p><img src=\"/img/pic.png\" alt=\"Picture\"></p></article></main></body></html>",
+        ),
+        "/img/pic.png" => Response::new(200)
+            .with_header("Content-Type", "image/png")
+            .with_body(png_for_handler.clone()),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("library-async");
+    let dest = dir.join("dest");
+    let config = quiet_config(&dest);
+    let url = server.url("/docs/page");
+    let report = grubby_hands::capture(std::slice::from_ref(&url), &config)
+        .await
+        .unwrap();
+
+    assert_eq!(report.schema_version, 1);
+    assert_eq!(report.tool_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(report.destination, dest.to_str().unwrap());
+    assert!(report.error.is_none());
+    assert!(report.started_at.ends_with('Z') && report.started_at.len() == 20);
+    assert!(report.finished_at.ends_with('Z') && report.finished_at.len() == 20);
+    assert_eq!(report.entries.len(), 1);
+    let entry = &report.entries[0];
+    assert_eq!(entry.source_url, url);
+    assert_eq!(entry.final_url.as_deref(), Some(url.as_str()));
+    assert_eq!(entry.status, EntryStatus::Complete);
+    assert!(!entry.retained);
+    assert_eq!(entry.warnings, 0);
+    assert!(entry.error.is_none());
+    let bundle_name = entry.bundle.clone().unwrap();
+    assert!(bundle_name.starts_with(&format!("127.0.0.1-{}-page-", server.port())));
+
+    let manifest = read_json(&dest.join("grubby-hands-manifest.json"));
+    assert_eq!(manifest, serde_json::to_value(&report).unwrap());
+
+    let bundle = dest.join(&bundle_name);
+    let raw = fs::read(bundle.join("raw.html")).unwrap();
+    assert!(raw.starts_with(b"<!DOCTYPE html>"));
+    let metadata = read_json(&bundle.join("metadata.json"));
+    assert_eq!(metadata["schema_version"], 1);
+    assert_eq!(metadata["status"], "complete");
+    assert_eq!(metadata["source_url"], url);
+    assert_eq!(metadata["final_url"], url);
+    assert_eq!(metadata["http_status"], 200);
+    assert_eq!(metadata["fetch"]["mode"], "http");
+    assert!(metadata["fetch"]["browser"].is_null());
+    assert_eq!(metadata["extraction"]["title"], "Library Page");
+    let assets = metadata["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 1);
+    assert_eq!(assets[0]["url"], server.url("/img/pic.png"));
+    assert_eq!(assets[0]["bytes"], png.len() as u64);
+    assert_eq!(assets[0]["sha256"], sha256_hex(&png));
+    assert_eq!(
+        fs::read(bundle.join(assets[0]["path"].as_str().unwrap())).unwrap(),
+        png
+    );
+    let index_text = fs::read_to_string(bundle.join("index.md")).unwrap();
+    let parsed = parse_index_md(&index_text);
+    assert_eq!(
+        parsed.frontmatter.get("title").map(String::as_str),
+        Some("Library Page")
+    );
+    assert!(parsed.body.contains(assets[0]["path"].as_str().unwrap()));
+}
+
+#[tokio::test]
+async fn relative_destination_display_is_lexically_normalized() {
+    let server = Server::new(|_| Response::html(article_html("Relative")));
+    let dir = TestDir::new("library-relative-dest");
+    let raw_dest = dir.join("nested/../dest/./sub");
+    let config = quiet_config(&raw_dest);
+    let report = grubby_hands::capture(&[server.url("/p")], &config)
+        .await
+        .unwrap();
+    let expected = dir.join("dest/sub");
+    assert_eq!(report.destination, expected.to_str().unwrap());
+    assert!(expected.join("grubby-hands-manifest.json").is_file());
+}
+
+#[tokio::test]
+async fn capture_one_writes_single_entry_manifest_overwriting_prior_manifest() {
+    let server = Server::new(|req| match req.path.as_str() {
+        "/one" => Response::html(article_html("One")),
+        "/two" => Response::html(article_html("Two")),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("library-one");
+    let dest = dir.join("dest");
+    let config = quiet_config(&dest);
+    let u1 = server.url("/one");
+    let u2 = server.url("/two");
+
+    let report = grubby_hands::capture(&[u1.clone(), u2.clone()], &config)
+        .await
+        .unwrap();
+    assert_eq!(report.entries.len(), 2);
+    let manifest = read_json(&dest.join("grubby-hands-manifest.json"));
+    assert_eq!(manifest["entries"].as_array().unwrap().len(), 2);
+
+    let report = grubby_hands::capture_one(&u2, &config).await.unwrap();
+    assert_eq!(report.entries.len(), 1);
+    assert_eq!(report.entries[0].source_url, u2);
+    assert_eq!(report.entries[0].status, EntryStatus::Complete);
+    let manifest = read_json(&dest.join("grubby-hands-manifest.json"));
+    assert_eq!(manifest["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(manifest, serde_json::to_value(&report).unwrap());
+}
+
+#[test]
+fn blocking_facade_works_from_synchronous_code() {
+    let server = Server::new(|_| Response::html(article_html("Sync")));
+    let dir = TestDir::new("library-blocking-sync");
+    let dest = dir.join("dest");
+    let config = quiet_config(&dest);
+    let url = server.url("/sync");
+    let report = grubby_hands::capture_one_blocking(&url, &config).unwrap();
+    assert_eq!(report.entries.len(), 1);
+    assert_eq!(report.entries[0].status, EntryStatus::Complete);
+    let manifest = read_json(&dest.join("grubby-hands-manifest.json"));
+    assert_eq!(manifest, serde_json::to_value(&report).unwrap());
+    let bundle = dest.join(report.entries[0].bundle.as_ref().unwrap());
+    assert!(bundle.join("index.md").is_file());
+    assert_eq!(
+        fs::read(bundle.join("raw.html")).unwrap(),
+        article_html("Sync").into_bytes()
+    );
+}
+
+#[tokio::test]
+async fn blocking_facade_works_inside_active_tokio_runtime_without_panicking() {
+    let server = Server::new(|_| Response::html(article_html("InRuntime")));
+    let dir = TestDir::new("library-blocking-runtime");
+    let dest = dir.join("dest");
+    let config = quiet_config(&dest);
+    let url = server.url("/runtime");
+    // This test body is already running inside an active Tokio runtime.
+    let report = grubby_hands::capture_blocking(std::slice::from_ref(&url), &config).unwrap();
+    assert_eq!(report.entries[0].source_url, url);
+    assert_eq!(report.entries[0].status, EntryStatus::Complete);
+    let report = grubby_hands::capture_one_blocking(&url, &config).unwrap();
+    assert_eq!(report.entries.len(), 1);
+    let manifest = read_json(&dest.join("grubby-hands-manifest.json"));
+    assert_eq!(manifest, serde_json::to_value(&report).unwrap());
+}
+
+#[tokio::test]
+async fn config_and_input_errors_are_typed_and_have_no_side_effects() {
+    let server = Server::new(|_| Response::html(article_html("Unused")));
+    let dir = TestDir::new("library-config-errors");
+    let dest = dir.join("dest");
+    let server_url = server.url("/x");
+
+    let base = CaptureConfig::new(&dest).with_render_mode(RenderMode::Never);
+    let invalid_inputs: Vec<Vec<String>> = vec![
+        vec![],
+        vec!["not a url".into()],
+        vec!["ftp://example.com/file".into()],
+        vec!["http://user:pass@127.0.0.1/x".into()],
+        vec!["http://user@127.0.0.1:1/x".to_string()],
+        vec!["".into()],
+    ];
+    for urls in invalid_inputs {
+        let err = expect_config_error(grubby_hands::capture(&urls, &base).await);
+        assert_eq!(err.code, ConfigErrorCode::InvalidInput, "urls {urls:?}");
+        assert!(!err.message.is_empty());
+    }
+    for config in [
+        base.clone().with_concurrency(0),
+        base.clone().with_timeout(Duration::ZERO),
+    ] {
+        let err = expect_config_error(
+            grubby_hands::capture(std::slice::from_ref(&server_url), &config).await,
+        );
+        assert_eq!(err.code, ConfigErrorCode::InvalidInput);
+    }
+    assert!(!dest.exists(), "config errors create no destination");
+    assert!(server.logs().is_empty(), "config errors make no requests");
+
+    #[cfg(not(feature = "browser"))]
+    {
+        let always = base.clone().with_render_mode(RenderMode::Always);
+        let err = expect_config_error(
+            grubby_hands::capture(std::slice::from_ref(&server_url), &always).await,
+        );
+        assert_eq!(err.code, ConfigErrorCode::UnsupportedRenderMode);
+        assert!(!dest.exists());
+        assert!(server.logs().is_empty());
+    }
+
+    // Config errors are also returned from the blocking facade without panicking.
+    let err = expect_config_error(grubby_hands::capture_one_blocking("bad url", &base));
+    assert_eq!(err.code, ConfigErrorCode::InvalidInput);
+    assert!(!dest.exists());
+}
+
+#[tokio::test]
+async fn per_url_failures_are_entries_and_run_level_errors_carry_partial_reports() {
+    let server = Server::new(|req| match req.path.as_str() {
+        "/good" => Response::html(article_html("Good")),
+        "/missing" => Response::new(404).with_header("Content-Type", "text/html"),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("library-outcomes");
+    let u_good = server.url("/good");
+    let u_missing = server.url("/missing");
+
+    // Per-URL failures are entries in Ok(report) and the manifest is written.
+    let dest = dir.join("mixed");
+    let config = quiet_config(&dest);
+    let report = grubby_hands::capture(&[u_good.clone(), u_missing.clone()], &config)
+        .await
+        .unwrap();
+    assert!(report.error.is_none());
+    assert_eq!(report.entries.len(), 2);
+    assert_eq!(report.entries[0].status, EntryStatus::Complete);
+    assert_eq!(report.entries[1].status, EntryStatus::Failed);
+    assert_eq!(report.entries[1].bundle, None);
+    assert!(!report.entries[1].retained);
+    assert_eq!(report.entries[1].warnings, 0);
+    let err = report.entries[1].error.as_ref().unwrap();
+    assert_eq!(err.code, EntryErrorCode::HttpStatus);
+    assert_eq!(err.http_status, Some(404));
+    let manifest = read_json(&dest.join("grubby-hands-manifest.json"));
+    assert_eq!(manifest, serde_json::to_value(&report).unwrap());
+
+    // destination_unusable -> Run error without entries.
+    let file_dest = dir.join("a-file");
+    fs::write(&file_dest, b"file").unwrap();
+    let (code, message, partial) = expect_run_error(
+        grubby_hands::capture(std::slice::from_ref(&u_good), &quiet_config(&file_dest)).await,
+    );
+    assert_eq!(code, RunErrorCode::DestinationUnusable);
+    assert!(!message.is_empty());
+    assert!(partial.is_none());
+
+    // destination_lock_failed -> Run error without entries.
+    let blocked = dir.join("blocked");
+    fs::create_dir_all(blocked.join(".grubby-hands.lock")).unwrap();
+    let (code, _, partial) = expect_run_error(
+        grubby_hands::capture(std::slice::from_ref(&u_good), &quiet_config(&blocked)).await,
+    );
+    assert_eq!(code, RunErrorCode::DestinationLockFailed);
+    assert!(partial.is_none());
+
+    // manifest_write_failed -> Run error carrying finalized entries in order.
+    let manifest_dest = dir.join("manifest-blocked");
+    fs::create_dir_all(manifest_dest.join("grubby-hands-manifest.json")).unwrap();
+    fs::write(
+        manifest_dest
+            .join("grubby-hands-manifest.json")
+            .join("sentinel"),
+        b"x",
+    )
+    .unwrap();
+    let (code, message, partial) = expect_run_error(
+        grubby_hands::capture(
+            &[u_good.clone(), u_missing.clone()],
+            &quiet_config(&manifest_dest),
+        )
+        .await,
+    );
+    assert_eq!(code, RunErrorCode::ManifestWriteFailed);
+    assert!(!message.is_empty());
+    let partial = partial.expect("manifest failure carries a partial report");
+    assert_eq!(
+        partial.error.as_ref().unwrap().code,
+        RunErrorCode::ManifestWriteFailed
+    );
+    assert_eq!(partial.entries.len(), 2);
+    assert_eq!(partial.entries[0].source_url, u_good);
+    assert_eq!(partial.entries[0].status, EntryStatus::Complete);
+    assert_eq!(partial.entries[1].source_url, u_missing);
+    assert_eq!(partial.entries[1].status, EntryStatus::Failed);
+    // The bundle from the completed URL exists, while the manifest placeholder is untouched.
+    let bundle = manifest_dest.join(partial.entries[0].bundle.as_ref().unwrap());
+    assert!(bundle.join("index.md").is_file());
+    assert!(
+        manifest_dest
+            .join("grubby-hands-manifest.json")
+            .join("sentinel")
+            .is_file()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runs_sharing_destination_serialize_and_different_destinations_run_concurrently() {
+    let server = Server::new(|req| match req.path.as_str() {
+        "/a" | "/b" | "/c" | "/d" => {
+            Response::html(article_html("Concurrency")).with_delay(Duration::from_millis(220))
+        }
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("library-lock-concurrency");
+
+    // Same destination: runs serialize across the whole run, so requests never overlap.
+    let shared_dest = dir.join("shared");
+    let config_a = quiet_config(&shared_dest);
+    let config_b = quiet_config(&shared_dest);
+    let urls_a = vec![server.url("/a")];
+    let urls_b = vec![server.url("/b")];
+    let (result_a, result_b) = tokio::join!(
+        grubby_hands::capture(&urls_a, &config_a),
+        grubby_hands::capture(&urls_b, &config_b)
+    );
+    let report_a = result_a.unwrap();
+    let report_b = result_b.unwrap();
+    assert_eq!(report_a.entries[0].status, EntryStatus::Complete);
+    assert_eq!(report_b.entries[0].status, EntryStatus::Complete);
+    let shared_logs = server.logs();
+    assert_eq!(shared_logs.len(), 2, "{shared_logs:#?}");
+    assert_eq!(
+        max_overlap(&shared_logs),
+        1,
+        "same-destination runs must serialize"
+    );
+    let manifest = read_json(&shared_dest.join("grubby-hands-manifest.json"));
+    assert_eq!(manifest["entries"].as_array().unwrap().len(), 1);
+    let shared_bundles: Vec<_> = fs::read_dir(&shared_dest)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("127.0.0.1-"))
+        .collect();
+    assert_eq!(shared_bundles.len(), 2);
+
+    // Different destinations: runs proceed concurrently, so requests overlap.
+    server.clear_logs();
+    let dest_c = dir.join("dest-c");
+    let dest_d = dir.join("dest-d");
+    let config_c = quiet_config(&dest_c);
+    let config_d = quiet_config(&dest_d);
+    let urls_c = vec![server.url("/c")];
+    let urls_d = vec![server.url("/d")];
+    let (result_c, result_d) = tokio::join!(
+        grubby_hands::capture(&urls_c, &config_c),
+        grubby_hands::capture(&urls_d, &config_d)
+    );
+    assert_eq!(result_c.unwrap().entries[0].status, EntryStatus::Complete);
+    assert_eq!(result_d.unwrap().entries[0].status, EntryStatus::Complete);
+    let separate_logs = server.logs();
+    assert_eq!(separate_logs.len(), 2);
+    assert_eq!(
+        max_overlap(&separate_logs),
+        2,
+        "different-destination runs should proceed concurrently: {separate_logs:#?}"
+    );
+}
+
+#[test]
+fn public_error_status_and_report_types_serialize_as_specified() {
+    assert_eq!(
+        serde_json::to_value(EntryStatus::Complete).unwrap(),
+        "complete"
+    );
+    assert_eq!(
+        serde_json::to_value(EntryStatus::Partial).unwrap(),
+        "partial"
+    );
+    assert_eq!(serde_json::to_value(EntryStatus::Failed).unwrap(), "failed");
+
+    let entry_errors = [
+        (EntryErrorCode::HttpStatus, "http_status"),
+        (EntryErrorCode::HttpRequestFailed, "http_request_failed"),
+        (EntryErrorCode::RetryAfterTooLong, "retry_after_too_long"),
+        (EntryErrorCode::TooManyRedirects, "too_many_redirects"),
+        (EntryErrorCode::NonHttpUrl, "non_http_url"),
+        (EntryErrorCode::CredentialsInUrl, "credentials_in_url"),
+        (
+            EntryErrorCode::UnsupportedMediaType,
+            "unsupported_media_type",
+        ),
+        (EntryErrorCode::BodyTooLarge, "body_too_large"),
+        (EntryErrorCode::NoUsableContent, "no_usable_content"),
+        (EntryErrorCode::RenderRequired, "render_required"),
+        (EntryErrorCode::BrowserMissing, "browser_missing"),
+        (
+            EntryErrorCode::BrowserCaptureFailed,
+            "browser_capture_failed",
+        ),
+        (EntryErrorCode::Collision, "collision"),
+        (
+            EntryErrorCode::BundleAssemblyFailed,
+            "bundle_assembly_failed",
+        ),
+    ];
+    for (code, wire) in entry_errors {
+        assert_eq!(serde_json::to_value(code).unwrap(), wire);
+        let err = EntryError {
+            code,
+            message: "prose".to_string(),
+            http_status: None,
+        };
+        let value = serde_json::to_value(&err).unwrap();
+        assert_eq!(value["code"], wire);
+        assert_eq!(value["message"], "prose");
+        assert!(
+            value.get("http_status").is_none(),
+            "no http_status key when omitted"
+        );
+    }
+    let with_status = EntryError {
+        code: EntryErrorCode::HttpStatus,
+        message: "failed".to_string(),
+        http_status: Some(503),
+    };
+    let value = serde_json::to_value(&with_status).unwrap();
+    assert_eq!(value["http_status"], 503);
+
+    let run_errors = [
+        (RunErrorCode::DestinationUnusable, "destination_unusable"),
+        (
+            RunErrorCode::DestinationLockFailed,
+            "destination_lock_failed",
+        ),
+        (RunErrorCode::ManifestWriteFailed, "manifest_write_failed"),
+        (RunErrorCode::InternalError, "internal_error"),
+    ];
+    for (code, wire) in run_errors {
+        assert_eq!(serde_json::to_value(code).unwrap(), wire);
+        let info = RunErrorInfo {
+            code,
+            message: "run failed".to_string(),
+        };
+        let value = serde_json::to_value(&info).unwrap();
+        assert_eq!(value["code"], wire);
+        assert_eq!(value["message"], "run failed");
+    }
+
+    // Public report/entry fields are plain data and round-trip.
+    let report = CaptureReport {
+        schema_version: 1,
+        tool_version: "0.1.0".into(),
+        destination: ".".into(),
+        started_at: "2026-12-24T00:00:00Z".into(),
+        finished_at: "2026-12-24T00:00:01Z".into(),
+        error: None,
+        entries: vec![grubby_hands::CaptureEntry {
+            source_url: "https://example.com/".into(),
+            final_url: Some("https://example.com/".into()),
+            status: EntryStatus::Failed,
+            bundle: Some("example.com-index-00000000".into()),
+            retained: true,
+            warnings: 2,
+            error: Some(with_status),
+        }],
+    };
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["destination"], ".");
+    assert!(json["error"].is_null());
+    assert_eq!(json["entries"][0]["status"], "failed");
+    assert_eq!(json["entries"][0]["retained"], true);
+    assert_eq!(json["entries"][0]["warnings"], 2);
+    assert_eq!(json["entries"][0]["error"]["http_status"], 503);
+    let round_trip: CaptureReport = serde_json::from_value(json).unwrap();
+    assert_eq!(round_trip, report);
+}
+
+#[cfg(feature = "browser")]
+#[test]
+fn browser_feature_exposes_installer_types_and_engine_enum() {
+    use grubby_hands::{InstallError, InstallStage};
+    let _installer = grubby_hands::install_browser;
+    let install = InstallError {
+        stage: InstallStage::Install,
+        message: "install failed".into(),
+    };
+    assert!(install.to_string().contains("install"));
+    let smoke = InstallError {
+        stage: InstallStage::SmokeTest,
+        message: "launch failed".into(),
+    };
+    assert!(smoke.to_string().contains("smoke test"));
+    assert_eq!(BrowserEngine::Chromium.as_str(), "chromium");
+    assert_eq!(BrowserEngine::Firefox.as_str(), "firefox");
+    assert_eq!(BrowserEngine::WebKit.as_str(), "webkit");
+}
+
+#[cfg(feature = "browser")]
+#[tokio::test]
+async fn browser_build_accepts_forced_render_config_before_input_validation() {
+    let dir = TestDir::new("library-browser-config");
+    let dest = dir.join("dest");
+    let config = CaptureConfig::new(&dest)
+        .with_render_mode(RenderMode::Always)
+        .with_browser(BrowserEngine::Firefox);
+    let err = expect_config_error(grubby_hands::capture(&["not a url".into()], &config).await);
+    assert_eq!(err.code, ConfigErrorCode::InvalidInput);
+    assert!(!dest.exists());
+}
+
+#[cfg(not(feature = "browser"))]
+#[tokio::test]
+async fn http_only_build_auto_behaves_http_only_and_selection_is_inert() {
+    let shell_usable = "<!DOCTYPE html><html><head><title>Shell</title></head><body><div id=\"root\"></div><script src=\"/app.js\"></script><p>Fallback paragraph with short meaningful prose.</p></body></html>";
+    let shell_unusable = "<!DOCTYPE html><html><head><title>Shell Only</title></head><body><div id=\"root\"></div><script src=\"/app.js\"></script></body></html>";
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/shell-usable" => Response::html(shell_usable),
+        "/shell-unusable" => Response::html(shell_unusable),
+        "/plain" => Response::html(article_html("Plain")),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("library-http-only");
+
+    // Auto on usable shell completes with render_skipped; browser selection is inert.
+    let dest = dir.join("auto-usable");
+    let config = CaptureConfig::new(&dest)
+        .with_browser(BrowserEngine::WebKit)
+        .with_delay(Duration::ZERO)
+        .with_retries(0);
+    let report = grubby_hands::capture(&[server.url("/shell-usable")], &config)
+        .await
+        .unwrap();
+    assert_eq!(report.entries[0].status, EntryStatus::Complete);
+    assert_eq!(report.entries[0].warnings, 1);
+    let bundle = dest.join(report.entries[0].bundle.as_ref().unwrap());
+    let metadata = read_json(&bundle.join("metadata.json"));
+    assert_eq!(metadata["fetch"]["mode"], "http");
+    assert!(metadata["fetch"]["browser"].is_null());
+    assert!(metadata["fetch"]["render_reason"].is_null());
+    assert_eq!(metadata["warnings"][0]["code"], "render_skipped");
+
+    // Auto on unusable shell is a per-URL failure (still Ok(report)) with render_required.
+    let dest = dir.join("auto-unusable");
+    let config = quiet_config_http_only(&dest);
+    let report = grubby_hands::capture(&[server.url("/shell-unusable")], &config)
+        .await
+        .unwrap();
+    assert_eq!(report.entries[0].status, EntryStatus::Failed);
+    assert_eq!(
+        report.entries[0].error.as_ref().unwrap().code,
+        EntryErrorCode::RenderRequired
+    );
+    assert_eq!(server.count("/app.js"), 0);
+
+    // Plain capture works.
+    let dest = dir.join("plain");
+    let config = quiet_config_http_only(&dest);
+    let report = grubby_hands::capture(&[server.url("/plain")], &config)
+        .await
+        .unwrap();
+    assert_eq!(report.entries[0].status, EntryStatus::Complete);
+}
+
+#[cfg(not(feature = "browser"))]
+fn quiet_config_http_only(dest: &Path) -> CaptureConfig {
+    CaptureConfig::new(dest)
+        .with_delay(Duration::ZERO)
+        .with_retries(0)
+        .with_browser(BrowserEngine::WebKit)
+}

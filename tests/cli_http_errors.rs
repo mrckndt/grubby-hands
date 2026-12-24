@@ -1,0 +1,1482 @@
+mod common;
+
+use std::fs;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+use common::*;
+
+fn article_html(title: &str, text: &str) -> String {
+    format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>{title}</title></head><body><main><article><h1>{title}</h1><p>{text}</p></article></main></body></html>"
+    )
+}
+
+fn valid_page() -> String {
+    article_html(
+        "Sample Page",
+        "This is a sufficiently long technical article paragraph so that readability keeps it as the main content of the captured page.",
+    )
+}
+
+#[test]
+fn custom_user_agent_is_sent_on_pages_redirects_and_images() {
+    let server = Server::new(|req| match req.path.as_str() {
+        "/start" => Response::redirect(302, "/page"),
+        "/page" => Response::html(
+            "<!DOCTYPE html><html><head><title>UA</title></head><body><main><article><h1>UA</h1><p>This page checks that the configured user agent reaches every plain HTTP request including redirect hops and content images.</p><img src=\"/img.png\" alt=\"img\"></article></main></body></html>",
+        ),
+        "/img.png" => Response::new(200)
+            .with_header("Content-Type", "image/png")
+            .with_body(b"png".to_vec()),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("user-agent");
+    let dest = dir.join("dest");
+    let agent = "CustomAgent/9.0 (+contact@example.test)";
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--user-agent",
+            agent,
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/start"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let logs = server.logs();
+    assert_eq!(logs.len(), 3, "{logs:#?}");
+    for log in logs {
+        assert_eq!(log.user_agent.as_deref(), Some(agent), "path {}", log.path);
+    }
+}
+
+#[test]
+fn preflight_usage_errors_exit_2_without_network_or_filesystem_effects() {
+    let server = Server::new(|_| Response::html(valid_page()));
+    let dir = TestDir::new("preflight");
+    let dest = dir.join("dest");
+    let dest_str = dest.to_str().unwrap();
+    let url = server.url("/ok");
+    let credentialed = format!("http://user:pass@127.0.0.1:{}/x", server.port());
+    let cases: Vec<Vec<String>> = vec![
+        vec![
+            "--dir".into(),
+            dest_str.into(),
+            "--json".into(),
+            "not a url".into(),
+        ],
+        vec![
+            "--dir".into(),
+            dest_str.into(),
+            "--json".into(),
+            "ftp://example.com/file".into(),
+        ],
+        vec![
+            "--dir".into(),
+            dest_str.into(),
+            "--json".into(),
+            "file:///etc/passwd".into(),
+        ],
+        vec![
+            "--dir".into(),
+            dest_str.into(),
+            "--json".into(),
+            credentialed,
+        ],
+        vec![
+            "--dir".into(),
+            dest_str.into(),
+            "--json".into(),
+            "--render".into(),
+            "--no-render".into(),
+            url.clone(),
+        ],
+        vec![
+            "--dir".into(),
+            dest_str.into(),
+            "--json".into(),
+            "--delay".into(),
+            "nope".into(),
+            url.clone(),
+        ],
+        vec![
+            "--dir".into(),
+            dest_str.into(),
+            "--json".into(),
+            "--concurrency".into(),
+            "0".into(),
+            url.clone(),
+        ],
+        vec![
+            "--dir".into(),
+            dest_str.into(),
+            "--json".into(),
+            "--concurrency".into(),
+            "abc".into(),
+            url.clone(),
+        ],
+        vec![
+            "--dir".into(),
+            dest_str.into(),
+            "--json".into(),
+            "--retries".into(),
+            "-1".into(),
+            url.clone(),
+        ],
+        vec![
+            "--dir".into(),
+            dest_str.into(),
+            "--json".into(),
+            "--timeout".into(),
+            "0s".into(),
+            url.clone(),
+        ],
+        vec!["--dir".into(), dest_str.into(), "--json".into()],
+        vec![
+            "--dir".into(),
+            dest_str.into(),
+            "--unknown-flag".into(),
+            url.clone(),
+        ],
+    ];
+    for args in cases {
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let run = run_cli(&arg_refs, dir.path());
+        assert_eq!(
+            run.code(),
+            2,
+            "args {args:?}\nstdout:\n{}\nstderr:\n{}",
+            run.stdout,
+            run.stderr
+        );
+        assert!(
+            run.stdout.is_empty(),
+            "preflight errors must emit no JSON/prose on stdout for {args:?}: {}",
+            run.stdout
+        );
+        assert!(
+            !run.stderr.is_empty(),
+            "usage error should explain itself: {args:?}"
+        );
+        assert!(
+            !dest.exists(),
+            "destination must not be created for {args:?}"
+        );
+        assert!(
+            server.logs().is_empty(),
+            "no request may start for {args:?}"
+        );
+    }
+
+    let help = run_cli(&["--help"], dir.path());
+    assert_eq!(help.code(), 0);
+    assert!(
+        help.stdout.contains("Usage: grubby-hands"),
+        "{}",
+        help.stdout
+    );
+    assert!(help.stdout.contains("--delay"));
+    assert!(help.stdout.contains("--concurrency"));
+    assert!(help.stdout.contains("--no-render"));
+    let version = run_cli(&["--version"], dir.path());
+    assert_eq!(version.code(), 0);
+    assert!(version.stdout.trim().ends_with(env!("CARGO_PKG_VERSION")));
+}
+
+#[test]
+fn destination_unusable_and_lock_failed_are_run_level_errors() {
+    let server = Server::new(|_| Response::html(valid_page()));
+    let dir = TestDir::new("dest-errors");
+    let url = server.url("/ok");
+
+    // Regular file destination -> destination_unusable (JSON report, exit 1, zero requests).
+    let file_dest = dir.join("regular-file");
+    fs::write(&file_dest, b"keep me").unwrap();
+    let run = run_cli(
+        &[
+            "--dir",
+            file_dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            &url,
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        1,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    assert_eq!(report["error"]["code"], "destination_unusable");
+    assert_eq!(report["entries"], serde_json::json!([]));
+    assert_eq!(fs::read(&file_dest).unwrap(), b"keep me");
+    assert!(server.logs().is_empty());
+
+    // Human mode reports the error on stderr.
+    let run = run_cli(
+        &["--dir", file_dest.to_str().unwrap(), "--delay", "0", &url],
+        dir.path(),
+    );
+    assert_eq!(run.code(), 1);
+    assert!(
+        run.stderr.contains("destination_unusable"),
+        "{}",
+        run.stderr
+    );
+    assert!(run.stdout.is_empty());
+    assert!(server.logs().is_empty());
+
+    // Directory occupying the lock path -> destination_lock_failed.
+    let blocked = dir.join("blocked-dest");
+    fs::create_dir_all(blocked.join(".grubby-hands.lock")).unwrap();
+    let run = run_cli(
+        &[
+            "--dir",
+            blocked.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            &url,
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        1,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    assert_eq!(report["error"]["code"], "destination_lock_failed");
+    assert_eq!(report["entries"], serde_json::json!([]));
+    assert!(blocked.join(".grubby-hands.lock").is_dir());
+    assert!(server.logs().is_empty());
+
+    // Destination cannot be created because a parent is a file -> destination_unusable.
+    let under_file = file_dest.join("child");
+    let run = run_cli(
+        &[
+            "--dir",
+            under_file.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            &url,
+        ],
+        dir.path(),
+    );
+    assert_eq!(run.code(), 1);
+    let report = run.json();
+    assert_eq!(report["error"]["code"], "destination_unusable");
+    assert!(server.logs().is_empty());
+}
+
+#[test]
+fn default_destination_is_cwd_and_human_summary_goes_to_stdout() {
+    let server = Server::new(|_| Response::html(valid_page()));
+    let dir = TestDir::new("default-cwd");
+    let url = server.url("/ok");
+    let run = run_cli(&["--delay", "0", &url], dir.path());
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr.is_empty(),
+        "no logs expected on success: {}",
+        run.stderr
+    );
+    assert!(run.stdout.contains("complete"), "{}", run.stdout);
+    assert!(
+        run.stdout.contains("grubby-hands-manifest.json"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        !run.stdout.contains("\"schema_version\""),
+        "human output must not be JSON"
+    );
+    let manifest = read_json(&dir.join("grubby-hands-manifest.json"));
+    assert_eq!(manifest["destination"], ".");
+    let bundle = manifest["entries"][0]["bundle"].as_str().unwrap();
+    assert!(run.stdout.contains(bundle), "{}", run.stdout);
+    assert!(dir.join(bundle).join("index.md").is_file());
+    assert!(dir.join(".grubby-hands.lock").is_file());
+}
+
+#[test]
+fn dedupe_normalized_urls_and_deterministic_bundle_names() {
+    let server = Server::new(|_| Response::html(valid_page()));
+    let base = server.base();
+    let dir = TestDir::new("dedupe-naming");
+    let dest = dir.join("dest");
+    let port: u16 = base.rsplit(':').next().unwrap().parse().unwrap();
+    let u1 = format!("HTTP://127.0.0.1:{port}/a/./page#frag");
+    let u2 = format!("http://127.0.0.1:{port}/a/page#other");
+    let u3 = format!("http://127.0.0.1:{port}/a/page?x=1");
+    let u4 = format!("http://127.0.0.1:{port}/a/page?x=2");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            &u1,
+            &u2,
+            &u3,
+            &u4,
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entries = report["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["source_url"], u1);
+    assert_eq!(
+        entries[0]["final_url"],
+        format!("http://127.0.0.1:{port}/a/page")
+    );
+    assert_eq!(entries[1]["source_url"], u3);
+    assert_eq!(entries[1]["final_url"], u3);
+    assert_eq!(entries[2]["source_url"], u4);
+    assert_eq!(entries[2]["final_url"], u4);
+    // Only three network fetches: the two normalized duplicates collapse.
+    assert_eq!(server.paths().len(), 3);
+    assert_eq!(server.count("/a/page"), 1);
+    assert_eq!(server.count("/a/page?x=1"), 1);
+    assert_eq!(server.count("/a/page?x=2"), 1);
+
+    let host = format!("127.0.0.1-{port}");
+    let expected_plain = format!(
+        "{host}-page-{}",
+        &sha256_hex(format!("http://127.0.0.1:{port}/a/page").as_bytes())[..8]
+    );
+    let expected_x1 = format!("{host}-page-{}", &sha256_hex(u3.as_bytes())[..8]);
+    let expected_x2 = format!("{host}-page-{}", &sha256_hex(u4.as_bytes())[..8]);
+    assert_eq!(entries[0]["bundle"], expected_plain);
+    assert_eq!(entries[1]["bundle"], expected_x1);
+    assert_eq!(entries[2]["bundle"], expected_x2);
+    assert_ne!(expected_x1, expected_x2);
+    for name in [&expected_plain, &expected_x1, &expected_x2] {
+        assert!(dest.join(name).join("metadata.json").is_file(), "{name}");
+    }
+    // First occurrence keeps its source_url in metadata.
+    let metadata = read_json(&dest.join(&expected_plain).join("metadata.json"));
+    assert_eq!(metadata["source_url"], u1);
+    assert_eq!(
+        metadata["final_url"],
+        format!("http://127.0.0.1:{port}/a/page")
+    );
+
+    // Re-running a fragment variant fetches again and overwrites the same owned bundle.
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            &u2,
+        ],
+        dir.path(),
+    );
+    assert_eq!(run.code(), 0);
+    let report = run.json();
+    assert_eq!(report["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(report["entries"][0]["bundle"], expected_plain);
+    assert_eq!(report["entries"][0]["retained"], false);
+    assert_eq!(server.count("/a/page"), 2);
+    let metadata = read_json(&dest.join(&expected_plain).join("metadata.json"));
+    assert_eq!(metadata["source_url"], u2);
+    // Manifest was overwritten with only this run's entry.
+    let manifest = read_json(&dest.join("grubby-hands-manifest.json"));
+    assert_eq!(manifest["entries"].as_array().unwrap().len(), 1);
+}
+
+fn charset_server() -> Server {
+    Server::new(|req| match req.path.as_str() {
+        "/win1252" => {
+            let mut body = Vec::new();
+            body.extend_from_slice(b"<!DOCTYPE html><html><head><title>Caf\xe9 page</title></head><body><article><h1>Charset</h1><p>");
+            body.extend_from_slice(b"Caf\xe9 r\xe9sum\xe9 na\xefve d\xe9j\xe0 vu. This paragraph is long enough for readability with plenty of words and details. ");
+            body.extend_from_slice(b"Caf\xe9 r\xe9sum\xe9 na\xefve d\xe9j\xe0 vu. Another sentence with enough content so the article is kept as the main readable body.</p></article></body></html>");
+            Response::new(200)
+                .with_header("Content-Type", "text/html; charset=windows-1252")
+                .with_body(body)
+        }
+        "/sjis" => {
+            let (jp, _, _) = encoding_rs::SHIFT_JIS.encode("テスト ドキュメント 日本語の技術記事");
+            let mut body = Vec::new();
+            body.extend_from_slice(
+                b"<!DOCTYPE html><html><head><meta charset=\"shift_jis\"><title>",
+            );
+            body.extend_from_slice(&jp);
+            body.extend_from_slice(b"</title></head><body><article><h1>Guide</h1><p>");
+            body.extend_from_slice(&jp);
+            body.extend_from_slice(b" This paragraph is long enough for readability to keep the article as main content with lots of technical words and details.</p><p>");
+            body.extend_from_slice(&jp);
+            body.extend_from_slice(b"</p></article></body></html>");
+            Response::new(200)
+                .with_header("Content-Type", "text/html")
+                .with_body(body)
+        }
+        "/utf16bom" => {
+            let html = "<!DOCTYPE html><html><head><title>UTF16</title></head><body><article><h1>BOM Page</h1><p>Hello 世界 - this paragraph is long enough for readability to keep as main content with many technical words and details.</p></article></body></html>";
+            let mut bytes = vec![0xff, 0xfe];
+            for unit in html.encode_utf16() {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            Response::new(200)
+                .with_header("Content-Type", "text/html; charset=windows-1252")
+                .with_body(bytes)
+        }
+        "/conflict" => {
+            let mut body = Vec::new();
+            body.extend_from_slice(b"<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Conflict</title></head><body><article><h1>HTTP wins</h1><p>Caf\xe9 r\xe9sum\xe9 with a sufficiently long sentence for the readability extraction to keep this article as the main readable content of the page.</p></article></body></html>");
+            Response::new(200)
+                .with_header("Content-Type", "text/html; charset=windows-1252")
+                .with_body(body)
+        }
+        "/nocharset" => {
+            let mut body = Vec::new();
+            body.extend_from_slice(b"<!DOCTYPE html><html><head><title>No charset</title></head><body><article><h1>Detection</h1><p>");
+            for _ in 0..8 {
+                body.extend_from_slice(
+                    b"na\xefve caf\xe9 r\xe9sum\xe9 d\xe9j\xe0 vu \xe0 la cr\xe8me br\xfbl\xe9e. ",
+                );
+            }
+            body.extend_from_slice(b"</p></article></body></html>");
+            Response::new(200)
+                .with_header("Content-Type", "text/html")
+                .with_body(body)
+        }
+        _ => Response::new(404).without_content_type(),
+    })
+}
+
+#[test]
+fn charset_decoding_precedence_keeps_raw_html_byte_exact() {
+    let server = charset_server();
+    let dir = TestDir::new("charset");
+    let cases: Vec<(&str, Vec<&str>)> = vec![
+        ("/win1252", vec!["Café", "résumé", "naïve", "déjà"]),
+        ("/sjis", vec!["テスト", "ドキュメント", "日本語の技術記事"]),
+        ("/utf16bom", vec!["Hello 世界"]),
+        ("/conflict", vec!["Café", "résumé"]),
+        ("/nocharset", vec!["naïve", "café", "résumé"]),
+    ];
+    for (index, (path, expected)) in cases.iter().enumerate() {
+        let dest = dir.join(&format!("dest-{index}"));
+        let url = server.url(path);
+        let run = run_cli(
+            &[
+                "--dir",
+                dest.to_str().unwrap(),
+                "--json",
+                "--delay",
+                "0",
+                "--retries",
+                "0",
+                "--no-render",
+                &url,
+            ],
+            dir.path(),
+        );
+        assert_eq!(
+            run.code(),
+            0,
+            "path {path}\nstdout:\n{}\nstderr:\n{}",
+            run.stdout,
+            run.stderr
+        );
+        let report = run.json();
+        assert_eq!(
+            report["entries"][0]["status"], "complete",
+            "path {path}: {report}"
+        );
+        let bundle = dest.join(report["entries"][0]["bundle"].as_str().unwrap());
+        let index_text = fs::read_to_string(bundle.join("index.md")).unwrap();
+        let parsed = parse_index_md(&index_text);
+        for needle in expected {
+            assert!(
+                parsed.body.contains(needle)
+                    || parsed.frontmatter.values().any(|v| v.contains(needle)),
+                "path {path}: missing {needle:?} in index.md:\n{index_text}"
+            );
+        }
+        let raw = fs::read(bundle.join("raw.html")).unwrap();
+        // raw.html is byte-exact; in particular for UTF-16 it starts with the BOM bytes.
+        if *path == "/utf16bom" {
+            assert_eq!(&raw[..2], &[0xff, 0xfe]);
+        } else {
+            assert!(
+                raw.starts_with(b"<!DOCTYPE html>") || raw.starts_with(b"<html>"),
+                "path {path}"
+            );
+        }
+        assert!(!raw.is_empty());
+    }
+
+    // Verify raw bytes are exact for a declared windows-1252 response.
+    let dest = dir.join("raw-exact");
+    let url = server.url("/win1252");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            &url,
+        ],
+        dir.path(),
+    );
+    assert_eq!(run.code(), 0);
+    let report = run.json();
+    let bundle = dest.join(report["entries"][0]["bundle"].as_str().unwrap());
+    let raw = fs::read(bundle.join("raw.html")).unwrap();
+    assert!(
+        raw.contains(&0xe9),
+        "raw bytes must retain windows-1252 0xE9"
+    );
+    assert!(
+        !raw.contains(&0xc3),
+        "raw bytes must not be re-encoded as UTF-8"
+    );
+}
+
+#[test]
+fn streaming_size_bounds_apply_to_chunked_and_compressed_bodies() {
+    const MAX_HTML: usize = 8 * 1024 * 1024;
+    const MAX_IMAGE: usize = 4 * 1024 * 1024;
+
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/chunked-big" => {
+            let mut body = Vec::with_capacity(MAX_HTML + 200);
+            body.extend_from_slice(b"<html><body><article><p>");
+            body.resize(MAX_HTML + 100, b'a');
+            body.extend_from_slice(b"</p></article></body></html>");
+            Response::html("")
+                .with_body(body)
+                .chunked(64 * 1024, Duration::ZERO)
+        }
+        "/gzip-big" => {
+            let mut raw = Vec::with_capacity(MAX_HTML + 200);
+            raw.extend_from_slice(b"<html><body><article><p>");
+            raw.resize(MAX_HTML + 100, b'a');
+            raw.extend_from_slice(b"</p></article></body></html>");
+            let compressed = gzip(&raw);
+            assert!(compressed.len() < 1024 * 1024);
+            Response::new(200)
+                .with_header("Content-Type", "text/html")
+                .with_header("Content-Encoding", "gzip")
+                .with_body(compressed)
+        }
+        "/header-too-big" => {
+            Response::html(valid_page()).with_header("Content-Length", "999999999")
+        }
+        "/doc-img" => Response::html(
+            "<!DOCTYPE html><html><head><title>Image page</title></head><body><article><h1>Image page</h1><p>This page has enough technical prose for readability to keep the article as the main content of the document.</p><img src=\"/big.png\" alt=\"big image\"></article></body></html>",
+        ),
+        "/big.png" => {
+            let mut body = Vec::with_capacity(MAX_IMAGE + 10);
+            body.resize(MAX_IMAGE + 5, b'B');
+            Response::new(200)
+                .with_header("Content-Type", "image/png")
+                .with_body(body)
+                .chunked(512 * 1024, Duration::ZERO)
+        }
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("bounds");
+
+    for path in ["/chunked-big", "/gzip-big", "/header-too-big"] {
+        let dest = dir.join(path.trim_start_matches('/'));
+        let url = server.url(path);
+        let run = run_cli(
+            &[
+                "--dir",
+                dest.to_str().unwrap(),
+                "--json",
+                "--delay",
+                "0",
+                "--retries",
+                "0",
+                "--no-render",
+                &url,
+            ],
+            dir.path(),
+        );
+        assert_eq!(
+            run.code(),
+            1,
+            "path {path}\nstdout:\n{}\nstderr:\n{}",
+            run.stdout,
+            run.stderr
+        );
+        let report = run.json();
+        let entry = &report["entries"][0];
+        assert_eq!(entry["status"], "failed", "path {path}: {entry}");
+        assert_eq!(entry["bundle"], serde_json::Value::Null);
+        assert_eq!(entry["retained"], false);
+        assert_eq!(entry["warnings"], 0);
+        assert_eq!(
+            entry["error"]["code"], "body_too_large",
+            "path {path}: {entry}"
+        );
+        assert!(entry["error"].get("http_status").is_none());
+        // No new bundle directory exists.
+        let bundle_dirs: Vec<_> = fs::read_dir(&dest)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("127.0.0.1-"))
+            .collect();
+        assert!(bundle_dirs.is_empty(), "path {path}");
+
+        // Gzip stream really decoded and exceeded the bound in decoded bytes.
+        if path == "/gzip-big" {
+            assert_eq!(server.count(path), 1);
+        }
+    }
+
+    // Oversized content image: partial bundle with image_too_large warning.
+    let dest = dir.join("image-big");
+    let url = server.url("/doc-img");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &url,
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        1,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "partial", "{entry}");
+    assert_eq!(entry["retained"], false);
+    assert_eq!(entry["warnings"], 1);
+    assert!(entry["error"].is_null());
+    let bundle = dest.join(entry["bundle"].as_str().unwrap());
+    let metadata = read_json(&bundle.join("metadata.json"));
+    assert_eq!(metadata["status"], "partial");
+    assert_eq!(metadata["assets"], serde_json::json!([]));
+    assert_eq!(metadata["warnings"][0]["code"], "image_too_large");
+    assert_eq!(metadata["warnings"][0]["url"], server.url("/big.png"));
+    assert!(
+        !bundle.join("assets").exists(),
+        "no assets directory when nothing was saved"
+    );
+    let index_text = fs::read_to_string(bundle.join("index.md")).unwrap();
+    assert!(index_text.contains(&server.url("/big.png")), "{index_text}");
+}
+
+#[test]
+fn redirects_media_types_and_final_status_failures_are_classified() {
+    let server = Server::new(|req| {
+        let path = req.path.as_str();
+        if let Some(rest) = path.strip_prefix("/ok") {
+            let n: u32 = rest.parse().unwrap_or(99);
+            if n >= 10 {
+                return Response::html(valid_page());
+            }
+            return Response::redirect(302, &format!("/ok{}", n + 1));
+        }
+        if let Some(rest) = path.strip_prefix("/bad") {
+            let n: u32 = rest.parse().unwrap_or(99);
+            return Response::redirect(302, &format!("/bad{}", n + 1));
+        }
+        match path {
+            "/nonhttp" => Response::redirect(302, "ftp://example.com/file"),
+            "/credredirect" => Response::redirect(
+                302,
+                &format!("http://user:pass@127.0.0.1:{}/secret", req.header("host").unwrap().rsplit(':').next().unwrap()),
+            ),
+            "/secret" => Response::html(valid_page()),
+            "/forbidden" => Response::new(403).with_header("Content-Type", "text/html").with_body(b"<html><body><p>Forbidden</p></body></html>".to_vec()),
+            "/unauthorized" => Response::new(401).with_header("Content-Type", "text/html").with_body(b"<html><body><p>Unauthorized</p></body></html>".to_vec()),
+            "/notfound" => Response::new(404).with_header("Content-Type", "text/html").with_body(b"<html><body><p>Not found</p></body></html>".to_vec()),
+            "/servererror" => Response::new(500).with_header("Content-Type", "text/html").with_body(b"<html><body><p>Server error</p></body></html>".to_vec()),
+            "/limited" => Response::new(429).with_header("Content-Type", "text/html").with_body(b"<html><body><p>Limited</p></body></html>".to_vec()),
+            "/plain" => Response::new(200).with_header("Content-Type", "text/plain").with_body(b"just text".to_vec()),
+            "/notype" => Response::new(200).without_content_type().with_body(b"<html><body><p>No content type</p></body></html>".to_vec()),
+            "/xhtml" => Response::new(200)
+                .with_header("Content-Type", "application/xhtml+xml; charset=utf-8")
+                .with_body(
+                    b"<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>XHTML</title></head><body><article><h1>XHTML Doc</h1><p>This XHTML document has enough technical prose for readability extraction to keep this article as the main content of the page.</p></article></body></html>".to_vec(),
+                ),
+            "/empty" => Response::html("<html><head><title>Empty</title></head><body></body></html>"),
+            "/imageonly" => Response::html("<html><body><img src=\"/tiny.png\" alt=\"Only an image with alt text\"></body></html>"),
+            "/tiny.png" => Response::new(200).with_header("Content-Type", "image/png").with_body(vec![1, 2, 3, 4]),
+            _ => Response::new(404).without_content_type(),
+        }
+    });
+    let dir = TestDir::new("redirects-media");
+
+    // 10 redirects followed is allowed.
+    let run = run_cli(
+        &[
+            "--dir",
+            dir.join("ok10").to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/ok0"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    assert_eq!(report["entries"][0]["status"], "complete");
+    assert_eq!(report["entries"][0]["source_url"], server.url("/ok0"));
+    assert_eq!(report["entries"][0]["final_url"], server.url("/ok10"));
+    assert_eq!(server.count("/ok10"), 1);
+
+    // 11 redirects -> too_many_redirects and the target after the 11th is never requested.
+    let run = run_cli(
+        &[
+            "--dir",
+            dir.join("bad11").to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/bad0"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(run.code(), 1);
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "failed");
+    assert_eq!(entry["error"]["code"], "too_many_redirects");
+    assert!(entry["error"].get("http_status").is_none());
+    assert_eq!(server.count("/bad0"), 1);
+    assert_eq!(server.count("/bad10"), 1);
+    assert_eq!(server.count("/bad11"), 0);
+
+    // Non-HTTP redirect target.
+    let run = run_cli(
+        &[
+            "--dir",
+            dir.join("nonhttp").to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/nonhttp"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(run.code(), 1);
+    let report = run.json();
+    assert_eq!(report["entries"][0]["error"]["code"], "non_http_url");
+    assert!(report["entries"][0]["error"].get("http_status").is_none());
+
+    // Credential-bearing redirect target is never requested.
+    let run = run_cli(
+        &[
+            "--dir",
+            dir.join("cred").to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/credredirect"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(run.code(), 1);
+    let report = run.json();
+    assert_eq!(report["entries"][0]["error"]["code"], "credentials_in_url");
+    assert_eq!(server.count("/secret"), 0);
+
+    // Final status failures carry http_status; 401/403/500 are never retried.
+    for (path, status) in [
+        ("/forbidden", 403),
+        ("/unauthorized", 401),
+        ("/notfound", 404),
+        ("/servererror", 500),
+    ] {
+        server.clear_logs();
+        let dest = dir.join(path.trim_start_matches('/'));
+        let run = run_cli(
+            &[
+                "--dir",
+                dest.to_str().unwrap(),
+                "--json",
+                "--delay",
+                "0",
+                "--retries",
+                "2",
+                "--no-render",
+                &server.url(path),
+            ],
+            dir.path(),
+        );
+        assert_eq!(run.code(), 1, "path {path}");
+        let report = run.json();
+        let entry = &report["entries"][0];
+        assert_eq!(entry["status"], "failed", "path {path}: {entry}");
+        assert_eq!(
+            entry["error"]["code"], "http_status",
+            "path {path}: {entry}"
+        );
+        assert_eq!(
+            entry["error"]["http_status"], status,
+            "path {path}: {entry}"
+        );
+        assert_eq!(entry["bundle"], serde_json::Value::Null);
+        assert_eq!(entry["retained"], false);
+        assert_eq!(server.count(path), 1, "path {path} must not be retried");
+        assert_eq!(report["error"], serde_json::Value::Null);
+    }
+    // A 429 with no retries left reports the final http_status, not render fallback.
+    server.clear_logs();
+    let dest = dir.join("limited");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/limited"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(run.code(), 1);
+    let report = run.json();
+    assert_eq!(report["entries"][0]["error"]["code"], "http_status");
+    assert_eq!(report["entries"][0]["error"]["http_status"], 429);
+    assert_eq!(server.count("/limited"), 1);
+
+    // Unsupported or missing media types.
+    for (path, code) in [
+        ("/plain", "unsupported_media_type"),
+        ("/notype", "unsupported_media_type"),
+    ] {
+        let dest = dir.join(path.trim_start_matches('/'));
+        let run = run_cli(
+            &[
+                "--dir",
+                dest.to_str().unwrap(),
+                "--json",
+                "--delay",
+                "0",
+                "--retries",
+                "0",
+                "--no-render",
+                &server.url(path),
+            ],
+            dir.path(),
+        );
+        assert_eq!(run.code(), 1, "path {path}");
+        let report = run.json();
+        let entry = &report["entries"][0];
+        assert_eq!(entry["error"]["code"], code, "path {path}: {entry}");
+        assert!(entry["error"].get("http_status").is_none());
+        assert_eq!(entry["bundle"], serde_json::Value::Null);
+    }
+
+    // application/xhtml+xml is accepted.
+    let run = run_cli(
+        &[
+            "--dir",
+            dir.join("xhtml").to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/xhtml"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    assert_eq!(report["entries"][0]["status"], "complete");
+    let bundle = dir
+        .join("xhtml")
+        .join(report["entries"][0]["bundle"].as_str().unwrap());
+    let index_text = fs::read_to_string(bundle.join("index.md")).unwrap();
+    assert!(index_text.contains("XHTML Doc") || index_text.contains("XHTML"));
+
+    // Empty and image-only HTML pages are not JavaScript shells: they fail no_usable_content.
+    for path in ["/empty", "/imageonly"] {
+        let dest = dir.join(path.trim_start_matches('/'));
+        let run = run_cli(
+            &[
+                "--dir",
+                dest.to_str().unwrap(),
+                "--json",
+                "--delay",
+                "0",
+                "--retries",
+                "0",
+                "--no-render",
+                &server.url(path),
+            ],
+            dir.path(),
+        );
+        assert_eq!(run.code(), 1, "path {path}");
+        let report = run.json();
+        let entry = &report["entries"][0];
+        assert_eq!(
+            entry["error"]["code"], "no_usable_content",
+            "path {path}: {entry}"
+        );
+        assert_eq!(entry["bundle"], serde_json::Value::Null);
+        assert_eq!(entry["retained"], false);
+    }
+}
+
+#[test]
+fn retry_policy_retry_after_and_transport_failures() {
+    let count503 = Arc::new(AtomicUsize::new(0));
+    let count429 = Arc::new(AtomicUsize::new(0));
+    let count502 = Arc::new(AtomicUsize::new(0));
+    let count504 = Arc::new(AtomicUsize::new(0));
+    let count_always_429 = Arc::new(AtomicUsize::new(0));
+    let count_long = Arc::new(AtomicUsize::new(0));
+    let count_zero = Arc::new(AtomicUsize::new(0));
+    let count_after_1s = Arc::new(AtomicUsize::new(0));
+    let count_http_date = Arc::new(AtomicUsize::new(0));
+    let count_chain_a = Arc::new(AtomicUsize::new(0));
+    let count_chain_b = Arc::new(AtomicUsize::new(0));
+    let count_drop = Arc::new(AtomicUsize::new(0));
+    let count_slow = Arc::new(AtomicUsize::new(0));
+
+    let c503 = count503.clone();
+    let c429 = count429.clone();
+    let c502 = count502.clone();
+    let c504 = count504.clone();
+    let c_always_429 = count_always_429.clone();
+    let c_long = count_long.clone();
+    let c_zero = count_zero.clone();
+    let c_after_1s = count_after_1s.clone();
+    let c_http_date = count_http_date.clone();
+    let c_chain_a = count_chain_a.clone();
+    let c_chain_b = count_chain_b.clone();
+    let c_drop = count_drop.clone();
+    let c_slow = count_slow.clone();
+    let server = Server::new(move |req| {
+        let path = req.path.as_str();
+        let html_fail = || {
+            Response::new(503)
+                .with_header("Content-Type", "text/html")
+                .with_body(b"<html><body>unavailable</body></html>".to_vec())
+        };
+        match path {
+            "/retry503" => {
+                let n = c503.fetch_add(1, Ordering::SeqCst);
+                if n < 2 {
+                    html_fail()
+                } else {
+                    Response::html(valid_page())
+                }
+            }
+            "/retry429" => {
+                let n = c429.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Response::new(429).with_header("Content-Type", "text/html")
+                } else {
+                    Response::html(valid_page())
+                }
+            }
+            "/retry502" => {
+                let n = c502.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Response::new(502)
+                } else {
+                    Response::html(valid_page())
+                }
+            }
+            "/retry504" => {
+                let n = c504.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Response::new(504)
+                } else {
+                    Response::html(valid_page())
+                }
+            }
+            "/always500" => Response::new(500).with_header("Content-Type", "text/html"),
+            "/always403" => Response::new(403).with_header("Content-Type", "text/html"),
+            "/always401" => Response::new(401).with_header("Content-Type", "text/html"),
+            "/always429" => {
+                c_always_429.fetch_add(1, Ordering::SeqCst);
+                Response::new(429).with_header("Content-Type", "text/html")
+            }
+            "/zero429" => {
+                c_zero.fetch_add(1, Ordering::SeqCst);
+                Response::new(429)
+                    .with_header("Content-Type", "text/html")
+                    .with_header("Retry-After", "120")
+            }
+            "/long429" => {
+                c_long.fetch_add(1, Ordering::SeqCst);
+                Response::new(429)
+                    .with_header("Content-Type", "text/html")
+                    .with_header("Retry-After", "120")
+            }
+            "/long503" => {
+                c_long.fetch_add(1, Ordering::SeqCst);
+                Response::new(503)
+                    .with_header("Content-Type", "text/html")
+                    .with_header("Retry-After", "120")
+            }
+            "/after1s" => {
+                let n = c_after_1s.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Response::new(503)
+                        .with_header("Content-Type", "text/html")
+                        .with_header("Retry-After", "1")
+                } else {
+                    Response::html(valid_page())
+                }
+            }
+            "/httpdate" => {
+                let n = c_http_date.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let when = SystemTime::now() + Duration::from_secs(2);
+                    Response::new(503)
+                        .with_header("Content-Type", "text/html")
+                        .with_header("Retry-After", &httpdate::fmt_http_date(when))
+                } else {
+                    Response::html(valid_page())
+                }
+            }
+            "/chain-a" => {
+                c_chain_a.fetch_add(1, Ordering::SeqCst);
+                Response::redirect(302, "/chain-b")
+            }
+            "/chain-b" => {
+                let n = c_chain_b.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Response::new(503).with_header("Content-Type", "text/html")
+                } else {
+                    Response::html(valid_page())
+                }
+            }
+            "/drop" => {
+                let n = c_drop.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Response::drop_connection()
+                } else {
+                    Response::html(valid_page())
+                }
+            }
+            "/slow" => {
+                let n = c_slow.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Response::html(valid_page()).with_delay(Duration::from_millis(600))
+                } else {
+                    Response::html(valid_page())
+                }
+            }
+            _ => Response::new(404).without_content_type(),
+        }
+    });
+    let dir = TestDir::new("retries");
+
+    // 429/502/503/504 and transport failures are retried; retries recover.
+    let batch = [
+        ("/retry503", 3usize),
+        ("/retry429", 2),
+        ("/retry502", 2),
+        ("/retry504", 2),
+        ("/drop", 2),
+    ];
+    for (path, expected_count) in batch {
+        let dest = dir.join(path.trim_start_matches('/'));
+        let run = run_cli(
+            &[
+                "--dir",
+                dest.to_str().unwrap(),
+                "--json",
+                "--delay",
+                "0",
+                "--retries",
+                "2",
+                "--no-render",
+                &server.url(path),
+            ],
+            dir.path(),
+        );
+        assert_eq!(
+            run.code(),
+            0,
+            "path {path}\nstdout:\n{}\nstderr:\n{}",
+            run.stdout,
+            run.stderr
+        );
+        let report = run.json();
+        assert_eq!(
+            report["entries"][0]["status"], "complete",
+            "path {path}: {report}"
+        );
+        assert_eq!(server.count(path), expected_count, "path {path} count");
+        server.clear_logs();
+    }
+
+    // 500/403/401 are not retried.
+    for (path, status) in [
+        ("/always500", 500),
+        ("/always403", 403),
+        ("/always401", 401),
+    ] {
+        let dest = dir.join(path.trim_start_matches('/'));
+        let run = run_cli(
+            &[
+                "--dir",
+                dest.to_str().unwrap(),
+                "--json",
+                "--delay",
+                "0",
+                "--retries",
+                "2",
+                "--no-render",
+                &server.url(path),
+            ],
+            dir.path(),
+        );
+        assert_eq!(run.code(), 1, "path {path}");
+        let report = run.json();
+        assert_eq!(report["entries"][0]["error"]["code"], "http_status");
+        assert_eq!(report["entries"][0]["error"]["http_status"], status);
+        assert_eq!(server.count(path), 1, "path {path} must not be retried");
+        server.clear_logs();
+    }
+
+    // Retries exhausted on 429 / zero retries report final http_status, not retry_after_too_long.
+    let dest = dir.join("always429");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "2",
+            "--no-render",
+            &server.url("/always429"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(run.code(), 1);
+    let report = run.json();
+    assert_eq!(report["entries"][0]["error"]["code"], "http_status");
+    assert_eq!(report["entries"][0]["error"]["http_status"], 429);
+    assert_eq!(count_always_429.load(Ordering::SeqCst), 3);
+    server.clear_logs();
+
+    let dest = dir.join("zero429");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/zero429"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(run.code(), 1);
+    let report = run.json();
+    assert_eq!(report["entries"][0]["error"]["code"], "http_status");
+    assert_eq!(report["entries"][0]["error"]["http_status"], 429);
+    assert_eq!(count_zero.load(Ordering::SeqCst), 1);
+    server.clear_logs();
+
+    // Retry-After > 60 seconds fails immediately only when a retry would otherwise happen.
+    let start = Instant::now();
+    let dest = dir.join("long429");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "2",
+            "--no-render",
+            &server.url("/long429"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(run.code(), 1);
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "must not wait for a 120s Retry-After"
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["error"]["code"], "retry_after_too_long");
+    assert_eq!(entry["error"]["http_status"], 429);
+    assert_eq!(count_long.load(Ordering::SeqCst), 1);
+    server.clear_logs();
+
+    count_long.store(0, Ordering::SeqCst);
+    let dest = dir.join("long503");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "1",
+            "--no-render",
+            &server.url("/long503"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(run.code(), 1);
+    let report = run.json();
+    assert_eq!(
+        report["entries"][0]["error"]["code"],
+        "retry_after_too_long"
+    );
+    assert_eq!(report["entries"][0]["error"]["http_status"], 503);
+    assert_eq!(count_long.load(Ordering::SeqCst), 1);
+    server.clear_logs();
+
+    // Retry-After seconds <= 60 is honored as a cooldown before the retry.
+    let dest = dir.join("after1s");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "1",
+            "--no-render",
+            &server.url("/after1s"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let logs: Vec<_> = server
+        .logs()
+        .into_iter()
+        .filter(|l| l.path == "/after1s")
+        .collect();
+    assert_eq!(logs.len(), 2);
+    let gap = logs[1].started.duration_since(logs[0].finished.unwrap());
+    assert!(
+        gap >= Duration::from_millis(850),
+        "Retry-After gap was {gap:?}"
+    );
+    server.clear_logs();
+
+    // Retry-After HTTP-date is honored.
+    let dest = dir.join("httpdate");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "1",
+            "--no-render",
+            &server.url("/httpdate"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let logs: Vec<_> = server
+        .logs()
+        .into_iter()
+        .filter(|l| l.path == "/httpdate")
+        .collect();
+    assert_eq!(logs.len(), 2);
+    let gap = logs[1].started.duration_since(logs[0].finished.unwrap());
+    assert!(
+        gap >= Duration::from_millis(700),
+        "HTTP-date Retry-After gap was {gap:?}"
+    );
+    server.clear_logs();
+
+    // Retry restarts from the original URL (redirect chain re-followed).
+    let dest = dir.join("chain");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "1",
+            "--no-render",
+            &server.url("/chain-a"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    assert_eq!(report["entries"][0]["status"], "complete");
+    assert_eq!(count_chain_a.load(Ordering::SeqCst), 2);
+    assert_eq!(count_chain_b.load(Ordering::SeqCst), 2);
+    let paths = server.paths();
+    assert_eq!(paths, vec!["/chain-a", "/chain-b", "/chain-a", "/chain-b"]);
+    server.clear_logs();
+
+    // Per-attempt timeout is a retryable transport failure.
+    let dest = dir.join("slow");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "1",
+            "--timeout",
+            "150ms",
+            "--no-render",
+            &server.url("/slow"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    assert_eq!(report["entries"][0]["status"], "complete");
+    assert_eq!(count_slow.load(Ordering::SeqCst), 2);
+
+    // Transport failure exhausted -> http_request_failed (no http_status).
+    let drop_server = Server::new(|req| match req.path.as_str() {
+        "/always-drop" => Response::drop_connection(),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dest = dir.join("always-drop");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "1",
+            "--no-render",
+            &drop_server.url("/always-drop"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(run.code(), 1);
+    let report = run.json();
+    assert_eq!(report["entries"][0]["error"]["code"], "http_request_failed");
+    assert!(report["entries"][0]["error"].get("http_status").is_none());
+    assert_eq!(drop_server.count("/always-drop"), 2);
+}

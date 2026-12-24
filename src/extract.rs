@@ -1,0 +1,562 @@
+//! Readability-style extraction, full-body cleanup, extraction fallback, and metadata discovery.
+
+use dom_smoothie::{Article, Config, Metadata, Readability};
+use markup5ever_rcdom::Handle;
+use url::Url;
+
+use crate::dom::{self, descendants, detach, get_attr, is_element, serialize_children, set_attr};
+use crate::error::{Warning, WarningCode};
+use crate::markdown;
+use crate::policy;
+
+/// Which extraction pipeline produced the cleaned content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExtractionMode {
+    Main,
+    Full,
+    FallbackFull,
+}
+
+impl ExtractionMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Full => "full",
+            Self::FallbackFull => "fallback_full",
+        }
+    }
+}
+
+/// Discovered page metadata.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PageMetadata {
+    pub title: Option<String>,
+    pub byline: Option<String>,
+    pub site_name: Option<String>,
+    pub published_at: Option<String>,
+}
+
+/// Result of extraction: cleaned HTML ready for image normalization plus metadata.
+#[derive(Debug, Clone)]
+pub(crate) struct ExtractedContent {
+    pub mode: ExtractionMode,
+    pub cleaned_html: String,
+    pub base_url: Url,
+    pub metadata: PageMetadata,
+    pub warnings: Vec<Warning>,
+    pub usable: bool,
+}
+
+fn non_empty(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn non_empty_opt(value: Option<String>) -> Option<String> {
+    value.as_deref().and_then(non_empty)
+}
+
+fn metadata_from_meta(meta: Metadata) -> PageMetadata {
+    PageMetadata {
+        title: non_empty(&meta.title),
+        byline: non_empty_opt(meta.byline),
+        site_name: non_empty_opt(meta.site_name),
+        published_at: non_empty_opt(meta.published_time),
+    }
+}
+
+fn metadata_from_article(article: &Article) -> PageMetadata {
+    PageMetadata {
+        title: non_empty(&article.title),
+        byline: non_empty_opt(article.byline.clone()),
+        site_name: non_empty_opt(article.site_name.clone()),
+        published_at: non_empty_opt(article.published_time.clone()),
+    }
+}
+
+/// Lightweight metadata discovery used if Readability cannot process the document.
+fn fallback_metadata(html: &str) -> PageMetadata {
+    let dom = dom::parse_document_html(html);
+    let mut title = None;
+    let mut og_title = None;
+    let mut byline = None;
+    let mut site_name = None;
+    let mut published_at = None;
+    let mut stack = vec![dom.document.clone()];
+    while let Some(node) = stack.pop() {
+        if let Some(tag) = dom::element_name(&node) {
+            match tag.as_str() {
+                "title" if title.is_none() => {
+                    title = non_empty(&dom::text_collect(&node));
+                }
+                "meta" => {
+                    let key = get_attr(&node, "property")
+                        .or_else(|| get_attr(&node, "name"))
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase();
+                    let content = get_attr(&node, "content").unwrap_or_default();
+                    match key.as_str() {
+                        "og:title" | "twitter:title" if og_title.is_none() => {
+                            og_title = non_empty(&content);
+                        }
+                        "author" | "article:author" if byline.is_none() => {
+                            byline = non_empty(&content);
+                        }
+                        "og:site_name" | "application-name" if site_name.is_none() => {
+                            site_name = non_empty(&content);
+                        }
+                        "article:published_time"
+                        | "date"
+                        | "datepublished"
+                        | "pubdate"
+                        | "publishdate"
+                            if published_at.is_none() =>
+                        {
+                            published_at = non_empty(&content);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        let children = node.children.borrow();
+        for child in children.iter().rev() {
+            stack.push(child.clone());
+        }
+    }
+    PageMetadata {
+        title: og_title.or(title),
+        byline,
+        site_name,
+        published_at,
+    }
+}
+
+fn metadata_only(html: &str, final_url: &Url) -> PageMetadata {
+    match Readability::new(html, Some(final_url.as_str()), None) {
+        Ok(readability) => {
+            let json_ld = readability.parse_json_ld();
+            let meta = readability.get_article_metadata(json_ld);
+            metadata_from_meta(meta)
+        }
+        Err(_) => fallback_metadata(html),
+    }
+}
+
+/// Resolve the document base URL from the first `<base href>` (resolved against final URL).
+fn document_base_url(html: &str, final_url: &Url) -> Url {
+    let dom = dom::parse_document_html(html);
+    let mut stack = vec![dom.document.clone()];
+    while let Some(node) = stack.pop() {
+        if is_element(&node, "base")
+            && let Some(href) = get_attr(&node, "href")
+        {
+            let trimmed = href.trim();
+            if !trimmed.is_empty()
+                && let Ok(base) = final_url.join(trimmed)
+            {
+                return base;
+            }
+        }
+        let children = node.children.borrow();
+        for child in children.iter().rev() {
+            stack.push(child.clone());
+        }
+    }
+    final_url.clone()
+}
+
+fn style_declares_hidden(style: &str) -> bool {
+    for declaration in style.split(';') {
+        let Some((prop, value)) = declaration.split_once(':') else {
+            continue;
+        };
+        let prop = prop.trim().to_ascii_lowercase();
+        let value = value.trim().to_ascii_lowercase();
+        let first_token = value.split_whitespace().next().unwrap_or("");
+        if prop == "display" && first_token == "none" {
+            return true;
+        }
+        if prop == "visibility" && first_token == "hidden" {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_full_cleanup_target(node: &Handle) -> bool {
+    let Some(tag) = dom::element_name(node) else {
+        return false;
+    };
+    if matches!(tag.as_str(), "script" | "style" | "noscript" | "template") {
+        return true;
+    }
+    if get_attr(node, "hidden").is_some() {
+        return true;
+    }
+    get_attr(node, "style")
+        .as_deref()
+        .is_some_and(style_declares_hidden)
+}
+
+fn is_main_cleanup_target(node: &Handle) -> bool {
+    if dom::element_name(node)
+        .is_some_and(|tag| matches!(tag.as_str(), "script" | "style" | "noscript" | "template"))
+    {
+        return true;
+    }
+    let Some(tag) = dom::element_name(node) else {
+        return false;
+    };
+    if matches!(tag.as_str(), "nav" | "aside" | "footer" | "dialog") {
+        return true;
+    }
+    if let Some(role) = get_attr(node, "role")
+        && matches!(
+            role.trim().to_ascii_lowercase().as_str(),
+            "navigation"
+                | "banner"
+                | "contentinfo"
+                | "complementary"
+                | "dialog"
+                | "search"
+                | "menubar"
+                | "menu"
+        )
+    {
+        return true;
+    }
+    let mut tokens: Vec<String> = Vec::new();
+    if let Some(class) = get_attr(node, "class") {
+        tokens.extend(
+            class
+                .split_whitespace()
+                .map(|token| token.to_ascii_lowercase()),
+        );
+    }
+    if let Some(id) = get_attr(node, "id") {
+        tokens.push(id.to_ascii_lowercase());
+    }
+    const BOILERPLATE_MARKERS: &[&str] = &[
+        "cookie",
+        "consent",
+        "gdpr",
+        "sidebar",
+        "related",
+        "breadcrumb",
+        "newsletter",
+        "subscribe",
+        "advert",
+        "sponsor",
+        "popup",
+        "modal",
+        "social-share",
+        "share-buttons",
+        "site-footer",
+        "site-nav",
+        "main-nav",
+        "navbar",
+    ];
+    tokens.iter().any(|token| {
+        BOILERPLATE_MARKERS
+            .iter()
+            .any(|marker| token.contains(marker))
+    })
+}
+
+fn resolve_anchors(root: &Handle, base_url: &Url) {
+    for element in descendants(root) {
+        if (is_element(&element, "a") || is_element(&element, "area"))
+            && let Some(href) = get_attr(&element, "href")
+        {
+            let trimmed = href.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(joined) = base_url.join(trimmed) {
+                set_attr(&element, "href", joined.as_str());
+            }
+        }
+    }
+}
+
+/// Remove UI boilerplate from the original document body while keeping the head
+/// (title/meta/base) intact for Readability metadata and base-URL handling.
+fn preclean_main_document(html: &str, base_url: &Url) -> String {
+    let dom = dom::parse_document_html(html);
+    let body = dom::body_handle(&dom);
+    let targets: Vec<Handle> = descendants(&body)
+        .into_iter()
+        .filter(is_main_cleanup_target)
+        .collect();
+    for target in targets {
+        detach(&target);
+    }
+    resolve_anchors(&body, base_url);
+    serialize_children(&dom.document)
+}
+
+fn clean_html(html: &str, base_url: &Url, full: bool) -> String {
+    let dom = if full {
+        dom::parse_document_html(html)
+    } else {
+        dom::parse_fragment_html(html)
+    };
+    let body = dom::body_handle(&dom);
+    let targets: Vec<Handle> = descendants(&body)
+        .into_iter()
+        .filter(|node| {
+            if full {
+                is_full_cleanup_target(node)
+            } else {
+                is_main_cleanup_target(node)
+            }
+        })
+        .collect();
+    for target in targets {
+        detach(&target);
+    }
+    resolve_anchors(&body, base_url);
+    serialize_children(&body)
+}
+
+fn extraction_fallback_warning() -> Warning {
+    Warning::new(
+        WarningCode::ExtractionFallback,
+        "readability extraction failed or yielded too little usable content; converted the whole body",
+    )
+}
+
+/// Extract main content (or whole body) from decoded HTML.
+pub(crate) fn extract_content(html: &str, final_url: &Url, full: bool) -> ExtractedContent {
+    let base_url = document_base_url(html, final_url);
+
+    if full {
+        let cleaned_html = clean_html(html, &base_url, true);
+        let markdown = markdown::html_to_markdown(&cleaned_html);
+        let usable = policy::has_usable_markdown(&markdown);
+        return ExtractedContent {
+            mode: ExtractionMode::Full,
+            cleaned_html,
+            base_url,
+            metadata: metadata_only(html, final_url),
+            warnings: Vec::new(),
+            usable,
+        };
+    }
+
+    let readability_config = Config {
+        keep_classes: true,
+        ..Config::default()
+    };
+    let precleaned = preclean_main_document(html, &base_url);
+    let readability = Readability::new(
+        precleaned.as_str(),
+        Some(final_url.as_str()),
+        Some(readability_config),
+    );
+    let main_attempt: Option<(PageMetadata, String)> = match readability {
+        Ok(mut readability) => match readability.parse() {
+            Ok(article) => {
+                let metadata = metadata_from_article(&article);
+                let content = article.content.to_string();
+                let cleaned = clean_html(&content, &base_url, false);
+                Some((metadata, cleaned))
+            }
+            Err(_) => None,
+        },
+        Err(_) => None,
+    };
+
+    if let Some((metadata, cleaned)) = main_attempt {
+        let markdown = markdown::html_to_markdown(&cleaned);
+        if policy::has_usable_markdown(&markdown) {
+            return ExtractedContent {
+                mode: ExtractionMode::Main,
+                cleaned_html: cleaned,
+                base_url,
+                metadata,
+                warnings: Vec::new(),
+                usable: true,
+            };
+        }
+        let fallback_cleaned = clean_html(html, &base_url, true);
+        let fallback_md = markdown::html_to_markdown(&fallback_cleaned);
+        let usable = policy::has_usable_markdown(&fallback_md);
+        return ExtractedContent {
+            mode: ExtractionMode::FallbackFull,
+            cleaned_html: fallback_cleaned,
+            base_url,
+            warnings: vec![extraction_fallback_warning()],
+            metadata,
+            usable,
+        };
+    }
+
+    let fallback_cleaned = clean_html(html, &base_url, true);
+    let fallback_md = markdown::html_to_markdown(&fallback_cleaned);
+    let usable = policy::has_usable_markdown(&fallback_md);
+    ExtractedContent {
+        mode: ExtractionMode::FallbackFull,
+        cleaned_html: fallback_cleaned,
+        base_url,
+        warnings: vec![extraction_fallback_warning()],
+        metadata: metadata_only(html, final_url),
+        usable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn url(s: &str) -> Url {
+        Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn full_cleanup_strips_non_content_and_inline_hidden_only() {
+        let html = r#"<html><head><title>Full Page</title></head><body>
+            <nav>Navigation chrome</nav>
+            <h1>Kept heading</h1>
+            <p style="color: red">Visible paragraph with <a href="/docs/a?x=1#frag">link</a>.</p>
+            <p style="display: none">Inline hidden display</p>
+            <p style="visibility:hidden !important">Inline hidden visibility</p>
+            <p hidden>Attribute hidden</p>
+            <div aria-hidden="true">Aria hidden only is kept</div>
+            <div class="css-hidden">External CSS hidden is kept</div>
+            <script>alert(1)</script>
+            <style>.x { color: red }</style>
+            <noscript>Noscript content</noscript>
+            <template><p>Template content</p></template>
+        </body></html>"#;
+        let result = extract_content(html, &url("https://example.com/page/"), true);
+        assert_eq!(result.mode, ExtractionMode::Full);
+        assert!(result.usable);
+        assert_eq!(result.metadata.title.as_deref(), Some("Full Page"));
+        let cleaned = &result.cleaned_html;
+        assert!(cleaned.contains("Kept heading"));
+        assert!(
+            cleaned.contains("Navigation chrome"),
+            "full mode keeps body chrome: {cleaned}"
+        );
+        assert!(cleaned.contains("Aria hidden only is kept"));
+        assert!(cleaned.contains("External CSS hidden is kept"));
+        assert!(!cleaned.contains("Inline hidden display"));
+        assert!(!cleaned.contains("Inline hidden visibility"));
+        assert!(!cleaned.contains("Attribute hidden"));
+        assert!(!cleaned.contains("alert(1)"));
+        assert!(!cleaned.contains(".x { color"));
+        assert!(!cleaned.contains("Noscript content"));
+        assert!(!cleaned.contains("Template content"));
+        // Relative links resolved against document base URL.
+        assert!(
+            cleaned.contains("https://example.com/docs/a?x=1#frag"),
+            "{cleaned}"
+        );
+    }
+
+    #[test]
+    fn base_href_is_honored_for_links() {
+        let html = r#"<html><head><base href="/base/"><title>Base</title></head>
+            <body><article><p>Some readable content with a <a href="sub/page.html">link</a> and it keeps going with words.</p></article></body></html>"#;
+        let result = extract_content(html, &url("https://example.com/original/page"), true);
+        assert_eq!(result.base_url.as_str(), "https://example.com/base/");
+        assert!(
+            result
+                .cleaned_html
+                .contains("https://example.com/base/sub/page.html"),
+            "{}",
+            result.cleaned_html
+        );
+    }
+
+    #[test]
+    fn main_extraction_drops_boilerplate_and_keeps_technical_content() {
+        let article = "This is the real article body with several sentences of technical content about compilers and runtimes. ".repeat(12);
+        let html = format!(
+            r#"<html><head><title>Technical Guide</title><meta property="og:site_name" content="Example Docs"></head>
+            <body>
+              <header><nav><a href="/home">Home</a> <a href="/about">About</a></nav></header>
+              <div class="cookie-banner">We use cookies to improve your experience.</div>
+              <main><article>
+                <h1>Technical Guide</h1>
+                <p>{article}</p>
+                <h2>Code</h2>
+                <pre><code class="language-rust">fn main() {{ println!("hello"); }}</code></pre>
+                <p>More text with a <a href="/docs/next">next guide</a>.</p>
+              </article></main>
+              <aside class="related"><h3>Related links</h3><ul><li><a href="/x">Other</a></li></ul></aside>
+              <footer>Copyright notice and footer navigation</footer>
+            </body></html>"#
+        );
+        let result = extract_content(&html, &url("https://example.com/guides/compiler"), false);
+        assert_eq!(
+            result.mode,
+            ExtractionMode::Main,
+            "warnings: {:?}",
+            result.warnings
+        );
+        assert!(result.usable);
+        assert!(result.warnings.is_empty());
+        let md = markdown::html_to_markdown(&result.cleaned_html);
+        assert!(md.contains("Code"), "{md}");
+        assert!(md.contains("fn main()"), "{md}");
+        assert_eq!(result.metadata.title.as_deref(), Some("Technical Guide"));
+        assert!(md.contains("https://example.com/docs/next"), "{md}");
+        assert!(!md.contains("We use cookies"), "{md}");
+        assert!(!md.contains("Related links"), "{md}");
+        assert!(!md.contains("Copyright notice"), "{md}");
+        assert_eq!(result.metadata.site_name.as_deref(), Some("Example Docs"));
+    }
+
+    #[test]
+    fn thin_content_falls_back_to_full_body_with_warning() {
+        let html = r#"<html><head><title>Thin</title></head><body><footer>Short note that readability discards as boilerplate</footer><div hidden>Hidden boilerplate</div></body></html>"#;
+        let result = extract_content(html, &url("https://example.com/thin"), false);
+        assert_eq!(result.mode, ExtractionMode::FallbackFull);
+        assert!(result.usable);
+        assert_eq!(result.warnings.len(), 1);
+        assert_eq!(result.warnings[0].code, WarningCode::ExtractionFallback);
+        assert!(
+            result
+                .cleaned_html
+                .contains("Short note that readability discards as boilerplate")
+        );
+        assert!(!result.cleaned_html.contains("Hidden boilerplate"));
+        assert_eq!(result.metadata.title.as_deref(), Some("Thin"));
+    }
+
+    #[test]
+    fn unusable_html_is_reported_unusable_after_fallback() {
+        for html in [
+            "<html><body></body></html>",
+            "<html><body><img src=\"/only.png\" alt=\"Only alt text\"></body></html>",
+            "<html><body><script>var app = 1;</script></body></html>",
+        ] {
+            let result = extract_content(html, &url("https://example.com/empty"), false);
+            assert!(!result.usable, "should be unusable: {html}");
+        }
+    }
+
+    #[test]
+    fn style_hidden_detection_cases() {
+        assert!(style_declares_hidden("display: none"));
+        assert!(style_declares_hidden(
+            "color:red; DISPLAY : NONE !important"
+        ));
+        assert!(style_declares_hidden("visibility:hidden"));
+        assert!(!style_declares_hidden(
+            "display: block; visibility: visible"
+        ));
+        assert!(!style_declares_hidden("display: inline"));
+        assert!(!style_declares_hidden(""));
+        assert!(!style_declares_hidden("aria-hidden: true"));
+    }
+}

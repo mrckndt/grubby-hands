@@ -1,0 +1,583 @@
+#![cfg(feature = "browser")]
+
+//! Opt-in real-browser acceptance tests through the CLI process seam.
+//!
+//! These tests require Playwright browsers installed via:
+//! `grubby-hands install-browser chromium` (and firefox/webkit for engine tests).
+//! They are ignored in the normal test suite; run explicitly with `--ignored`.
+
+mod common;
+
+use std::fs;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use common::*;
+
+fn rendered_article_html() -> String {
+    "<!DOCTYPE html><html><head><title>Static</title></head><body><main><article><h1>Static Page</h1><p>This static HTML article has enough technical prose for readability extraction to keep it as the main content block of the browser capture.</p></article></main></body></html>".to_string()
+}
+
+#[test]
+#[ignore = "requires installed Playwright chromium; run `grubby-hands install-browser chromium` first"]
+fn auto_js_shell_fallback_captures_rendered_dom_and_content_image() {
+    let png = b"\x89PNG\r\n\x1a\nrendered-image".to_vec();
+    let png_for_handler = png.clone();
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/app" => Response::html(
+            r#"<!DOCTYPE html><html><head><title>Client App</title></head><body>
+            <div id="root"></div>
+            <script>
+              document.addEventListener('DOMContentLoaded', function () {
+                document.getElementById('root').innerHTML =
+                  '<article><h1>Rendered App</h1>' +
+                  '<p>Rendered client-side documentation content with enough technical prose for extraction.</p>' +
+                  '<p><img src="/img/rendered.png" alt="Rendered image"></p></article>';
+              });
+            </script>
+            </body></html>"#,
+        ),
+        "/img/rendered.png" => Response::new(200)
+            .with_header("Content-Type", "image/png")
+            .with_body(png_for_handler.clone()),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("real-browser-auto");
+    let dest = dir.join("dest");
+    let url = server.url("/app");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            &url,
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "complete", "{entry}");
+    assert_eq!(entry["retained"], false);
+    let bundle = dest.join(entry["bundle"].as_str().unwrap());
+    let metadata = read_json(&bundle.join("metadata.json"));
+    assert_eq!(metadata["fetch"]["mode"], "browser");
+    assert_eq!(metadata["fetch"]["browser"], "chromium");
+    assert_eq!(metadata["fetch"]["render_reason"], "js_shell");
+    assert_eq!(metadata["http_status"], 200);
+    let raw = fs::read_to_string(bundle.join("raw.html")).unwrap();
+    assert!(raw.contains("Rendered App"), "{raw}");
+    assert!(
+        !raw.contains("document.getElementById('root').innerHTML"),
+        "raw.html must be the rendered DOM"
+    );
+    let index_text = fs::read_to_string(bundle.join("index.md")).unwrap();
+    assert!(
+        index_text.contains("Rendered App") || index_text.contains("Rendered client-side"),
+        "{index_text}"
+    );
+    let assets = metadata["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 1);
+    assert_eq!(assets[0]["url"], server.url("/img/rendered.png"));
+    let saved = fs::read(bundle.join(assets[0]["path"].as_str().unwrap())).unwrap();
+    assert_eq!(saved, png);
+    assert!(server.logs().iter().any(|log| {
+        log.path == "/app"
+            && log
+                .user_agent
+                .as_deref()
+                .is_some_and(|ua| !ua.starts_with("grubby-hands"))
+    }));
+}
+
+#[test]
+#[ignore = "requires installed Playwright chromium; run `grubby-hands install-browser chromium` first"]
+fn forced_render_skips_http_prefetch_and_records_forced() {
+    let server = Server::new(|req| match req.path.as_str() {
+        "/page" => Response::html(rendered_article_html()),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("real-browser-forced");
+    let dest = dir.join("dest");
+    let url = server.url("/page");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--render",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            &url,
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "complete", "{entry}");
+    let bundle = dest.join(entry["bundle"].as_str().unwrap());
+    let metadata = read_json(&bundle.join("metadata.json"));
+    assert_eq!(metadata["fetch"]["mode"], "browser");
+    assert_eq!(metadata["fetch"]["browser"], "chromium");
+    assert_eq!(metadata["fetch"]["render_reason"], "forced");
+    assert_eq!(metadata["http_status"], 200);
+    assert_eq!(metadata["final_url"], url);
+    let logs = server.logs();
+    assert!(!logs.is_empty(), "browser should have requested the page");
+    assert!(
+        logs.iter().all(|log| log
+            .user_agent
+            .as_deref()
+            .is_some_and(|ua| !ua.starts_with("grubby-hands"))),
+        "forced render must not make a plain HTTP pre-fetch: {logs:#?}"
+    );
+}
+
+#[test]
+#[ignore = "requires installed Playwright chromium; run `grubby-hands install-browser chromium` first"]
+fn browser_outcome_hard_failures_have_no_http_fallback() {
+    let server = Server::new(|req| match req.path.as_str() {
+        "/notfound" => Response::new(404)
+            .with_header("Content-Type", "text/html")
+            .with_body(b"<html><body><h1>Not found</h1></body></html>".to_vec()),
+        "/plain" => Response::new(200)
+            .with_header("Content-Type", "text/plain")
+            .with_body(b"plain text document".to_vec()),
+        "/empty" => Response::html(
+            "<!DOCTYPE html><html><head><title>Empty</title></head><body></body></html>",
+        ),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("real-browser-hard-failures");
+    let cases = [
+        ("/notfound", "http_status"),
+        ("/plain", "unsupported_media_type"),
+        ("/empty", "no_usable_content"),
+    ];
+    for (index, (path, expected_code)) in cases.iter().enumerate() {
+        let dest = dir.join(&format!("dest-{index}"));
+        let run = run_cli(
+            &[
+                "--dir",
+                dest.to_str().unwrap(),
+                "--json",
+                "--render",
+                "--delay",
+                "0",
+                "--retries",
+                "0",
+                &server.url(path),
+            ],
+            dir.path(),
+        );
+        assert_eq!(
+            run.code(),
+            1,
+            "path {path}\nstdout:\n{}\nstderr:\n{}",
+            run.stdout,
+            run.stderr
+        );
+        let report = run.json();
+        let entry = &report["entries"][0];
+        assert_eq!(entry["status"], "failed", "path {path}: {entry}");
+        assert_eq!(
+            entry["bundle"],
+            serde_json::Value::Null,
+            "path {path}: {entry}"
+        );
+        assert_eq!(entry["retained"], false);
+        assert_eq!(
+            entry["error"]["code"], *expected_code,
+            "path {path}: {entry}"
+        );
+        if *path == "/notfound" {
+            assert_eq!(entry["error"]["http_status"], 404);
+        }
+        let bundle_dirs: Vec<_> = fs::read_dir(&dest)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("127.0.0.1-"))
+            .collect();
+        assert!(bundle_dirs.is_empty(), "path {path} must leave no bundle");
+    }
+}
+
+#[test]
+#[ignore = "requires installed Playwright chromium; run `grubby-hands install-browser chromium` first"]
+fn forced_render_failure_retains_prior_bundle_without_http_fallback() {
+    let call = Arc::new(AtomicUsize::new(0));
+    let call_for_server = call.clone();
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/retain" => {
+            let n = call_for_server.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Response::html(rendered_article_html())
+            } else {
+                Response::new(404)
+                    .with_header("Content-Type", "text/html")
+                    .with_body(b"<html><body><h1>Gone</h1></body></html>".to_vec())
+            }
+        }
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("real-browser-retain");
+    let dest = dir.join("dest");
+    let url = server.url("/retain");
+    // Seed a prior complete bundle via HTTP-only capture.
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--no-render",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            &url,
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let bundle_name = report["entries"][0]["bundle"].as_str().unwrap().to_string();
+    let bundle_path = dest.join(&bundle_name);
+    let snapshot = fs::read(bundle_path.join("index.md")).unwrap();
+    let raw_snapshot = fs::read(bundle_path.join("raw.html")).unwrap();
+
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--render",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            &url,
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        1,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "failed", "{entry}");
+    assert_eq!(entry["bundle"], bundle_name);
+    assert_eq!(entry["retained"], true);
+    assert_eq!(entry["warnings"], 0);
+    assert_eq!(entry["error"]["code"], "http_status", "{entry}");
+    assert_eq!(entry["error"]["http_status"], 404);
+    assert_eq!(fs::read(bundle_path.join("index.md")).unwrap(), snapshot);
+    assert_eq!(
+        fs::read(bundle_path.join("raw.html")).unwrap(),
+        raw_snapshot
+    );
+}
+
+#[test]
+#[ignore = "requires installed Playwright chromium; run `grubby-hands install-browser chromium` first"]
+fn navigation_timeout_fails_while_settle_expiry_captures_current_dom() {
+    let server = Server::new(|req| match req.path.as_str() {
+        "/hang" => Response::html(rendered_article_html()).with_delay(Duration::from_secs(5)),
+        "/settle" => Response::html(
+            r#"<!DOCTYPE html><html><head><title>Settle</title></head><body><main><article><h1>Settle Page</h1>
+            <p>Initial rendered content with enough technical prose for extraction while a timer keeps changing the DOM.</p>
+            <script>setInterval(function () { document.body.setAttribute('data-tick', String(Date.now())); }, 50);</script>
+            </article></main></body></html>"#,
+        ),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("real-browser-settle");
+
+    let dest = dir.join("timeout");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--render",
+            "--timeout",
+            "300ms",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            &server.url("/hang"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        1,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "failed");
+    assert_eq!(entry["error"]["code"], "browser_capture_failed", "{entry}");
+    let message = entry["error"]["message"].as_str().unwrap();
+    assert!(message.contains("chromium"), "{message}");
+    assert!(
+        message.contains("grubby-hands install-browser chromium"),
+        "{message}"
+    );
+
+    let dest = dir.join("settle");
+    let start = Instant::now();
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--render",
+            "--timeout",
+            "5s",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            &server.url("/settle"),
+        ],
+        dir.path(),
+    );
+    let elapsed = start.elapsed();
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "complete", "{entry}");
+    let bundle = dest.join(entry["bundle"].as_str().unwrap());
+    let metadata = read_json(&bundle.join("metadata.json"));
+    assert_eq!(metadata["fetch"]["mode"], "browser");
+    assert_eq!(metadata["fetch"]["render_reason"], "forced");
+    let raw = fs::read_to_string(bundle.join("raw.html")).unwrap();
+    assert!(raw.contains("Settle Page"), "{raw}");
+    assert!(
+        raw.contains("data-tick"),
+        "settle expiry should capture the current DOM: {raw}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(1200),
+        "settle bound should have waited: {elapsed:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires installed Playwright chromium; run `grubby-hands install-browser chromium` first"]
+fn browser_captures_use_fresh_contexts_sequentially() {
+    let server = Server::new(|req| match req.path.as_str() {
+        "/set-cookie" => Response::html(
+            r#"<!DOCTYPE html><html><head><title>Set Cookie</title></head><body><main><article><h1>Set Cookie</h1>
+            <p>This page sets a cookie to verify browser context isolation between captures in the same run.</p>
+            <script>document.cookie = 'grubby_test=1; path=/';</script></article></main></body></html>"#,
+        ),
+        "/read-cookie" => Response::html(
+            r#"<!DOCTYPE html><html><head><title>Read Cookie</title></head><body><main><article><h1>Read Cookie</h1>
+            <p id="cookie-out">initial</p>
+            <p>This page reads document.cookie after load to verify fresh contexts do not share state.</p>
+            <script>document.getElementById('cookie-out').textContent = 'cookie=' + document.cookie;</script></article></main></body></html>"#,
+        ),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("real-browser-contexts");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--render",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            &server.url("/set-cookie"),
+            &server.url("/read-cookie"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entries = report["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    for entry in entries {
+        assert_eq!(entry["status"], "complete", "{entry}");
+        assert_eq!(entry["retained"], false);
+    }
+    let second_bundle = dest.join(entries[1]["bundle"].as_str().unwrap());
+    let raw = fs::read_to_string(second_bundle.join("raw.html")).unwrap();
+    assert!(raw.contains("cookie="), "{raw}");
+    assert!(
+        !raw.contains("grubby_test=1"),
+        "fresh context must not see cookie from first capture: {raw}"
+    );
+}
+
+#[test]
+#[ignore = "opt-in: requires installed firefox; run `grubby-hands install-browser firefox` first"]
+fn forced_render_firefox_records_engine() {
+    let server = Server::new(|_| Response::html(rendered_article_html()));
+    let dir = TestDir::new("real-browser-firefox");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--render",
+            "--browser",
+            "firefox",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            &server.url("/page"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "complete", "{entry}");
+    let bundle = dest.join(entry["bundle"].as_str().unwrap());
+    let metadata = read_json(&bundle.join("metadata.json"));
+    assert_eq!(metadata["fetch"]["mode"], "browser");
+    assert_eq!(metadata["fetch"]["browser"], "firefox");
+    assert_eq!(metadata["fetch"]["render_reason"], "forced");
+}
+
+#[test]
+#[ignore = "opt-in: requires installed webkit; run `grubby-hands install-browser webkit` first"]
+fn forced_render_webkit_records_engine() {
+    let server = Server::new(|_| Response::html(rendered_article_html()));
+    let dir = TestDir::new("real-browser-webkit");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--render",
+            "--browser",
+            "webkit",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            &server.url("/page"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "complete", "{entry}");
+    let bundle = dest.join(entry["bundle"].as_str().unwrap());
+    let metadata = read_json(&bundle.join("metadata.json"));
+    assert_eq!(metadata["fetch"]["mode"], "browser");
+    assert_eq!(metadata["fetch"]["browser"], "webkit");
+    assert_eq!(metadata["fetch"]["render_reason"], "forced");
+}
+
+#[test]
+#[ignore = "requires installed Playwright browsers"]
+fn missing_engine_outcome_uses_empty_browser_cache() {
+    let server = Server::new(|_| Response::html(rendered_article_html()));
+    let dir = TestDir::new("real-browser-missing");
+    let cache = dir.join("empty-browsers");
+    fs::create_dir_all(&cache).unwrap();
+    let dest = dir.join("dest");
+    let run = run_cli_env(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--render",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            &server.url("/page"),
+        ],
+        dir.path(),
+        &[("PLAYWRIGHT_BROWSERS_PATH", cache.to_str().unwrap())],
+    );
+    assert_eq!(
+        run.code(),
+        1,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["error"]["code"], "browser_missing");
+    assert!(
+        entry["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("grubby-hands install-browser chromium")
+    );
+    assert!(
+        server.logs().is_empty(),
+        "missing engine should fail before HTTP navigation"
+    );
+}

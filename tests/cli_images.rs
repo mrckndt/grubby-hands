@@ -1,0 +1,719 @@
+mod common;
+
+use std::fs;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use base64::Engine;
+use common::*;
+
+fn article_with_images(images_html: &str) -> String {
+    format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Image Page</title></head><body><main><article>\
+         <h1>Image Page</h1>\
+         <p>This technical article has enough readable prose for readability extraction to keep it as the main content of the page.</p>\
+         {images_html}\
+         <p>Trailing paragraph with additional words so the article is clearly the main content block.</p>\
+         </article></main></body></html>"
+    )
+}
+
+fn b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+#[test]
+fn image_source_selection_dedupe_and_unused_candidates() {
+    // Re-create with the actual port known through the Host header on the page request.
+    let requested: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let req_for_handler = requested.clone();
+    let server = Server::new(move |req| {
+        let path = req.path.clone();
+        req_for_handler.lock().unwrap().push(path.clone());
+        let host = req.header("host").unwrap_or("127.0.0.1").to_string();
+        match path.as_str() {
+            "/page" => {
+                let html = article_with_images(
+                    r#"
+                    <img src="/img/fallback.png" data-src="/img/lazy.png" alt="lazy">
+                    <img src="/img/small.png" srcset="/img/small.png 320w, /img/large.png 1024w, /img/medium.png 640w" alt="widths">
+                    <img src="/img/density1.png" srcset="/img/density1.png 1x, /img/density2.png 2x, /img/density2b.png 2x" alt="density">
+                    <img src="/img/fallback-srcset.png" srcset="/img/plain.png" alt="plain">
+                    <picture>
+                      <source type="image/webp" srcset="/img/pic.webp 1x">
+                      <source type="image/png" srcset="/img/pic.png 2x">
+                      <img src="/img/pic-fallback.jpg" alt="pic">
+                    </picture>
+                    <picture>
+                      <source type="video/mp4" srcset="/img/skip.mp4">
+                      <img src="/img/after-skip.png" alt="skip">
+                    </picture>
+                    <img data-original="/img/original.png" src="/img/ignored-src.png" alt="original">
+                    <img data-lazy-src="/img/lazyattr.png" alt="lazyattr">
+                    <img src="/img/dup.png" alt="dup1">
+                    <img src="http://__HOST__/img/dup.png" alt="dup2">
+                    <template><img src="/img/template.png" alt="template"></template>
+                    <nav><img src="/img/nav.png" alt="nav image"></nav>
+                    "#
+                    .replace("__HOST__", &host)
+                    .as_str(),
+                );
+                Response::html(html)
+            }
+            "/img/pic.webp" => Response::new(200)
+                .with_header("Content-Type", "image/webp")
+                .with_body(b"bytes-for-pic-webp".to_vec()),
+            "/img/lazy.png"
+            | "/img/large.png"
+            | "/img/density2.png"
+            | "/img/plain.png"
+            | "/img/after-skip.png"
+            | "/img/original.png"
+            | "/img/lazyattr.png"
+            | "/img/dup.png" => Response::new(200)
+                .with_header("Content-Type", "image/png")
+                .with_body(format!("bytes-for-{path}").into_bytes()),
+            _ => Response::new(200)
+                .with_header("Content-Type", "image/png")
+                .with_body(format!("unexpected-{path}").into_bytes()),
+        }
+    });
+    let dir = TestDir::new("image-selection");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/page"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    assert_eq!(report["entries"][0]["status"], "complete", "{report}");
+    let bundle = dest.join(report["entries"][0]["bundle"].as_str().unwrap());
+    let metadata = read_json(&bundle.join("metadata.json"));
+    let index_text = fs::read_to_string(bundle.join("index.md")).unwrap();
+    let body = parse_index_md(&index_text).body;
+
+    let assets = metadata["assets"].as_array().unwrap();
+    let selected = [
+        "/img/lazy.png",
+        "/img/large.png",
+        "/img/density2.png",
+        "/img/plain.png",
+        "/img/pic.webp",
+        "/img/after-skip.png",
+        "/img/original.png",
+        "/img/lazyattr.png",
+        "/img/dup.png",
+    ];
+    assert_eq!(assets.len(), selected.len(), "{assets:#?}");
+    for (asset, path) in assets.iter().zip(selected.iter()) {
+        assert_eq!(
+            asset["url"],
+            server.url(path),
+            "selected order mismatch: {assets:#?}"
+        );
+        let rel = asset["path"].as_str().unwrap();
+        assert!(rel.starts_with("assets/"), "{rel}");
+        assert!(body.contains(rel), "{rel} missing from body:\n{body}");
+        let fetched = requested
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.as_str() == *path)
+            .count();
+        assert_eq!(fetched, 1, "path {path} should be fetched exactly once");
+    }
+    for unselected in [
+        "/img/fallback.png",
+        "/img/small.png",
+        "/img/medium.png",
+        "/img/density1.png",
+        "/img/density2b.png",
+        "/img/fallback-srcset.png",
+        "/img/pic.png",
+        "/img/pic-fallback.jpg",
+        "/img/skip.mp4",
+        "/img/ignored-src.png",
+        "/img/template.png",
+        "/img/nav.png",
+    ] {
+        assert_eq!(
+            server.count(unselected),
+            0,
+            "unused candidate {unselected} was fetched"
+        );
+    }
+    // Deduped asset appears twice in the body but is listed and fetched once.
+    let dup_rel = assets.last().unwrap()["path"].as_str().unwrap();
+    assert_eq!(body.matches(dup_rel).count(), 2, "{body}");
+    assert_eq!(server.count("/img/dup.png"), 1);
+
+    // Deterministic naming: <percent-decoded stem>-<sha256(source_uri)[..8]>.<ext>.
+    let lazy_url = server.url("/img/lazy.png");
+    let expected_lazy = format!("assets/lazy-{}.png", &sha256_hex(lazy_url.as_bytes())[..8]);
+    assert_eq!(assets[0]["path"], expected_lazy);
+    assert_eq!(assets[0]["bytes"], "bytes-for-/img/lazy.png".len() as u64);
+    assert_eq!(assets[0]["sha256"], sha256_hex(b"bytes-for-/img/lazy.png"));
+    assert_eq!(assets[0]["media_type"], "image/png");
+    let pic_url = server.url("/img/pic.webp");
+    assert_eq!(
+        assets[4]["path"],
+        format!("assets/pic-{}.webp", &sha256_hex(pic_url.as_bytes())[..8])
+    );
+    assert_eq!(assets[4]["media_type"], "image/webp");
+
+    // Asset directory set equals metadata assets and body references exactly.
+    let mut files: Vec<String> = fs::read_dir(bundle.join("assets"))
+        .unwrap()
+        .map(|e| format!("assets/{}", e.unwrap().file_name().to_string_lossy()))
+        .collect();
+    files.sort();
+    let mut listed: Vec<String> = assets
+        .iter()
+        .map(|a| a["path"].as_str().unwrap().to_string())
+        .collect();
+    listed.sort();
+    assert_eq!(files, listed);
+}
+
+#[test]
+fn image_media_type_acceptance_extension_precedence_and_redirects() {
+    let server = Server::new(|req| match req.path.as_str() {
+        "/page" => Response::html(article_with_images(
+            r#"
+            <img src="/img/octet.png" alt="octet">
+            <img src="/img/no-type.jpg" alt="notype">
+            <img src="/img/real.svg" alt="svg">
+            <img src="/img/fake.png" alt="fake">
+            <img src="/img/unknown.bin" alt="unknown">
+            <img src="/img/redir.png" alt="redir">
+            <img src="/img/badredir.png" alt="badredir">
+            "#,
+        )),
+        "/img/octet.png" => Response::new(200)
+            .with_header("Content-Type", "application/octet-stream")
+            .with_body(b"octet-bytes".to_vec()),
+        "/img/no-type.jpg" => Response::new(200)
+            .without_content_type()
+            .with_body(b"jpeg-bytes".to_vec()),
+        "/img/real.svg" => Response::new(200)
+            .with_header("Content-Type", "image/svg+xml; charset=utf-8")
+            .with_body(b"<svg>real</svg>".to_vec()),
+        "/img/fake.png" => Response::new(200)
+            .with_header("Content-Type", "text/html")
+            .with_body(b"<html>not an image</html>".to_vec()),
+        "/img/unknown.bin" => Response::new(200)
+            .with_header("Content-Type", "application/octet-stream")
+            .with_body(b"unknown".to_vec()),
+        "/img/redir.png" => Response::redirect(302, "/cdn/final.webp"),
+        "/cdn/final.webp" => Response::new(200)
+            .with_header("Content-Type", "image/webp")
+            .with_body(b"webp-final".to_vec()),
+        "/img/badredir.png" => Response::redirect(302, "ftp://example.com/image.png"),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("image-types");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/page"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        1,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "partial", "{entry}");
+    assert_eq!(entry["retained"], false);
+    assert_eq!(entry["warnings"], 3);
+    let bundle = dest.join(entry["bundle"].as_str().unwrap());
+    let metadata = read_json(&bundle.join("metadata.json"));
+    assert_eq!(metadata["status"], "partial");
+    let assets = metadata["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 4, "{assets:#?}");
+    let expectations = [
+        (
+            "/img/octet.png",
+            "image/png",
+            ".png",
+            b"octet-bytes".as_slice(),
+        ),
+        (
+            "/img/no-type.jpg",
+            "image/jpeg",
+            ".jpg",
+            b"jpeg-bytes".as_slice(),
+        ),
+        (
+            "/img/real.svg",
+            "image/svg+xml",
+            ".svg",
+            b"<svg>real</svg>".as_slice(),
+        ),
+        (
+            "/img/redir.png",
+            "image/webp",
+            ".webp",
+            b"webp-final".as_slice(),
+        ),
+    ];
+    for (asset, (path, media_type, ext, bytes)) in assets.iter().zip(expectations.iter()) {
+        assert_eq!(asset["url"], server.url(path));
+        assert_eq!(asset["media_type"], *media_type);
+        assert!(
+            asset["path"].as_str().unwrap().ends_with(ext),
+            "{}",
+            asset["path"]
+        );
+        assert_eq!(asset["bytes"], bytes.len() as u64);
+        assert_eq!(asset["sha256"], sha256_hex(bytes));
+        let saved = fs::read(bundle.join(asset["path"].as_str().unwrap())).unwrap();
+        assert_eq!(saved, *bytes);
+    }
+    // The allowed redirect was followed once; the asset URL remains the original resolved source.
+    assert_eq!(server.count("/img/redir.png"), 1);
+    assert_eq!(server.count("/cdn/final.webp"), 1);
+
+    let warnings = metadata["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 3, "{warnings:#?}");
+    assert_eq!(warnings[0]["code"], "image_download_failed");
+    assert_eq!(warnings[0]["url"], server.url("/img/fake.png"));
+    assert_eq!(warnings[1]["code"], "image_download_failed");
+    assert_eq!(warnings[1]["url"], server.url("/img/unknown.bin"));
+    assert_eq!(warnings[2]["code"], "image_download_failed");
+    assert_eq!(warnings[2]["url"], server.url("/img/badredir.png"));
+    assert!(
+        warnings[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("non-image")
+    );
+    for warning in warnings {
+        assert!(warning.get("url").is_some(), "image warnings carry url");
+    }
+    let body = parse_index_md(&fs::read_to_string(bundle.join("index.md")).unwrap()).body;
+    assert!(!body.contains("assets/fake"), "{body}");
+    assert!(body.contains(&server.url("/img/fake.png")), "{body}");
+    assert!(body.contains(&server.url("/img/unknown.bin")), "{body}");
+    assert!(body.contains(&server.url("/img/badredir.png")), "{body}");
+    // No assets dir orphan: exact file set matches metadata assets.
+    let files: Vec<String> = fs::read_dir(bundle.join("assets"))
+        .unwrap()
+        .map(|e| format!("assets/{}", e.unwrap().file_name().to_string_lossy()))
+        .collect();
+    for asset in assets {
+        let rel = asset["path"].as_str().unwrap();
+        assert!(files.contains(&rel.to_string()), "{rel}");
+        assert_eq!(body.matches(rel).count(), 1, "{rel}");
+    }
+    assert_eq!(files.len(), assets.len());
+}
+
+#[test]
+fn data_uris_blob_and_credentialed_sources_are_bounded_and_classified() {
+    let png_data = b"data-png-bytes".to_vec();
+    let png_uri = format!("data:image/png;base64,{}", b64(&png_data));
+    let svg_uri = "data:image/svg+xml,%3Csvg%3Edata-svg%3C/svg%3E".to_string();
+    let plain_payload = b64(b"secret plain data payload");
+    let plain_uri = format!("data:text/plain;base64,{plain_payload}");
+    let invalid_uri = "data:image/png;base64,!!!!not-base64!!!!".to_string();
+    let blob_uri = "blob:https://example.com/7c9b7b8e-0000-4000-8000-000000000000".to_string();
+    let ftp_uri = "ftp://example.com/image.png".to_string();
+
+    // Build with the real port through the Host header at request time.
+    let page_template = r#"
+        <img src="__PNG__" alt="inline png">
+        <img src="/img/ok.png" alt="http image">
+        <img src="__PLAIN__" alt="non image data">
+        <img src="__INVALID__" alt="invalid data">
+        <img src="__SVG__" alt="inline svg">
+        <img src="__BLOB__" alt="blob">
+        <img src="__FTP__" alt="ftp">
+        <img src="http://user:pass@__HOST__/secret.png" alt="credentials">
+    "#
+    .replace("__PNG__", &png_uri)
+    .replace("__PLAIN__", &plain_uri)
+    .replace("__INVALID__", &invalid_uri)
+    .replace("__SVG__", &svg_uri)
+    .replace("__BLOB__", &blob_uri)
+    .replace("__FTP__", &ftp_uri);
+    let page_template = Arc::new(page_template);
+
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/page" => {
+            let host = req.header("host").unwrap();
+            let html = article_with_images(&page_template.replace("__HOST__", host));
+            Response::html(html)
+        }
+        "/img/ok.png" => Response::new(200)
+            .with_header("Content-Type", "image/png")
+            .with_body(b"http-ok-bytes".to_vec()),
+        "/secret.png" => Response::new(200)
+            .with_header("Content-Type", "image/png")
+            .with_body(b"secret".to_vec()),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("data-images");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/page"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        1,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "partial", "{entry}");
+    assert_eq!(entry["warnings"], 5);
+    let bundle = dest.join(entry["bundle"].as_str().unwrap());
+    let metadata = read_json(&bundle.join("metadata.json"));
+    assert_eq!(metadata["status"], "partial");
+    let assets = metadata["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 3, "{assets:#?}");
+
+    // Successful data PNG.
+    let png_id = format!(
+        "data:image/png;sha256:{}",
+        &sha256_hex(png_uri.as_bytes())[..16]
+    );
+    assert_eq!(assets[0]["url"], png_id);
+    assert_eq!(assets[0]["media_type"], "image/png");
+    assert_eq!(assets[0]["bytes"], png_data.len() as u64);
+    assert_eq!(assets[0]["sha256"], sha256_hex(&png_data));
+    assert_eq!(
+        assets[0]["path"],
+        format!("assets/image-{}.png", &sha256_hex(png_uri.as_bytes())[..8])
+    );
+
+    // HTTP image second.
+    assert_eq!(assets[1]["url"], server.url("/img/ok.png"));
+    assert_eq!(assets[1]["media_type"], "image/png");
+
+    // Successful data SVG third.
+    let svg_id = format!(
+        "data:image/svg+xml;sha256:{}",
+        &sha256_hex(svg_uri.as_bytes())[..16]
+    );
+    assert_eq!(assets[2]["url"], svg_id);
+    assert_eq!(assets[2]["media_type"], "image/svg+xml");
+    assert!(assets[2]["path"].as_str().unwrap().ends_with(".svg"));
+    let svg_file = fs::read(bundle.join(assets[2]["path"].as_str().unwrap())).unwrap();
+    assert_eq!(svg_file, b"<svg>data-svg</svg>");
+
+    // Credentialed HTTP source was never requested.
+    assert_eq!(server.count("/secret.png"), 0);
+
+    // Warnings for failed sources, in order of first appearance.
+    let warnings = metadata["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 5, "{warnings:#?}");
+    let plain_id = format!(
+        "data:text/plain;sha256:{}",
+        &sha256_hex(plain_uri.as_bytes())[..16]
+    );
+    let invalid_id = format!(
+        "data:image/png;sha256:{}",
+        &sha256_hex(invalid_uri.as_bytes())[..16]
+    );
+    let cred_url = format!(
+        "http://user:pass@{}/secret.png",
+        server.base().strip_prefix("http://").unwrap()
+    );
+    assert_eq!(warnings[0]["code"], "image_unsupported_source");
+    assert_eq!(warnings[0]["url"], plain_id);
+    assert_eq!(warnings[1]["code"], "image_download_failed");
+    assert_eq!(warnings[1]["url"], invalid_id);
+    assert_eq!(warnings[2]["code"], "image_unsupported_source");
+    assert_eq!(warnings[2]["url"], blob_uri);
+    assert_eq!(warnings[3]["code"], "image_unsupported_source");
+    assert_eq!(warnings[3]["url"], ftp_uri);
+    assert_eq!(warnings[4]["code"], "image_unsupported_source");
+    assert_eq!(warnings[4]["url"], cred_url);
+
+    let index_text = fs::read_to_string(bundle.join("index.md")).unwrap();
+    let parsed = parse_index_md(&index_text);
+    let body = &parsed.body;
+    let plain_marker = format!(
+        "[image omitted: data:text/plain; sha256:{}]",
+        &sha256_hex(plain_uri.as_bytes())[..16]
+    );
+    let invalid_marker = format!(
+        "[image omitted: data:image/png; sha256:{}]",
+        &sha256_hex(invalid_uri.as_bytes())[..16]
+    );
+    assert!(body.contains(&plain_marker), "{body}");
+    assert!(body.contains(&invalid_marker), "{body}");
+    assert!(body.contains(&blob_uri), "{body}");
+    assert!(body.contains(&ftp_uri), "{body}");
+    assert!(body.contains(assets[0]["path"].as_str().unwrap()), "{body}");
+    assert!(body.contains(assets[2]["path"].as_str().unwrap()), "{body}");
+    assert!(body.len() < 5000, "failed markers keep Markdown bounded");
+
+    // Full data payloads never appear in index.md, metadata.json, or the manifest.
+    let metadata_text = fs::read_to_string(bundle.join("metadata.json")).unwrap();
+    let manifest_text = fs::read_to_string(dest.join("grubby-hands-manifest.json")).unwrap();
+    for forbidden in [
+        png_uri.as_str(),
+        plain_payload.as_str(),
+        plain_uri.as_str(),
+        invalid_uri.as_str(),
+        svg_uri.as_str(),
+    ] {
+        assert!(
+            !index_text.contains(forbidden),
+            "data payload leaked to index.md: {forbidden}"
+        );
+        assert!(
+            !metadata_text.contains(forbidden),
+            "data payload leaked to metadata: {forbidden}"
+        );
+        assert!(
+            !manifest_text.contains(forbidden),
+            "data payload leaked to manifest: {forbidden}"
+        );
+    }
+    let plain_fragment = b64(b"secret plain data payload");
+    assert!(!index_text.contains(&plain_fragment));
+    assert!(!metadata_text.contains(&plain_fragment));
+    assert!(!manifest_text.contains(&plain_fragment));
+}
+
+#[test]
+fn image_fetches_obey_retry_policy_and_redirect_limits() {
+    let flaky = Arc::new(AtomicUsize::new(0));
+    let flaky_for_handler = flaky.clone();
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/page-retry" => Response::html(article_with_images(
+            r#"<img src="/img/flaky.png" alt="flaky">"#,
+        )),
+        "/page-fail" => Response::html(article_with_images(
+            r#"<img src="/img/always503.png" alt="always failing">"#,
+        )),
+        "/page-loop" => Response::html(article_with_images(
+            r#"<img src="/img/loop.png" alt="loop">"#,
+        )),
+        "/img/flaky.png" => {
+            let n = flaky_for_handler.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Response::new(503).with_header("Content-Type", "text/html")
+            } else {
+                Response::new(200)
+                    .with_header("Content-Type", "image/png")
+                    .with_body(b"flaky-image-bytes".to_vec())
+            }
+        }
+        "/img/always503.png" => Response::new(503).with_header("Content-Type", "text/html"),
+        "/img/loop.png" => Response::redirect(302, "/img/hop0"),
+        "/img/hop0" => Response::redirect(302, "/img/hop1"),
+        "/img/hop1" => Response::redirect(302, "/img/hop2"),
+        "/img/hop2" => Response::redirect(302, "/img/hop3"),
+        "/img/hop3" => Response::redirect(302, "/img/hop4"),
+        "/img/hop4" => Response::redirect(302, "/img/hop5"),
+        "/img/hop5" => Response::redirect(302, "/img/hop6"),
+        "/img/hop6" => Response::redirect(302, "/img/hop7"),
+        "/img/hop7" => Response::redirect(302, "/img/hop8"),
+        "/img/hop8" => Response::redirect(302, "/img/hop9"),
+        "/img/hop9" => Response::redirect(302, "/img/hop10"),
+        "/img/hop10" => Response::redirect(302, "/img/hop11"),
+        "/img/hop11" => Response::new(200)
+            .with_header("Content-Type", "image/png")
+            .with_body(b"should never be reached".to_vec()),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("image-retry");
+
+    // A retryable image 503 is retried and succeeds on the second attempt.
+    let dest = dir.join("retry");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "1",
+            "--no-render",
+            &server.url("/page-retry"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    assert_eq!(report["entries"][0]["status"], "complete", "{report}");
+    assert_eq!(server.count("/img/flaky.png"), 2);
+    let bundle = dest.join(report["entries"][0]["bundle"].as_str().unwrap());
+    let metadata = read_json(&bundle.join("metadata.json"));
+    assert_eq!(metadata["assets"].as_array().unwrap().len(), 1);
+    assert_eq!(metadata["assets"][0]["url"], server.url("/img/flaky.png"));
+
+    // Exhausted image retries become image_download_failed with the resolved source URI.
+    let dest = dir.join("fail");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "1",
+            "--no-render",
+            &server.url("/page-fail"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(run.code(), 1);
+    let report = run.json();
+    assert_eq!(report["entries"][0]["status"], "partial");
+    let bundle = dest.join(report["entries"][0]["bundle"].as_str().unwrap());
+    let metadata = read_json(&bundle.join("metadata.json"));
+    assert_eq!(metadata["warnings"][0]["code"], "image_download_failed");
+    assert_eq!(
+        metadata["warnings"][0]["url"],
+        server.url("/img/always503.png")
+    );
+    assert_eq!(server.count("/img/always503.png"), 2);
+
+    // Image redirects over 10 hops fail with image_download_failed and never reach hop11.
+    let dest = dir.join("loop");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/page-loop"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(run.code(), 1);
+    let report = run.json();
+    let bundle = dest.join(report["entries"][0]["bundle"].as_str().unwrap());
+    let metadata = read_json(&bundle.join("metadata.json"));
+    assert_eq!(metadata["warnings"][0]["code"], "image_download_failed");
+    assert_eq!(metadata["warnings"][0]["url"], server.url("/img/loop.png"));
+    assert_eq!(server.count("/img/hop9"), 1);
+    assert_eq!(server.count("/img/hop10"), 0);
+    assert_eq!(server.count("/img/hop11"), 0);
+}
+
+#[test]
+fn oversized_data_image_is_bounded_in_outputs() {
+    let big = vec![b'A'; 4 * 1024 * 1024 + 32];
+    let uri = format!("data:image/png;base64,{}", b64(&big));
+    let uri_for_handler = uri.clone();
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/page" => Response::html(article_with_images(&format!(
+            r#"<img src="{}" alt="huge inline">"#,
+            uri_for_handler
+        ))),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("oversized-data");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/page"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        1,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "partial", "{entry}");
+    assert_eq!(entry["warnings"], 1);
+    let bundle = dest.join(entry["bundle"].as_str().unwrap());
+    let metadata = read_json(&bundle.join("metadata.json"));
+    assert_eq!(metadata["assets"], serde_json::json!([]));
+    assert!(!bundle.join("assets").exists());
+    let bounded_id = format!(
+        "data:image/png;sha256:{}",
+        &sha256_hex(uri.as_bytes())[..16]
+    );
+    assert_eq!(metadata["warnings"][0]["code"], "image_too_large");
+    assert_eq!(metadata["warnings"][0]["url"], bounded_id);
+    let index_text = fs::read_to_string(bundle.join("index.md")).unwrap();
+    let marker = format!(
+        "[image omitted: data:image/png; sha256:{}]",
+        &sha256_hex(uri.as_bytes())[..16]
+    );
+    assert!(index_text.contains(&marker));
+    assert!(
+        index_text.len() < 2000,
+        "index output stays bounded by the marker"
+    );
+    let metadata_text = fs::read_to_string(bundle.join("metadata.json")).unwrap();
+    let manifest_text = fs::read_to_string(dest.join("grubby-hands-manifest.json")).unwrap();
+    assert!(!index_text.contains(&uri));
+    assert!(!metadata_text.contains(&uri));
+    assert!(!manifest_text.contains(&uri));
+    assert!(!index_text.contains(&b64(&big[..128])));
+}
