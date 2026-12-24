@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-use crate::manifest::CaptureReport;
+use crate::bundle::manifest::CaptureReport;
 
 /// Stable per-URL error codes recorded in manifest entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -6,8 +6,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use super::metadata::{SCHEMA_VERSION, tool_version};
 use crate::error::{EntryError, EntryErrorCode, EntryStatus, RunErrorCode, RunErrorInfo};
-use crate::metadata::{SCHEMA_VERSION, tool_version};
 use crate::naming::{MANIFEST_FILE, manifest_temp_name, nonce16};
 
 /// One URL's outcome in the run report and destination manifest.

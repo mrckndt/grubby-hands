@@ -66,17 +66,13 @@
 mod assets;
 #[cfg(feature = "browser")]
 mod browser;
-#[cfg(feature = "browser")]
-mod browser_api;
 mod bundle;
 mod config;
 mod dom;
 mod error;
 mod extract;
 mod http;
-mod manifest;
 mod markdown;
-mod metadata;
 mod naming;
 mod pipeline;
 mod policy;
@@ -84,12 +80,12 @@ mod util;
 
 use std::future::Future;
 
+pub use bundle::manifest::{CaptureEntry, CaptureReport};
 pub use config::{BrowserEngine, CaptureConfig, RenderMode};
 pub use error::{
     CaptureError, ConfigError, ConfigErrorCode, EntryError, EntryErrorCode, EntryStatus,
     RunErrorCode, RunErrorInfo, Warning, WarningCode,
 };
-pub use manifest::{CaptureEntry, CaptureReport};
 
 #[cfg(feature = "browser")]
 pub use browser::install_browser;

@@ -1,15 +1,18 @@
 //! Destination locking, exact-name orphan recovery, ownership checks, crash-safe
 //! staging/trash replacement, and bundle file writing.
 
+pub(crate) mod manifest;
+pub(crate) mod metadata;
+
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use fs2::FileExt;
 
+use self::manifest::sync_dir;
 use crate::assets::AssetFile;
 use crate::error::RunErrorCode;
-use crate::manifest::sync_dir;
 use crate::naming::{self, LOCK_FILE, destination_display, parse_staging_name, parse_trash_name};
 
 /// A run-level failure detected while preparing the locked destination.
@@ -457,9 +460,9 @@ pub(crate) fn replace_staged_bundle(
 
 #[cfg(test)]
 mod tests {
+    use super::metadata::{Artifacts, BundleMetadata, ExtractionInfo, FetchInfo, SCHEMA_VERSION};
     use super::*;
     use crate::error::EntryStatus;
-    use crate::metadata::{Artifacts, BundleMetadata, ExtractionInfo, FetchInfo, SCHEMA_VERSION};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);

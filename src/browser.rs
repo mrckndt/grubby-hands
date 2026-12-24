@@ -1,5 +1,7 @@
 //! Playwright browser adapter and installer (browser feature only).
 
+mod api;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,7 +12,7 @@ use playwright_rs::{
 use tokio::sync::Mutex;
 use url::Url;
 
-use crate::browser_api::{BrowserBackend, BrowserCaptureData, BrowserError, BrowserFuture};
+pub(crate) use self::api::{BrowserBackend, BrowserCaptureData, BrowserError, BrowserFuture};
 use crate::config::BrowserEngine;
 use crate::error::{InstallError, InstallStage};
 use crate::http::{RequestKind, Scheduler};

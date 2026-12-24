@@ -11,6 +11,8 @@ use tokio::task::JoinSet;
 use url::Url;
 
 use crate::assets::process_images;
+use crate::bundle::manifest::{CaptureEntry, CaptureReport, partial_report, write_manifest_atomic};
+use crate::bundle::metadata::{BundleMetadata, ExtractionInfo, FetchInfo};
 use crate::bundle::{
     ReplaceOutcome, TargetState, create_staging, inspect_target, lock_destination_blocking,
     replace_staged_bundle, write_staging_bundle,
@@ -25,9 +27,7 @@ use crate::extract::{ExtractedContent, extract_content};
 #[cfg(feature = "browser")]
 use crate::http::MAX_DOM_BYTES;
 use crate::http::{HttpClient, PageResponse, Scheduler, decode_html};
-use crate::manifest::{CaptureEntry, CaptureReport, partial_report, write_manifest_atomic};
 use crate::markdown::{Frontmatter, render_index_markdown};
-use crate::metadata::{BundleMetadata, ExtractionInfo, FetchInfo};
 use crate::naming;
 use crate::policy::{self, RenderPlan};
 use crate::util::now_rfc3339;
@@ -35,9 +35,7 @@ use crate::util::now_rfc3339;
 use crate::util::{is_html_media_type, media_type_essence};
 
 #[cfg(feature = "browser")]
-use crate::browser::PlaywrightBackend;
-#[cfg(feature = "browser")]
-use crate::browser_api::{BrowserBackend, BrowserCaptureData, BrowserError};
+use crate::browser::{BrowserBackend, BrowserCaptureData, BrowserError, PlaywrightBackend};
 
 struct RunContext {
     http: HttpClient,
@@ -761,8 +759,8 @@ async fn process_forced(ctx: &RunContext, url: &ValidUrl, bundle_name: &str) -> 
 #[cfg(test)]
 mod outcome_tests {
     use super::*;
+    use crate::bundle::manifest::CaptureEntry;
     use crate::error::EntryErrorCode;
-    use crate::manifest::CaptureEntry;
 
     #[tokio::test]
     async fn drain_records_completed_entries_after_abort() {
@@ -806,7 +804,7 @@ mod outcome_tests {
 #[cfg(all(test, feature = "browser"))]
 mod tests {
     use super::*;
-    use crate::browser_api::BrowserFuture;
+    use crate::browser::BrowserFuture;
     use std::fs;
     use std::io::{Read, Write};
 
