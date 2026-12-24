@@ -145,6 +145,28 @@ pub(crate) fn serialize_children(node: &Handle) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// Replace a node with its children in its parent.
+pub(crate) fn unwrap(node: &Handle) {
+    let Some(parent) = parent_of(node) else {
+        return;
+    };
+    let children: Vec<Handle> = node.children.borrow().iter().cloned().collect();
+    {
+        let mut parent_children = parent.children.borrow_mut();
+        let Some(pos) = parent_children
+            .iter()
+            .position(|child| std::rc::Rc::ptr_eq(child, node))
+        else {
+            return;
+        };
+        parent_children.splice(pos..pos + 1, children.iter().cloned());
+    }
+    for child in children {
+        child.parent.set(Some(std::rc::Rc::downgrade(&parent)));
+    }
+    node.parent.set(None);
+}
+
 /// Collect all descendant elements (excluding `root` itself) in document order.
 pub(crate) fn descendants(root: &Handle) -> Vec<Handle> {
     let mut out = Vec::new();

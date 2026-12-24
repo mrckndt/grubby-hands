@@ -230,6 +230,8 @@ const BOILERPLATE_MARKERS: &[&str] = &[
     "subscribe",
     "advert",
     "sponsor",
+    "editsection",
+    "edit-section",
     "popup",
     "modal",
     "social-share",
@@ -321,6 +323,33 @@ fn is_main_cleanup_target(node: &Handle) -> bool {
     true
 }
 
+fn is_empty_anchor(node: &Handle) -> bool {
+    is_element(node, "a")
+        && descendants(node).is_empty()
+        && dom::text_collect(node).trim().is_empty()
+}
+
+fn normalize_heading_buttons(root: &Handle) {
+    let headings: Vec<Handle> = descendants(root)
+        .into_iter()
+        .filter(|node| {
+            matches!(
+                dom::element_name(node).as_deref(),
+                Some("h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+            )
+        })
+        .collect();
+    for heading in headings {
+        let buttons: Vec<Handle> = descendants(&heading)
+            .into_iter()
+            .filter(|node| is_element(node, "button"))
+            .collect();
+        for button in buttons {
+            dom::unwrap(&button);
+        }
+    }
+}
+
 fn resolve_anchors(root: &Handle, base_url: &Url) {
     for element in descendants(root) {
         if (is_element(&element, "a") || is_element(&element, "area"))
@@ -340,11 +369,12 @@ fn resolve_anchors(root: &Handle, base_url: &Url) {
 fn clean_body(body: &Handle, base_url: &Url, should_remove: impl Fn(&Handle) -> bool) {
     let targets: Vec<Handle> = descendants(body)
         .into_iter()
-        .filter(|node| should_remove(node))
+        .filter(|node| should_remove(node) || is_empty_anchor(node))
         .collect();
     for target in targets {
         detach(&target);
     }
+    normalize_heading_buttons(body);
     resolve_anchors(body, base_url);
 }
 

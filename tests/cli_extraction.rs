@@ -807,3 +807,187 @@ fn title_is_omitted_when_undiscovered_and_frontmatter_is_compact() {
         vec!["source_url", "final_url", "fetched_at", "fetch_mode"]
     );
 }
+
+#[test]
+fn main_extraction_preserves_text_of_buttons_inside_headings() {
+    let html = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Models</title></head><body>
+      <main><article>
+        <h1>Models</h1>
+        <p>This is a substantial introductory paragraph with enough technical prose for readability extraction to keep the article as the main page content.</p>
+        <h2 id="select"><button type="button" data-slot="heading-link">Select</button><span data-slot="heading-copied"></span></h2>
+        <p>This is a substantial body paragraph under the Select heading with enough technical prose to keep it in the article.</p>
+        <h2 id="runs"><button type="button" data-slot="heading-link">Runs</button><span data-slot="heading-copied"></span></h2>
+        <p>This is a substantial body paragraph under the Runs heading with enough technical prose to keep it in the article.</p>
+      </article></main>
+    </body></html>"#;
+    let server = Server::new(move |_| Response::html(html));
+    let dir = TestDir::new("button-headings");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/models"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let (_, metadata, parsed) = read_bundle_index(&dest, &report);
+    assert_eq!(metadata["extraction"]["mode"], "main");
+    let heading_lines: Vec<&str> = parsed
+        .body
+        .lines()
+        .filter(|line| line.starts_with('#'))
+        .collect();
+    assert!(
+        heading_lines.iter().any(|line| line.trim() == "## Select"),
+        "missing Select heading: {heading_lines:?}\n{}",
+        parsed.body
+    );
+    assert!(
+        heading_lines.iter().any(|line| line.trim() == "## Runs"),
+        "missing Runs heading: {heading_lines:?}\n{}",
+        parsed.body
+    );
+    assert!(
+        heading_lines.iter().all(|line| line.trim() != "##"),
+        "empty heading emitted: {heading_lines:?}\n{}",
+        parsed.body
+    );
+}
+
+#[test]
+fn main_extraction_keeps_short_headings_with_edit_controls() {
+    let paragraph = "Substantial article paragraph content with enough technical prose to keep it in the extracted article body and ensure the article is selected for extraction.";
+    let section = |heading: &str| {
+        format!(
+            r#"<div class="mw-heading mw-heading2"><h2>{heading}</h2><span class="mw-editsection"><span>[</span><a href="/w/index.php?action=edit">edit</a><span>]</span></span></div><p>{paragraph}</p>"#
+        )
+    };
+    let html = format!(
+        r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Pickle Rick</title></head><body>
+          <main><article>
+            <h1>Pickle Rick</h1>
+            <p>{paragraph}</p>
+            {plot}
+            {production}
+            {analysis}
+          </article></main>
+        </body></html>"#,
+        plot = section("Plot"),
+        production = section("Production"),
+        analysis = section("Analysis"),
+    );
+    let server = Server::new(move |_| Response::html(html.clone()));
+    let dir = TestDir::new("wiki-headings");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/wiki"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let (_, metadata, parsed) = read_bundle_index(&dest, &report);
+    assert_eq!(metadata["extraction"]["mode"], "main");
+    let heading_lines: Vec<&str> = parsed
+        .body
+        .lines()
+        .filter(|line| line.starts_with('#'))
+        .collect();
+    for expected in ["## Plot", "## Production", "## Analysis"] {
+        assert!(
+            heading_lines.iter().any(|line| line.trim() == expected),
+            "missing heading {expected:?}: {heading_lines:?}\n{}",
+            parsed.body
+        );
+    }
+    assert!(
+        !parsed.body.contains("edit") && !parsed.body.contains("/w/index.php"),
+        "edit controls leaked into body:\n{}",
+        parsed.body
+    );
+}
+
+#[test]
+fn headings_do_not_emit_empty_anchor_links() {
+    let html = r##"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Code Review</title></head><body>
+      <main><article>
+        <h1>Code Review</h1>
+        <p>This is a substantial introductory paragraph with enough technical prose for readability extraction to keep the article as the main page content.</p>
+        <h2 id="availability" aria-labelledby="availability-title"><a href="#availability" class="anchor-link" aria-label="Navigate to header: Availability"></a><span id="availability-title">Availability</span></h2>
+        <p>This is another substantial body paragraph with enough technical prose to keep it in the extracted article content.</p>
+      </article></main>
+    </body></html>"##;
+    let server = Server::new(move |_| Response::html(html));
+    let dir = TestDir::new("empty-anchor-headings");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/code-review"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let (_, _, parsed) = read_bundle_index(&dest, &report);
+    let heading_lines: Vec<&str> = parsed
+        .body
+        .lines()
+        .filter(|line| line.starts_with('#'))
+        .collect();
+    assert!(
+        heading_lines
+            .iter()
+            .any(|line| line.trim() == "## Availability"),
+        "missing Availability heading: {heading_lines:?}\n{}",
+        parsed.body
+    );
+    assert!(
+        !parsed.body.contains("[]("),
+        "empty Markdown links emitted:\n{}",
+        parsed.body
+    );
+}
