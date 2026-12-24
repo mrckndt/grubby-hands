@@ -78,9 +78,11 @@ fn auto_js_shell_fallback_captures_rendered_dom_and_content_image() {
     assert_eq!(metadata["http_status"], 200);
     let raw = fs::read_to_string(bundle.join("raw.html")).unwrap();
     assert!(raw.contains("Rendered App"), "{raw}");
+    // Serialized rendered DOM keeps the original <script> element, so assert on the
+    // DOM that the script inserted into #root instead of looking for script absence.
     assert!(
-        !raw.contains("document.getElementById('root').innerHTML"),
-        "raw.html must be the rendered DOM"
+        raw.contains(r#"<div id="root"><article>"#),
+        "raw.html must contain the rendered DOM inside #root: {raw}"
     );
     let index_text = fs::read_to_string(bundle.join("index.md")).unwrap();
     assert!(
