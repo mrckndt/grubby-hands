@@ -665,6 +665,110 @@ fn base_href_resolves_links_and_image_sources() {
 }
 
 #[test]
+fn main_extraction_keeps_article_inside_sidebar_layout_wrapper() {
+    let html = r##"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Usage</title></head><body>
+      <main id="main-content" class="docs-main">
+        <header class="reading-header">
+          <h1>Usage</h1>
+          <p>Basic sandbox commands for creating, managing, and connecting to sandboxes.</p>
+          <a href="/usage.md">View Markdown</a>
+        </header>
+        <div class="reading-layout with-sidebar">
+          <details class="sidebar-panel" open>
+            <summary>On this page: <span class="sidebar-summary">Sidebar navigation boilerplate</span></summary>
+            <nav aria-label="CLI navigation">
+              <a href="/overview">Sidebar overview boilerplate link</a>
+              <a href="/reference">Sidebar reference boilerplate link</a>
+            </nav>
+          </details>
+          <div class="reading-body">
+            <div class="article-layout">
+              <div class="article-content">
+                <article class="prose">
+                  <p>Use <code>sbx</code> to manage sandboxes on your machine. Add <code>--cloud</code> to the same command to manage cloud sandboxes. This guide walks through common commands with enough explanatory prose to make the article the clear main content.</p>
+                  <h2 id="create-a-sandbox">Create a sandbox</h2>
+                  <p>Create a named sandbox from a workspace directory. The command starts the sandbox image and gives it a recognizable name so later commands can target it reliably.</p>
+                  <pre><code>sbx create --name my-sandbox .</code></pre>
+                  <h2 id="start-stop-and-remove">Start, stop, and remove</h2>
+                  <p>Start a named sandbox so you can find it again after leaving the terminal. Running the sandbox shell opens an interactive session inside the workspace.</p>
+                  <pre><code>sbx run --name my-sandbox shell</code></pre>
+                  <p>Stop a running sandbox when you are finished with the session, and remove it when you no longer need its workspace state or configuration.</p>
+                  <pre><code>sbx stop my-sandbox</code></pre>
+                </article>
+              </div>
+            </div>
+            <div class="reading-toc">
+              <aside class="sidebar">
+                <h3>Table of contents</h3>
+                <nav>
+                  <a href="#create-a-sandbox">Create a sandbox</a>
+                  <a href="#start-stop-and-remove">Start, stop, and remove</a>
+                </nav>
+                <p>Aside sidebar boilerplate</p>
+              </aside>
+            </div>
+          </div>
+        </div>
+      </main>
+      <footer>Site footer boilerplate</footer>
+    </body></html>"##;
+    let server = Server::new(move |_| Response::html(html));
+    let dir = TestDir::new("sidebar-layout");
+    let dest = dir.join("dest");
+    let url = server.url("/usage");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &url,
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    assert_eq!(report["entries"][0]["status"], "complete");
+    let (_, metadata, parsed) = read_bundle_index(&dest, &report);
+    assert_eq!(metadata["extraction"]["mode"], "main");
+    assert_eq!(metadata["warnings"].as_array().unwrap().len(), 0);
+    assert!(parsed.body.contains("Create a sandbox"), "{}", parsed.body);
+    assert!(
+        parsed.body.contains("Start, stop, and remove"),
+        "{}",
+        parsed.body
+    );
+    assert!(
+        parsed.body.contains("sbx run --name my-sandbox shell"),
+        "{}",
+        parsed.body
+    );
+    for forbidden in [
+        "Sidebar navigation boilerplate",
+        "Sidebar overview boilerplate link",
+        "Sidebar reference boilerplate link",
+        "Aside sidebar boilerplate",
+        "Site footer boilerplate",
+    ] {
+        assert!(
+            !parsed.body.contains(forbidden),
+            "{forbidden:?} leaked into:\n{}",
+            parsed.body
+        );
+    }
+}
+
+#[test]
 fn title_is_omitted_when_undiscovered_and_frontmatter_is_compact() {
     let server = Server::new(|_| {
         Response::html(

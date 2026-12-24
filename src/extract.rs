@@ -219,6 +219,62 @@ fn is_full_cleanup_target(node: &Handle) -> bool {
         .is_some_and(style_declares_hidden)
 }
 
+const BOILERPLATE_MARKERS: &[&str] = &[
+    "cookie",
+    "consent",
+    "gdpr",
+    "sidebar",
+    "related",
+    "breadcrumb",
+    "newsletter",
+    "subscribe",
+    "advert",
+    "sponsor",
+    "popup",
+    "modal",
+    "social-share",
+    "share-buttons",
+    "site-footer",
+    "site-nav",
+    "main-nav",
+    "navbar",
+];
+
+/// Class/id tokens such as `with-sidebar`, `has-sidebar`, or `no-sidebar`
+/// describe layout state rather than a boilerplate region to remove.
+fn is_layout_modifier_token(token: &str) -> bool {
+    const MODIFIER_PREFIXES: &[&str] = &["with-", "without-", "has-", "no-"];
+    let normalized = token.replace('_', "-");
+    MODIFIER_PREFIXES
+        .iter()
+        .any(|prefix| normalized.starts_with(prefix) || normalized.contains(&format!("-{prefix}")))
+}
+
+fn matched_boilerplate_markers(tokens: &[String]) -> Vec<&'static str> {
+    let mut matched = Vec::new();
+    for token in tokens {
+        if is_layout_modifier_token(token) {
+            continue;
+        }
+        for &marker in BOILERPLATE_MARKERS {
+            if token.contains(marker) && !matched.contains(&marker) {
+                matched.push(marker);
+            }
+        }
+    }
+    matched
+}
+
+fn contains_main_landmark(node: &Handle) -> bool {
+    dom::find_first(node, "main").is_some()
+}
+
+fn contains_descendant_article(node: &Handle) -> bool {
+    descendants(node)
+        .iter()
+        .any(|descendant| is_element(descendant, "article"))
+}
+
 fn is_main_cleanup_target(node: &Handle) -> bool {
     let Some(tag) = dom::element_name(node) else {
         return false;
@@ -252,31 +308,17 @@ fn is_main_cleanup_target(node: &Handle) -> bool {
     if let Some(id) = get_attr(node, "id") {
         tokens.push(id.to_ascii_lowercase());
     }
-    const BOILERPLATE_MARKERS: &[&str] = &[
-        "cookie",
-        "consent",
-        "gdpr",
-        "sidebar",
-        "related",
-        "breadcrumb",
-        "newsletter",
-        "subscribe",
-        "advert",
-        "sponsor",
-        "popup",
-        "modal",
-        "social-share",
-        "share-buttons",
-        "site-footer",
-        "site-nav",
-        "main-nav",
-        "navbar",
-    ];
-    tokens.iter().any(|token| {
-        BOILERPLATE_MARKERS
-            .iter()
-            .any(|marker| token.contains(marker))
-    })
+    let matched = matched_boilerplate_markers(&tokens);
+    if matched.is_empty() {
+        return false;
+    }
+    if contains_main_landmark(node) {
+        return false;
+    }
+    if contains_descendant_article(node) && matched.iter().all(|marker| *marker == "sidebar") {
+        return false;
+    }
+    true
 }
 
 fn resolve_anchors(root: &Handle, base_url: &Url) {
@@ -556,6 +598,118 @@ mod tests {
         ] {
             let result = extract_content(html, &url("https://example.com/empty"), false);
             assert!(!result.usable, "should be unusable: {html}");
+        }
+    }
+
+    fn cleanup_target_for_id(html: &str, id: &str) -> bool {
+        let dom = dom::parse_document_html(html);
+        let node = descendants(&dom.document)
+            .into_iter()
+            .find(|node| get_attr(node, "id").as_deref() == Some(id))
+            .unwrap_or_else(|| panic!("missing element with id {id}"));
+        is_main_cleanup_target(&node)
+    }
+
+    #[test]
+    fn main_cleanup_ignores_layout_modifier_sidebar_tokens() {
+        for modifier in [
+            "with-sidebar",
+            "has-sidebar",
+            "no-sidebar",
+            "without-sidebar",
+            "layout-with-sidebar",
+            "layout_has_sidebar",
+        ] {
+            let html = format!(
+                r#"<html><body><div id="wrapper" class="reading-layout {modifier}"><article><p>Article body</p></article></div></body></html>"#
+            );
+            assert!(
+                !cleanup_target_for_id(&html, "wrapper"),
+                "layout modifier {modifier} should not be a cleanup target"
+            );
+        }
+    }
+
+    #[test]
+    fn main_cleanup_protects_layout_wrappers_around_main_content_landmarks() {
+        let html = r#"<html><body>
+            <div id="sidebar-layout" class="sidebar-layout"><article><p>Real article body</p></article></div>
+            <div id="sidebar-main" class="sidebar-layout"><main><p>Real main body</p></main></div>
+            <main id="main-sidebar" class="sidebar"><p>Main content with sidebar class</p></main>
+            <div id="related-articles" class="related"><article><p>Related card</p></article></div>
+            <aside id="aside-sidebar" class="sidebar"><article><p>Sidebar card</p></article></aside>
+        </body></html>"#;
+        for protected in ["sidebar-layout", "sidebar-main", "main-sidebar"] {
+            assert!(
+                !cleanup_target_for_id(html, protected),
+                "layout wrapper {protected} around main/article content must be kept"
+            );
+        }
+        for removed in ["related-articles", "aside-sidebar"] {
+            assert!(
+                cleanup_target_for_id(html, removed),
+                "boilerplate region {removed} must still be removed"
+            );
+        }
+    }
+
+    #[test]
+    fn main_cleanup_still_removes_boilerplate_regions() {
+        let cases = [
+            (
+                "tag-nav",
+                r#"<nav id="tag-nav"><a href="/x">Nav link</a></nav>"#,
+            ),
+            (
+                "tag-aside",
+                r#"<aside id="tag-aside"><p>Aside text</p></aside>"#,
+            ),
+            (
+                "tag-footer",
+                r#"<footer id="tag-footer"><p>Footer text</p></footer>"#,
+            ),
+            (
+                "tag-dialog",
+                r#"<dialog id="tag-dialog"><p>Dialog text</p></dialog>"#,
+            ),
+            (
+                "role-nav",
+                r#"<div id="role-nav" role="navigation"><a href="/x">Nav link</a></div>"#,
+            ),
+            (
+                "class-sidebar",
+                r#"<div id="class-sidebar" class="sidebar"><p>Sidebar text</p></div>"#,
+            ),
+            (
+                "class-sidebar-panel",
+                r#"<details id="class-sidebar-panel" class="sidebar-panel"><summary>Sidebar</summary></details>"#,
+            ),
+            (
+                "class-related",
+                r#"<div id="class-related" class="related-links"><a href="/x">Related</a></div>"#,
+            ),
+            (
+                "class-cookie",
+                r#"<div id="class-cookie" class="cookie-consent">Cookie text</div>"#,
+            ),
+            (
+                "class-advert",
+                r#"<div id="class-advert" class="advert-slot">Advert text</div>"#,
+            ),
+            (
+                "main-nav",
+                r#"<div id="main-nav"><a href="/x">Nav link</a></div>"#,
+            ),
+        ];
+        let html = format!(
+            "<html><body>{}</body></html>",
+            cases.iter().map(|(_, h)| *h).collect::<String>()
+        );
+        for (id, _) in cases {
+            assert!(
+                cleanup_target_for_id(&html, id),
+                "boilerplate region {id} must be removed"
+            );
         }
     }
 
