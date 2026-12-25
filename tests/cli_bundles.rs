@@ -170,7 +170,7 @@ fn foreign_collision_at_preflight_fails_without_requests_and_leaves_targets_unto
             }
             "/schema" => {
                 let metadata = format!(
-                    "{{\"schema_version\":2,\"status\":\"complete\",\"source_url\":\"{url}\",\"assets\":[],\"warnings\":[]}}"
+                    "{{\"schema_version\":3,\"status\":\"complete\",\"source_url\":\"{url}\",\"assets\":[],\"warnings\":[]}}"
                 );
                 write_foreign_bundle_with_metadata(&case_dest, &name, &metadata, true);
             }
@@ -935,7 +935,7 @@ fn missing_browser_engine_is_auto_fallback_and_forced_render_failure() {
     assert!(metadata["warnings"][0].get("url").is_none());
     let index_text = fs::read_to_string(bundle.join("index.md")).unwrap();
     assert!(index_text.contains("Fallback paragraph"), "{index_text}");
-    assert_eq!(metadata["artifacts"]["raw_html"], "raw.html");
+    assert_eq!(metadata["artifacts"]["raw"], "raw.html");
     assert_eq!(server.count("/app.js"), 0);
 
     // Auto shell with unusable HTTP HTML: fail with browser_missing and install guidance.

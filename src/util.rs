@@ -28,3 +28,9 @@ pub(crate) fn media_type_essence(value: &str) -> String {
 pub(crate) fn is_html_media_type(essence: &str) -> bool {
     matches!(essence, "text/html" | "application/xhtml+xml")
 }
+
+/// Whether a media type essence is Markdown (`text/markdown` or the legacy
+/// `text/x-markdown`).
+pub(crate) fn is_markdown_media_type(essence: &str) -> bool {
+    matches!(essence, "text/markdown" | "text/x-markdown")
+}

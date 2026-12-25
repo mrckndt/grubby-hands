@@ -1,0 +1,243 @@
+//! Markdown-first content negotiation: pages a site serves as Markdown are kept as
+//! source Markdown; HTML responses keep the HTML path.
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use common::*;
+
+const SOURCE_MD: &str = r#"---
+title: "Source Title"
+description: Frontmatter stays in raw.md only
+---
+
+# Heading One
+
+Intro with a [relative link](../other/page), an [absolute link](https://example.com/x)
+and a [reference link][ref].
+
+![Diagram](images/diagram.png "Diagram title") ![Escaped](images/b\&w.png)
+
+    indented code keeps its spaces
+
+[ref]: /ref/target
+"#;
+
+const IMAGE_BYTES: &[u8] = b"png-bytes-for-diagram";
+
+/// Run the CLI in the default (auto) render mode with an empty browser cache, so any
+/// browser attempt would surface as `browser_missing`.
+fn run_auto(dir: &TestDir, dest: &Path, url: &str) -> (i32, serde_json::Value) {
+    let cache = dir.join("empty-browser-cache");
+    fs::create_dir_all(&cache).unwrap();
+    let run = run_cli_env(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            url,
+        ],
+        dir.path(),
+        &[("PLAYWRIGHT_BROWSERS_PATH", cache.to_str().unwrap())],
+    );
+    (run.code(), run.json())
+}
+
+fn bundle_dir(dest: &Path, report: &serde_json::Value) -> PathBuf {
+    dest.join(
+        report["entries"][0]["bundle"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no bundle: {report}")),
+    )
+}
+
+#[test]
+fn markdown_response_is_captured_as_source_markdown() {
+    let server = Server::new(|req| match req.path.as_str() {
+        "/docs/page"
+            if req
+                .header("accept")
+                .is_some_and(|a| a.contains("text/markdown")) =>
+        {
+            Response::new(200)
+                .with_header("Content-Type", "text/markdown; charset=utf-8")
+                .with_body(SOURCE_MD.as_bytes().to_vec())
+        }
+        "/docs/page" => Response::html(article_html("HTML Variant", "")),
+        "/docs/images/diagram.png" => Response::new(200)
+            .with_header("Content-Type", "image/png")
+            .with_body(IMAGE_BYTES.to_vec()),
+        "/docs/images/b&w.png" => Response::new(200)
+            .with_header("Content-Type", "image/png")
+            .with_body(b"escaped".to_vec()),
+        _ => Response::new(404),
+    });
+    let dir = TestDir::new("markdown-source");
+    let dest = dir.join("out");
+    let url = server.url("/docs/page");
+    let (code, report) = run_auto(&dir, &dest, &url);
+    assert_eq!(code, 0, "{report}");
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "complete", "{entry}");
+    assert_eq!(entry["warnings"], 0, "{entry}");
+    assert_eq!(report["schema_version"], 1, "report schema is unchanged");
+
+    let bundle = bundle_dir(&dest, &report);
+    assert_eq!(
+        fs::read(bundle.join("raw.md")).unwrap(),
+        SOURCE_MD.as_bytes()
+    );
+    assert!(!bundle.join("raw.html").exists());
+
+    let (_, metadata, parsed) = read_bundle(&bundle);
+    assert_eq!(metadata["schema_version"], 2);
+    assert_eq!(
+        metadata["artifacts"],
+        serde_json::json!({"markdown": "index.md", "raw": "raw.md"})
+    );
+    assert_eq!(metadata["extraction"]["mode"], "source_markdown");
+    assert_eq!(metadata["extraction"]["title"], "Source Title");
+    assert_eq!(metadata["fetch"]["mode"], "http");
+    assert_eq!(metadata["http_status"], 200);
+    assert_eq!(parsed.frontmatter["title"], "Source Title");
+    assert_eq!(parsed.frontmatter["fetch_mode"], "http");
+
+    let assets = metadata["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 2, "{metadata}");
+    let asset_path = assets[0]["path"].as_str().unwrap();
+    let escaped_path = assets[1]["path"].as_str().unwrap();
+    assert_eq!(fs::read(bundle.join(escaped_path)).unwrap(), b"escaped");
+    assert_eq!(assets[0]["url"], server.url("/docs/images/diagram.png"));
+    assert_eq!(fs::read(bundle.join(asset_path)).unwrap(), IMAGE_BYTES);
+    assert_eq!(server.count("/docs/images/diagram.png"), 1);
+
+    let base = server.base();
+    let expected_body = format!(
+        r#"
+# Heading One
+
+Intro with a [relative link]({base}/other/page), an [absolute link](https://example.com/x)
+and a [reference link][ref].
+
+![Diagram]({asset_path} "Diagram title") ![Escaped]({escaped_path})
+
+    indented code keeps its spaces
+
+[ref]: {base}/ref/target
+"#
+    );
+    assert_eq!(parsed.body, expected_body);
+    assert!(!parsed.body.contains("description:"));
+}
+
+#[test]
+fn markdown_title_falls_back_to_heading_and_charset_parameter_decodes() {
+    // windows-1252 bytes: "Caf\u{e9}" is 0xE9 on the wire.
+    let body: Vec<u8> =
+        b"Lead paragraph before the title.\n\n# Caf\xe9 Notes\n\nSome text.\n".to_vec();
+    let served = body.clone();
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/notes" => Response::new(200)
+            .with_header("Content-Type", "text/x-markdown; charset=windows-1252")
+            .with_body(served.clone()),
+        _ => Response::new(404),
+    });
+    let dir = TestDir::new("markdown-charset");
+    let dest = dir.join("out");
+    let (code, report) = run_auto(&dir, &dest, &server.url("/notes"));
+    assert_eq!(code, 0, "{report}");
+    let bundle = bundle_dir(&dest, &report);
+    assert_eq!(fs::read(bundle.join("raw.md")).unwrap(), body);
+    let (_, metadata, parsed) = read_bundle(&bundle);
+    assert_eq!(metadata["extraction"]["mode"], "source_markdown");
+    assert_eq!(metadata["extraction"]["title"], "Caf\u{e9} Notes");
+    assert_eq!(parsed.frontmatter["title"], "Caf\u{e9} Notes");
+    assert!(parsed.body.contains("# Caf\u{e9} Notes"), "{}", parsed.body);
+}
+
+#[test]
+fn unusable_markdown_fails_without_rendering() {
+    let server = Server::new(|req| match req.path.as_str() {
+        "/empty" => Response::new(200)
+            .with_header("Content-Type", "text/markdown")
+            .with_body(b"---\ntitle: Only frontmatter\n---\n\n![](logo.png)\n".to_vec()),
+        _ => Response::new(404),
+    });
+    let dir = TestDir::new("markdown-unusable");
+    let dest = dir.join("out");
+    let (code, report) = run_auto(&dir, &dest, &server.url("/empty"));
+    assert_eq!(code, 1, "{report}");
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "failed", "{entry}");
+    assert_eq!(entry["error"]["code"], "no_usable_content", "{entry}");
+    assert_eq!(server.count("/logo.png"), 0);
+}
+
+#[test]
+fn server_ignoring_accept_keeps_the_html_path() {
+    let server = Server::new(|req| match req.path.as_str() {
+        "/page" => Response::html(article_html("HTML Only", "")),
+        _ => Response::new(404),
+    });
+    let dir = TestDir::new("markdown-ignored");
+    let dest = dir.join("out");
+    let (code, report) = run_auto(&dir, &dest, &server.url("/page"));
+    assert_eq!(code, 0, "{report}");
+    let bundle = bundle_dir(&dest, &report);
+    assert!(bundle.join("raw.html").is_file());
+    assert!(!bundle.join("raw.md").exists());
+    let (_, metadata, _) = read_bundle(&bundle);
+    assert_eq!(metadata["schema_version"], 2);
+    assert_eq!(metadata["artifacts"]["raw"], "raw.html");
+    assert_eq!(metadata["extraction"]["mode"], "main");
+}
+
+#[test]
+fn schema_1_bundle_is_owned_and_replaced_on_rerun() {
+    let markdown = Arc::new(AtomicBool::new(false));
+    let serve_markdown = Arc::clone(&markdown);
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/page" if serve_markdown.load(Ordering::SeqCst) => Response::new(200)
+            .with_header("Content-Type", "text/markdown")
+            .with_body(b"# Now Markdown\n\nServed as Markdown on the rerun.\n".to_vec()),
+        "/page" => Response::html(article_html("First HTML", "")),
+        _ => Response::new(404),
+    });
+    let dir = TestDir::new("markdown-schema1");
+    let dest = dir.join("out");
+    let url = server.url("/page");
+    let (code, report) = run_auto(&dir, &dest, &url);
+    assert_eq!(code, 0, "{report}");
+    let bundle = bundle_dir(&dest, &report);
+
+    // Rewrite the bundle's metadata into the schema 1 shape an older version wrote.
+    let mut metadata = read_json(&bundle.join("metadata.json"));
+    metadata["schema_version"] = serde_json::json!(1);
+    metadata["artifacts"] = serde_json::json!({"markdown": "index.md", "raw_html": "raw.html"});
+    fs::write(
+        bundle.join("metadata.json"),
+        serde_json::to_vec_pretty(&metadata).unwrap(),
+    )
+    .unwrap();
+
+    markdown.store(true, Ordering::SeqCst);
+    let (code, report) = run_auto(&dir, &dest, &url);
+    assert_eq!(code, 0, "{report}");
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "complete", "{entry}");
+    assert_eq!(bundle_dir(&dest, &report), bundle);
+    assert!(bundle.join("raw.md").is_file());
+    assert!(!bundle.join("raw.html").exists());
+    let (_, metadata, parsed) = read_bundle(&bundle);
+    assert_eq!(metadata["schema_version"], 2);
+    assert_eq!(metadata["artifacts"]["raw"], "raw.md");
+    assert_eq!(parsed.frontmatter["title"], "Now Markdown");
+}

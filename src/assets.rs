@@ -14,7 +14,7 @@ use url::Url;
 use crate::dom;
 use crate::error::{Warning, WarningCode};
 use crate::http::{HttpClient, ImageFetchError, MAX_IMAGE_BYTES, Scheduler};
-use crate::markdown;
+use crate::markdown::{self, DestinationKind};
 use crate::naming;
 
 /// Asset metadata recorded in `metadata.json`.
@@ -331,6 +331,59 @@ impl ContentMarkdown {
             sources,
         }
     }
+}
+
+impl ContentMarkdown {
+    /// Source Markdown as served, with relative link destinations resolved against
+    /// `base_url`, `data:` link destinations bounded, and image destinations pointed at
+    /// placeholders. Every other byte of the source stays as it was.
+    pub(crate) fn from_markdown(source: &str, base_url: &Url) -> Self {
+        let placeholders = PlaceholderScheme::random();
+        let mut sources: Vec<String> = Vec::new();
+        let mut out = String::with_capacity(source.len());
+        let mut cursor = 0usize;
+        for destination in markdown::destinations(source) {
+            let replacement = match destination.kind {
+                DestinationKind::Image => {
+                    let token = placeholders.token(sources.len());
+                    sources.push(resolve_reference(&destination.url, base_url));
+                    token
+                }
+                DestinationKind::Link => {
+                    let Some(target) = link_target(&destination.url, base_url) else {
+                        continue;
+                    };
+                    if destination.angle || target.contains(['(', ')', '<', '>', '\\']) {
+                        markdown_angle_destination(&target)
+                    } else {
+                        target
+                    }
+                }
+            };
+            out.push_str(&source[cursor..destination.span.start]);
+            out.push_str(&replacement);
+            cursor = destination.span.end;
+        }
+        out.push_str(&source[cursor..]);
+        Self {
+            markdown: out,
+            placeholders,
+            sources,
+        }
+    }
+}
+
+/// A source Markdown link destination made absolute (a `data:` URI becomes its bounded
+/// identifier), or `None` when it is already absolute or cannot be resolved.
+fn link_target(raw: &str, base_url: &Url) -> Option<String> {
+    if is_data_uri(raw) {
+        return Some(naming::data_identifier(
+            raw,
+            &data_uri_normalized_media(raw),
+        ));
+    }
+    let joined = base_url.join(raw).ok()?;
+    (joined.as_str() != raw).then(|| joined.to_string())
 }
 
 fn scan_surviving_placeholders(

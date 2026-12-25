@@ -2,6 +2,7 @@
 //! output validation.
 
 use dom_query::NodeRef;
+use pulldown_cmark::{BrokenLink, CowStr, Event, Parser, Tag, TagEnd};
 #[cfg(feature = "browser")]
 use url::Url;
 
@@ -10,6 +11,7 @@ use crate::browser::BrowserCaptureData;
 use crate::dom;
 #[cfg(feature = "browser")]
 use crate::http::{PageFetchError, PageFetchFailure};
+use crate::markdown;
 #[cfg(feature = "browser")]
 use crate::naming;
 #[cfg(feature = "browser")]
@@ -271,305 +273,63 @@ pub(crate) fn has_challenge_title(html: &str) -> bool {
     CHALLENGE_TITLES.contains(&title.as_str())
 }
 
-fn strip_images_and_markup(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        // HTML comments
-        if line[i..].starts_with("<!--") {
-            if let Some(end) = line[i + 4..].find("-->") {
-                i += 4 + end + 3;
-                continue;
-            }
-            break;
-        }
-        // HTML tags
-        if bytes[i] == b'<'
-            && let Some(end) = line[i + 1..].find('>')
-        {
-            i += 1 + end + 1;
-            continue;
-        }
-        // Markdown images: ![alt](target) or ![alt][ref]
-        if line[i..].starts_with("![")
-            && let Some(close) = find_matching_delimiter(&line[i + 1..], '[', ']')
-        {
-            let after = i + 1 + close + 1;
-            if line[after..].starts_with('(') {
-                if let Some(end) = find_matching_delimiter(&line[after..], '(', ')') {
-                    i = after + end + 1;
-                    continue;
-                }
-            } else if line[after..].starts_with('[')
-                && let Some(end) = find_matching_delimiter(&line[after..], '[', ']')
-            {
-                i = after + end + 1;
-                continue;
-            }
-        }
-        // Markdown links: keep only recursively processed visible label text,
-        // never the destination URL or reference label.
-        if bytes[i] == b'['
-            && let Some(close) = find_matching_delimiter(&line[i..], '[', ']')
-        {
-            let after = i + close + 1;
-            let link_end = if line[after..].starts_with('(') {
-                find_matching_delimiter(&line[after..], '(', ')').map(|end| after + end + 1)
-            } else if line[after..].starts_with('[') {
-                find_matching_delimiter(&line[after..], '[', ']').map(|end| after + end + 1)
-            } else {
-                None
-            };
-            if let Some(link_end) = link_end {
-                let label = &line[i + 1..i + close];
-                out.push_str(&strip_images_and_markup(label));
-                i = link_end;
-                continue;
-            }
-        }
-        let ch = line[i..].chars().next().unwrap_or('\0');
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn find_matching_delimiter(s: &str, open: char, close: char) -> Option<usize> {
-    // s starts with `open`; find its matching `close`, honoring nesting and escapes.
-    if !s.starts_with(open) {
-        return None;
-    }
-    let mut depth = 0usize;
-    let mut escaped = false;
-    for (idx, ch) in s.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-        } else if ch == open {
-            depth += 1;
-        } else if ch == close {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                return Some(idx);
-            }
-        }
-    }
-    None
-}
-
+/// Whether prose text has meaningful visible content: an alphanumeric character
+/// outside URL-like tokens. A URL alone (an autolink, or the destination of a
+/// bracketed construct that is not a link, like an outer link wrapping a link) is a
+/// destination, not readable text.
 fn has_meaningful_text(text: &str) -> bool {
-    strip_images_and_markup(text)
-        .chars()
-        .any(|c| c.is_alphanumeric())
+    text.split_whitespace()
+        .filter(|token| !token.contains("://"))
+        .any(|token| token.chars().any(char::is_alphanumeric))
 }
 
-fn trimmed_start(line: &str) -> &str {
-    line.trim_start_matches([' ', '\t'])
+/// Visible text of a raw HTML block, ignoring tags, comments and non-rendering elements.
+fn html_block_text(html: &str) -> String {
+    let doc = dom::parse_html(html);
+    doc.body()
+        .map(readable_text_outside_ignored)
+        .unwrap_or_default()
 }
 
-fn is_blank(line: &str) -> bool {
-    line.trim().is_empty()
-}
-
-fn is_horizontal_rule(line: &str) -> bool {
-    let trimmed: String = line.chars().filter(|c| !matches!(c, ' ' | '\t')).collect();
-    if trimmed.len() < 3 {
-        return false;
-    }
-    let Some(first) = trimmed.chars().next() else {
-        return false;
-    };
-    matches!(first, '*' | '-' | '_') && trimmed.chars().all(|c| c == first)
-}
-
-fn heading_text(line: &str) -> Option<&str> {
-    let t = trimmed_start(line);
-    let hashes = t.bytes().take_while(|b| *b == b'#').count();
-    if !(1..=6).contains(&hashes) {
-        return None;
-    }
-    let rest = &t[hashes..];
-    if rest.is_empty() {
-        return Some("");
-    }
-    if rest.starts_with(' ') || rest.starts_with('\t') {
-        return Some(rest.trim());
-    }
-    None
-}
-
-fn list_item_text(line: &str) -> Option<&str> {
-    let t = trimmed_start(line);
-    if let Some(rest) = t.strip_prefix(['-', '*', '+'])
-        && (rest.starts_with(' ') || rest.starts_with('\t'))
-    {
-        return Some(rest.trim_start());
-    }
-    let digits = t.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digits > 0 {
-        let rest = &t[digits..];
-        if let Some(after) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')'))
-            && (after.starts_with(' ') || after.starts_with('\t'))
-        {
-            return Some(after.trim_start());
-        }
-    }
-    None
-}
-
-fn is_table_delimiter(line: &str) -> bool {
-    let t = line.trim();
-    if !t.contains('-') {
-        return false;
-    }
-    let cells: Vec<&str> = t.trim_matches('|').split('|').map(str::trim).collect();
-    !cells.is_empty()
-        && cells.iter().all(|cell| {
-            let c = cell.trim_matches(':');
-            !c.is_empty() && c.chars().all(|ch| ch == '-')
-        })
-}
-
-fn is_table_row_candidate(line: &str) -> bool {
-    line.contains('|')
-}
-
-fn table_has_data(line: &str) -> bool {
-    line.trim_matches('|').split('|').any(has_meaningful_text)
-}
-
-fn is_fence(line: &str) -> Option<char> {
-    let t = trimmed_start(line);
-    let ch = t.chars().next()?;
-    if ch != '`' && ch != '~' {
-        return None;
-    }
-    if t.chars().take_while(|c| *c == ch).count() >= 3 {
-        Some(ch)
-    } else {
-        None
-    }
-}
-
-fn starts_new_block(line: &str) -> bool {
-    is_blank(line)
-        || is_horizontal_rule(line)
-        || heading_text(line).is_some()
-        || list_item_text(line).is_some()
-        || trimmed_start(line).starts_with('>')
-        || is_fence(line).is_some()
-}
-
-/// Whether converted Markdown contains at least one meaningful content block.
+/// Whether Markdown contains at least one meaningful content block.
 ///
-/// Whitespace, horizontal rules, images alone (even with alt text), and boilerplate
-/// markup do not count. Content images are not considered.
+/// Text counts in headings, paragraphs, list items, block quotes, table cells (header
+/// cells included) and HTML blocks; any non-whitespace code block counts. Whitespace,
+/// horizontal rules, image alt text, link destinations and HTML markup do not, so
+/// images alone (even with alt text) and empty or image-only links never make content
+/// usable. Reference-style links and images count as links and images even when their
+/// definition is missing, because the predicate judges a page fragment.
 pub(crate) fn has_usable_markdown(markdown: &str) -> bool {
-    let lines: Vec<&str> = markdown.lines().collect();
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i];
-        if is_blank(line) || is_horizontal_rule(line) {
-            i += 1;
-            continue;
-        }
-        if let Some(fence_char) = is_fence(line) {
-            let opening_len = trimmed_start(line)
-                .chars()
-                .take_while(|c| *c == fence_char)
-                .count();
-            i += 1;
-            let mut found = false;
-            while i < lines.len() {
-                let candidate = lines[i];
-                let t = trimmed_start(candidate);
-                if t.starts_with(fence_char)
-                    && t.chars().take_while(|c| *c == fence_char).count() >= opening_len
-                    && t.chars()
-                        .skip_while(|c| *c == fence_char)
-                        .all(|c| c == ' ' || c == '\t')
-                {
-                    i += 1;
-                    break;
-                }
-                if !candidate.trim().is_empty() {
-                    found = true;
-                }
-                i += 1;
-            }
-            if found {
-                return true;
-            }
-            continue;
-        }
-        if let Some(text) = heading_text(line) {
-            if has_meaningful_text(text) {
-                return true;
-            }
-            i += 1;
-            continue;
-        }
-        if is_table_row_candidate(line) && i + 1 < lines.len() && is_table_delimiter(lines[i + 1]) {
-            if table_has_data(line) {
-                return true;
-            }
-            i += 2;
-            while i < lines.len() && !is_blank(lines[i]) && is_table_row_candidate(lines[i]) {
-                if table_has_data(lines[i]) {
+    let mut as_reference = |_: BrokenLink<'_>| Some((CowStr::from(""), CowStr::from("")));
+    let parser =
+        Parser::new_with_broken_link_callback(markdown, markdown::GFM, Some(&mut as_reference));
+    let mut image_depth = 0usize;
+    let mut in_code_block = false;
+    let mut html_block = String::new();
+    for event in parser {
+        match event {
+            Event::Start(Tag::Image { .. }) => image_depth += 1,
+            Event::End(TagEnd::Image) => image_depth = image_depth.saturating_sub(1),
+            Event::Start(Tag::CodeBlock(_)) => in_code_block = true,
+            Event::End(TagEnd::CodeBlock) => in_code_block = false,
+            Event::Text(text) if in_code_block => {
+                if text.chars().any(|c| !c.is_whitespace()) {
                     return true;
                 }
-                i += 1;
             }
-            continue;
-        }
-        if trimmed_start(line).starts_with('>') {
-            let mut text = String::new();
-            while i < lines.len() && trimmed_start(lines[i]).starts_with('>') {
-                let rest = trimmed_start(lines[i]).trim_start_matches('>');
-                let rest = rest.strip_prefix(' ').unwrap_or(rest);
-                text.push_str(rest);
-                text.push(' ');
-                i += 1;
+            Event::Text(text) | Event::Code(text) if image_depth == 0 => {
+                if has_meaningful_text(&text) {
+                    return true;
+                }
             }
-            if has_meaningful_text(&text) {
-                return true;
+            Event::Html(html) => html_block.push_str(&html),
+            Event::End(TagEnd::HtmlBlock) => {
+                if has_meaningful_text(&html_block_text(&html_block)) {
+                    return true;
+                }
+                html_block.clear();
             }
-            continue;
-        }
-        if let Some(item) = list_item_text(line) {
-            if has_meaningful_text(item) {
-                return true;
-            }
-            // Gather continuation lines of this list item.
-            i += 1;
-            let mut text = item.to_string();
-            while i < lines.len() && !starts_new_block(lines[i]) {
-                text.push(' ');
-                text.push_str(lines[i]);
-                i += 1;
-            }
-            if has_meaningful_text(&text) {
-                return true;
-            }
-            continue;
-        }
-        // Paragraph: collect until blank or a new structural block.
-        let mut text = String::new();
-        while i < lines.len() && !starts_new_block(lines[i]) {
-            if text.is_empty() {
-                text.push_str(lines[i]);
-            } else {
-                text.push(' ');
-                text.push_str(lines[i]);
-            }
-            i += 1;
-        }
-        if has_meaningful_text(&text) {
-            return true;
+            _ => {}
         }
     }
     false

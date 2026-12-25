@@ -6,10 +6,10 @@ use crate::assets::AssetMetadata;
 use crate::config::BrowserEngine;
 use crate::error::{EntryStatus, Warning};
 use crate::extract::ExtractionMode;
-use crate::naming::{INDEX_FILE, RAW_HTML_FILE};
+use crate::naming::INDEX_FILE;
 
-/// Current metadata and capture report schema version.
-pub(crate) const SCHEMA_VERSION: u32 = 1;
+/// Current `metadata.json` schema version.
+pub(crate) const METADATA_SCHEMA_VERSION: u32 = 2;
 
 /// Tool version recorded in metadata and capture reports.
 pub(crate) fn tool_version() -> String {
@@ -99,7 +99,8 @@ pub(crate) struct ExtractionInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Artifacts {
     pub markdown: String,
-    pub raw_html: String,
+    /// The raw page as fetched or rendered: `raw.html` or `raw.md`.
+    pub raw: String,
 }
 
 /// `metadata.json` for a complete or partial bundle.
@@ -130,11 +131,12 @@ impl BundleMetadata {
         fetched_at: impl Into<String>,
         fetch: FetchInfo,
         extraction: ExtractionInfo,
+        raw_file: &str,
         assets: Vec<AssetMetadata>,
         warnings: Vec<Warning>,
     ) -> Self {
         Self {
-            schema_version: SCHEMA_VERSION,
+            schema_version: METADATA_SCHEMA_VERSION,
             tool_version: tool_version(),
             status,
             source_url: source_url.into(),
@@ -145,7 +147,7 @@ impl BundleMetadata {
             extraction,
             artifacts: Artifacts {
                 markdown: INDEX_FILE.to_string(),
-                raw_html: RAW_HTML_FILE.to_string(),
+                raw: raw_file.to_string(),
             },
             assets,
             warnings,
@@ -161,7 +163,7 @@ mod tests {
     #[test]
     fn metadata_serializes_to_the_schema_shape() {
         let metadata = BundleMetadata {
-            schema_version: SCHEMA_VERSION,
+            schema_version: METADATA_SCHEMA_VERSION,
             tool_version: "0.1.0".into(),
             status: EntryStatus::Partial,
             source_url: "https://example.com/a#x".into(),
@@ -182,7 +184,7 @@ mod tests {
             },
             artifacts: Artifacts {
                 markdown: INDEX_FILE.into(),
-                raw_html: RAW_HTML_FILE.into(),
+                raw: "raw.md".into(),
             },
             assets: vec![AssetMetadata {
                 url: "https://example.com/a.png".into(),
@@ -196,7 +198,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&metadata).unwrap(),
             serde_json::json!({
-                "schema_version": 1,
+                "schema_version": 2,
                 "tool_version": "0.1.0",
                 "status": "partial",
                 "source_url": "https://example.com/a#x",
@@ -211,7 +213,7 @@ mod tests {
                     "site_name": null,
                     "published_at": null
                 },
-                "artifacts": {"markdown": "index.md", "raw_html": "raw.html"},
+                "artifacts": {"markdown": "index.md", "raw": "raw.md"},
                 "assets": [{
                     "url": "https://example.com/a.png",
                     "path": "assets/a-12345678.png",
@@ -231,6 +233,7 @@ mod tests {
         for (mode, name) in [
             (ExtractionMode::Main, "main"),
             (ExtractionMode::Full, "full"),
+            (ExtractionMode::SourceMarkdown, "source_markdown"),
         ] {
             assert_eq!(serde_json::to_value(mode).unwrap(), name);
         }

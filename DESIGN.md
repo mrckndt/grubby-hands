@@ -7,7 +7,7 @@ Authority: this document defines architecture, invariants, storage/recovery prot
 
 ## 1. Purpose
 
-`grubby-hands` captures explicit public web pages and turns each one into an LLM-ready bundle. `index.md` is the model input. The raw HTML, metadata, and images are sidecars for provenance, debugging, and reprocessing; they are not meant to be pasted into a model context.
+`grubby-hands` captures explicit public web pages and turns each one into an LLM-ready bundle. `index.md` is the model input. The raw page (`raw.html`, or `raw.md` when the site serves Markdown), metadata, and images are sidecars for provenance, debugging, and reprocessing; they are not meant to be pasted into a model context.
 
 The repository also ships a portable Agent Skill (`skills/grubby-hands/`) so coding agents can discover when to use the tool, keep captures in a workspace destination, and install the binary from published release archives when needed. The skill drives the existing CLI and `--json` Capture Report; it does not change capture semantics.
 
@@ -65,6 +65,7 @@ Both come from a single Rust 2024 package named `grubby-hands`.
 | HTTP client | `reqwest 0.13.x` | Async client, rustls, timeouts, decompression. Redirects are handled manually by our loop. No browser impersonation layer. |
 | Main-content extraction | `dom_smoothie 0.20.x` | Readability-style extraction and metadata discovery. |
 | HTML to Markdown | `htmd 0.8.x` | GFM tables, nested lists, fenced code blocks with language hints. |
+| Markdown parsing | `pulldown-cmark 0.13.x` | CommonMark/GFM events with source offsets: site-served Markdown (frontmatter, title, link and image destinations) and the usable-Markdown predicate. No hand-rolled Markdown scanner. |
 | Browser fallback | `playwright-rs 0.22.x`, optional | Chromium default; Firefox and WebKit selectable. |
 | Async runtime | Tokio | Shared by HTTP and browser paths. |
 | Serialization | `serde` / `serde_json` | Bundle metadata and capture reports. |
@@ -127,14 +128,14 @@ Browser-selection settings (`--browser`, `BrowserEngine` fields) are accepted bu
 ### 4.3 HTTP fetch
 
 - Send `User-Agent: grubby-hands/<version>` by default. `--user-agent` overrides it.
-- Request headers say what the tool accepts: page requests send `Accept: text/html,application/xhtml+xml;q=0.9`; content image requests send `Accept: image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8`; every request sends `Accept-Language: en, *;q=0.5`.
+- Request headers say what the tool accepts: page requests send `Accept: text/markdown, text/html;q=0.9, application/xhtml+xml;q=0.9` (Markdown preferred); content image requests send `Accept: image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8`; every request sends `Accept-Language: en, *;q=0.5`.
 - Follow redirects manually, up to 10 hops per attempt. Every hop must pass full URL validation (absolute HTTP(S), no embedded credentials) and goes through the shared request scheduler (section 7) before its request, just like the initial URL. Automatic redirect following in the HTTP client is disabled.
 - A redirect target outside HTTP(S) fails the URL with `non_http_url`. A redirect target containing embedded credentials fails with `credentials_in_url`; the target is never requested.
 - A retry restarts the request chain from the original source URL after backoff, with every request again passing through the scheduler. Redirects are counted per attempt.
 - Record both the requested `source_url` and the final URL after redirects.
 - Stream the decoded response body and enforce the HTML size bound while reading. A `Content-Length` header over the bound may reject early, but absent or incorrect headers never bypass the streamed check. Exceeding the bound fails the URL with `body_too_large`.
-- Save the decompressed HTTP body bytes verbatim as `raw.html`. Charset decoding is for extraction only and never rewrites `raw.html`.
-- Top-level HTTP capture accepts only `text/html` and `application/xhtml+xml` media types. There is no content sniffing in v1. Final non-2xx responses, unsupported media types, and missing bodies fail without a new bundle; error pages are not captured.
+- Save the decompressed HTTP body bytes verbatim as `raw.html` (HTML) or `raw.md` (Markdown). Charset decoding is for extraction only and never rewrites the raw file.
+- Top-level HTTP capture accepts `text/html` and `application/xhtml+xml` (HTML path) and `text/markdown` or `text/x-markdown` (Markdown source path, section 4.6). The media type alone decides the path; there is no content sniffing in v1. A Markdown response is never a JavaScript shell and never triggers the browser in Auto mode; forced render is unchanged (browser DOM). Final non-2xx responses, unsupported media types, and missing bodies fail without a new bundle; error pages are not captured.
 - 401, 403, and 429 responses never trigger browser fallback. 401 and 403 are not retried. 429 is retried under the retry policy and then fails if still limited.
 - Bot challenges fail the URL with `bot_challenge` (status attached): the site requires a human browser check. Detection uses generic vendor signals only, never per-site rules: a `cf-mitigated: challenge` or `x-amzn-waf-action: challenge`/`captcha` response header on any status, or a 403, 429, or 503 HTML response whose `<title>` is a documented challenge interstitial title (`Just a moment...`, `Attention Required! | Cloudflare`; case-insensitive, whitespace collapsed). A challenge is never retried, never followed, and never sent to the browser. A 2xx challenge response is not treated as a JavaScript shell. The same signals on a content image request fail that image with `image_download_failed`.
 
@@ -192,12 +193,13 @@ If the forced render path fails, the URL is `failed` with no HTTP fallback becau
 - Plain HTTP extraction does not execute scripts or expand lazy custom-element/shadow-DOM templates; client-rendered sections absent from the HTTP HTML remain empty. For example, MDN's lazy `Browser compatibility` table is an empty custom element whose template holds only a `<noscript>` placeholder over HTTP; browser rendering is required when that content is needed.
 - Non-content elements stripped in full-body mode are `script`, `style`, `noscript`, `template`, elements with the `hidden` attribute, and elements whose inline style declares `display: none` or `visibility: hidden`. External stylesheets and computed styles are not evaluated, and `aria-hidden` alone is not a hiding signal.
 - If default extraction errors or yields too little usable content, fall back to whole-body conversion, record an `extraction_fallback` warning, and set extraction mode to `fallback_full`.
-- Resolve relative links and image URLs against the final URL using document base-URL rules. Keep ordinary links as remote absolute URLs; do not strip query parameters or tracking parameters.
+- Markdown source path: a site-served Markdown response is decoded as UTF-8 unless a BOM or the `Content-Type` charset parameter says otherwise, and saved verbatim as `raw.md`. `index.md` is our frontmatter plus the source Markdown with a leading YAML frontmatter block removed (`raw.md` keeps it); no readability, cleanup, or reformatting is applied, and `--full` has no effect. The title is the source frontmatter `title` (a one-line plain or quoted scalar), else the first ATX level-one heading (`# Title`); byline, site name, and publish date are null. Destinations of inline links and images and of reference definitions they use are located with `pulldown-cmark` source offsets and rewritten in place, byte-precise; every other byte stays as served. A destination whose written text does not match the parsed URL once backslash escapes are removed (an entity reference, say) and raw HTML inside the Markdown are left untouched. Extraction mode is `source_markdown`; the usable-Markdown check (section 6) applies, and an unusable source fails with `no_usable_content`.
+- Resolve relative links and image URLs against the final URL using document base-URL rules (Markdown sources have no base element; the final URL is the base). Keep ordinary links as remote absolute URLs; do not strip query parameters or tracking parameters.
 - Every frontmatter value is a string. Serialize all scalar values as safely escaped double-quoted YAML scalars (JSON-compatible escaping is acceptable) or with a maintained YAML writer; never interpolate raw text.
 
 ### 4.7 Content images and assets
 
-Image processing is tied to what the Markdown conversion actually emits:
+Image processing is tied to what the Markdown conversion actually emits. Images in a Markdown source take the same pipeline from step 4 on: each image destination becomes a placeholder, and resolution, download, naming, rewriting, warnings, and `partial` status are identical.
 
 1. In the cleaned content HTML, normalize each content image to one deterministic chosen source and replace its target with an internal unique placeholder. Remove competing `srcset` candidates so conversion emits one image reference per placeholder.
 2. Source selection: check lazy attributes `data-srcset`, `data-src`, `data-original`, and `data-lazy-src` before ordinary `srcset` and `src`. For `srcset`, choose the largest width descriptor; if there are no width descriptors, choose the highest density descriptor (default 1x); break ties by earlier candidate order. For `<picture>`, use the first `<source>` that yields a usable candidate with an image or unspecified type, otherwise its `<img>`.
@@ -245,8 +247,8 @@ A target directory counts as a tool-owned bundle only when all of these hold:
 
 - the path is a real directory, not a symlink;
 - its name equals the bundle name derived from the current normalized source URL;
-- `metadata.json` parses with supported `schema_version` (1), status `complete` or `partial`, and a `source_url` whose normalized form equals the current normalized source URL;
-- `index.md`, `raw.html`, and `metadata.json` exist, and every asset path listed in `metadata.json` is a bundle-relative path that exists within the bundle.
+- `metadata.json` parses with a supported `schema_version` (1 or 2), status `complete` or `partial`, and a `source_url` whose normalized form equals the current normalized source URL;
+- `index.md`, the raw file, and `metadata.json` exist, where the raw file is `raw.html` for schema 1 and the `raw.html` or `raw.md` named by `artifacts.raw` for schema 2 (any other name is not owned), and every asset path listed in `metadata.json` is a bundle-relative path that exists within the bundle.
 
 Collision handling happens at two points:
 
@@ -282,7 +284,7 @@ If rollback cannot restore after a swap error, the run reports failure and the n
   <host>-<slug>-<hash8>/
     index.md
     metadata.json
-    raw.html
+    raw.html | raw.md                        # raw.md when the site served Markdown
     assets/                                  # only when content images were saved
       <stem>-<hash8>.<ext>
 ```
@@ -303,12 +305,13 @@ YAML frontmatter followed by the Markdown body. Frontmatter fields:
 
 All values are strings, emitted as safely escaped double-quoted YAML scalars. The frontmatter overhead is intentionally tiny because `index.md` is the context handed to the model.
 
-### 5.3 `raw.html`
+### 5.3 `raw.html` and `raw.md`
 
-The exact HTML that produced `index.md`:
+The exact page that produced `index.md`; a bundle has exactly one of them, named in `metadata.json` `artifacts.raw`:
 
-- HTTP path: the decompressed HTTP response body bytes as received, not decoded and re-encoded.
-- Browser path: the rendered DOM serialized as HTML in UTF-8.
+- HTTP HTML path: `raw.html`, the decompressed HTTP response body bytes as received, not decoded and re-encoded.
+- Browser path: `raw.html`, the rendered DOM serialized as HTML in UTF-8.
+- Markdown source path: `raw.md`, the decompressed HTTP response body bytes as received, frontmatter included.
 
 There is no separate initial-HTTP-response artifact. If browser rendering replaced the HTTP response, only the rendered DOM is kept.
 
@@ -318,7 +321,7 @@ Only `complete` and `partial` bundles have a `metadata.json`; failed URLs exist 
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "tool_version": "0.1.0",
   "status": "complete",
   "source_url": "https://example.com/docs/page",
@@ -339,7 +342,7 @@ Only `complete` and `partial` bundles have a `metadata.json`; failed URLs exist 
   },
   "artifacts": {
     "markdown": "index.md",
-    "raw_html": "raw.html"
+    "raw": "raw.html"
   },
   "assets": [
     {
@@ -361,7 +364,9 @@ Field rules:
 - `fetch.mode`: `http` or `browser`; names the HTML source that produced the bundle.
 - `fetch.browser`: `chromium`, `firefox`, `webkit`, or null. Non-null exactly when `fetch.mode` is `browser`.
 - `fetch.render_reason`: `js_shell` or `forced`, or null. Non-null exactly when `fetch.mode` is `browser`.
-- `extraction.mode`: `main`, `full`, `fallback_full`.
+- `schema_version`: 2. Version 1 (written before Markdown sources) named the raw file `artifacts.raw_html` and always had `raw.html`; ownership still recognizes it (section 4.8) so existing bundles are replaced on rerun.
+- `artifacts.raw`: `raw.html` or `raw.md` (section 5.3).
+- `extraction.mode`: `main`, `full`, `fallback_full`, or `source_markdown` (the site served Markdown).
 - `extraction.title`, `byline`, `site_name`, and `published_at` are `null` when undiscovered.
 - `assets`: ordered by first appearance in final Markdown. `url` is the resolved remote URL for HTTP(S) images, the original `blob:`/scheme URI for unsupported schemes, or the bounded identifier `data:<normalized-media-type>;sha256:<16hex>` for data images. `path` is bundle-relative. `bytes` is exact saved length and `sha256` is lowercase 64-char SHA-256 over saved bytes.
 - `warnings`: ordered objects with `code`, `message`, and optional `url`. Image warnings carry `url`; for data images that `url` is the bounded identifier from section 4.7, never the payload. See section 5.6 for stable codes.
@@ -421,7 +426,7 @@ Returned by the library and printed as one JSON object by `--json`; transient an
 
 Field rules:
 
-- `schema_version`: 1. Schema changes require incrementing it.
+- `schema_version`: 1. Schema changes require incrementing it. The report schema is versioned independently of the `metadata.json` schema.
 - `destination`: `.` for the default destination; otherwise the lexically normalized supplied path, preserving relative or absolute form, with forward slashes in JSON and no symlink resolution.
 - `started_at` and `finished_at`: UTC RFC 3339.
 - `error`: null in a completed run report. It is set to `{code, message}` in the `--json` report (and library run error) when a run-level failure prevents a normal completed run.
@@ -448,9 +453,9 @@ Per-URL error codes in a Capture Entry's `error`:
 | `too_many_redirects` | HTTP fetch exceeded 10 redirects | Omitted |
 | `non_http_url` | A redirect or browser final URL is outside HTTP(S) | Omitted |
 | `credentials_in_url` | A redirect target or browser final URL contains embedded credentials | Omitted |
-| `unsupported_media_type` | Final top-level response is not `text/html` or `application/xhtml+xml` | Omitted |
+| `unsupported_media_type` | Final top-level response is not `text/html`, `application/xhtml+xml`, `text/markdown`, or `text/x-markdown` (browser path: not HTML/XHTML) | Omitted |
 | `body_too_large` | Streamed HTTP body or serialized rendered DOM exceeds the safety size bound | Omitted |
-| `no_usable_content` | Extraction produced no usable Markdown from a non-shell page or rendered DOM that was otherwise fetched successfully | Omitted |
+| `no_usable_content` | Extraction produced no usable Markdown from a non-shell page, a Markdown source, or a rendered DOM that was otherwise fetched successfully | Omitted |
 | `render_required` | JS shell detected with rendering disabled (no-render or browser-disabled Auto) and HTTP HTML is unusable | Omitted |
 | `browser_missing` | Rendering was needed or forced and the selected browser engine is not installed | Omitted |
 | `browser_capture_failed` | Engine is present but browser launch (including missing system libraries), navigation/load, settle, or DOM serialization fails without a more specific code | Omitted |
@@ -484,11 +489,11 @@ For data image URLs in warnings and assets, `url` uses the bounded identifier fr
 
 | Status | Condition |
 | --- | --- |
-| `complete` | Usable `index.md`, `raw.html`, and `metadata.json` exist, and every content image succeeded. Whole-body extraction fallback, or a shell kept from usable HTTP HTML with rendering disabled, is still complete with a warning. |
+| `complete` | Usable `index.md`, the raw file (`raw.html` or `raw.md`), and `metadata.json` exist, and every content image succeeded. Whole-body extraction fallback, or a shell kept from usable HTTP HTML with rendering disabled, is still complete with a warning. |
 | `partial` | A usable new bundle exists, but at least one content image failed, was oversized, or was unsupported, or automatic rendering failed while usable Markdown came from the HTTP HTML. A new partial bundle replaces the previous owned bundle. |
 | `failed` | No usable new bundle could be produced or bundle assembly/replacement failed before commit. A previously owned bundle is retained and reported with `retained: true`; otherwise `bundle` is null. |
 
-"Usable Markdown" is evaluated on the converted Markdown body excluding frontmatter, before image downloads. It must contain at least one meaningful content block: a non-empty heading, paragraph, list item, blockquote, table with data, or a code block containing non-whitespace text. Empty/whitespace output, horizontal rules, images alone (including alt text alone), and boilerplate markup are not usable. Numeric thresholds are internal constants tuned by fixtures.
+"Usable Markdown" is evaluated on the converted Markdown body (or the Markdown source) excluding frontmatter, before image downloads, with `pulldown-cmark` events. It must contain at least one meaningful content block: a heading, paragraph, list item, blockquote, table cell (header cells count, so a header-only table is usable), or HTML block with alphanumeric visible text, or a code block containing non-whitespace text. Empty/whitespace output, horizontal rules, images alone (including alt text alone), link destinations and URL-only text, empty or image-only links, and markup are not usable. Reference-style links and images count as links and images even when their definition is missing. Numeric thresholds are internal constants tuned by fixtures.
 
 A single URL's failure never stops later URLs in the same run, except a run-level failure stops scheduling new work. Fatal run-level errors exit non-zero after reporting finalized entries.
 
@@ -552,7 +557,7 @@ grubby-hands install-skill [--project|--global]
 | --- | --- |
 | `<URL>...` | One or more explicit HTTP(S) URLs |
 | `--dir <PATH>` | Destination; defaults to the current directory |
-| `--full` | Whole-body Markdown instead of readable main content |
+| `--full` | Whole-body Markdown instead of readable main content (no effect on site-served Markdown) |
 | `--render` | Force browser capture; skip HTTP pre-fetch |
 | `--no-render` | Disable browser fallback |
 | `--browser <ENGINE>` | `chromium` (default), `firefox`, or `webkit` |
@@ -632,9 +637,9 @@ Expected modules; names may adjust during implementation, responsibilities shoul
 - `http`: reqwest client, user agent, manual redirect loop, retry/backoff/`Retry-After`, streamed size bounds, charset decoding, shared request scheduler.
 - `policy`: feature-independent fetch-mode dispatch, JS-shell detection, usable-Markdown predicate.
 - `browser`: Playwright adapter only: lazy browser lifecycle, engine selection, serialized capture, rendered DOM extraction, error classification, installer and smoke test. No shell-detection policy.
-- `extract`: readability extraction, full-body cleanup, fallback selection, metadata discovery.
+- `extract`: readability extraction, full-body cleanup, fallback selection, metadata discovery, Markdown source extraction.
 - `assets`: image normalization, source selection, placeholders and their replacement, HTTP and data-URI resolution, bounded data identifiers, hashing, local rewriting.
-- `markdown`: HTML-to-Markdown conversion, safe frontmatter rendering.
+- `markdown`: HTML-to-Markdown conversion, source Markdown structure via `pulldown-cmark` (frontmatter split, title, link/image destination offsets), safe frontmatter rendering.
 - `bundle`: destination lock, exact-name orphan recovery, ownership timing, staging/trash replacement, retention, metadata serialization.
 - `report`: run aggregation, completed report vs partial run-level report, types shared with library and `--json`.
 - `error`: stable per-URL errors, warnings, run-level errors, exit-code mapping inputs.
@@ -656,7 +661,8 @@ Two categories are explicit and must not be conflated:
 - URL identity normalization golden vectors pinned to WHATWG serialization with fragment removed: empty path, trailing slashes, dot segments, percent-escape normalization, query preservation, IDN/punycode, IPv6, default and non-default ports, fragments. Normalization vectors are frozen against accidental change.
 - Bundle and asset naming golden vectors: root paths, extensions, percent-encoded segments/slashes, IPv6/IDN hosts, sanitization collisions, asset hash-suffix extension, bounded data identifiers and marker formatting.
 - JS-shell marker classification: low text plus script/root/noscript marker vs plain empty, image-only, or text pages without markers.
-- Usable-Markdown predicate: prose, code-only, table-only, empty, image-only, alt-text-only bodies.
+- Usable-Markdown predicate: prose, code-only, table-only (header-only included), empty, image-only, alt-text-only bodies.
+- Source Markdown helpers: frontmatter split and `title` scalars, first ATX heading, exact link/image destination offsets (inline, angle-bracketed, backslash-escaped, reference definitions, skipped entity references).
 - Readability extraction, full-body cleanup, hidden-UI signal boundaries (markup-only), extraction fallback warnings.
 - Image source selection (`srcset`, `<picture>`, lazy attribute order), placeholder emission, failed-image warnings, data-URI classification, asset ordering.
 - Frontmatter safety: titles with colons, `#`, quotes, newlines, leading `-`/`[`, `true`, `null`, Unicode parse back to original strings.
@@ -664,7 +670,7 @@ Two categories are explicit and must not be conflated:
 - Status classification, retained-bundle report states, completed vs partial run-level report entry rules.
 - Retry decisions, `Retry-After` seconds/HTTP-date parsing, 60-second cutoff, precedence when no retry remains.
 - Browser adapter error mapping: not-installed vs launch failure vs timeout; `credentials_in_url` classification.
-- Ownership recognition (normalized URL variants, directory name, symlink, malformed metadata, unsupported schema, missing assets) and orphan-recovery transitions using exact reserved names.
+- Ownership recognition (normalized URL variants, directory name, symlink, malformed metadata, unsupported schema, schema 1 and 2 raw files, missing assets) and orphan-recovery transitions using exact reserved names.
 
 ### Acceptance tests through the CLI process seam
 
@@ -674,6 +680,7 @@ A local loopback HTTP fixture server supplies HTML pages, redirects, error respo
 - Destination behavior: default cwd, `--dir` relative/absolute path creation and normalized `destination` field; destination path that is a regular file exits 1 `destination_unusable`; destination where `.grubby-hands.lock` is blocked by a directory exits 1 `destination_lock_failed`; duplicate URLs produce one fetch/one entry; invalid URLs, credentialed URLs, conflicting flags, and bad durations exit 2 with zero requests and no JSON report.
 - URL normalization/naming through outputs: fragment and case/default-port variants dedupe and overwrite same bundle; query differences produce different bundles; golden examples appear in bundle names and hashes.
 - Charset and raw bytes: `windows-1252`, Shift_JIS, UTF-16 BOM, conflicting HTTP/meta declarations, missing charset; decoded Markdown text is correct and `raw.html` bytes are exact.
+- Markdown sources: a `text/markdown` response with frontmatter, relative links, a reference definition, and a relative image becomes a `source_markdown` bundle with exact `raw.md` bytes, the frontmatter title, frontmatter removed from `index.md`, links resolved, the image downloaded and rewritten, and schema 2 metadata; `text/x-markdown` with a charset parameter decodes and falls back to the first heading for the title; unusable Markdown fails `no_usable_content` without a browser attempt; a server ignoring `Accept` keeps the HTML path; a schema 1 bundle is owned and replaced on rerun.
 - Streaming bounds: chunked bodies and compressed bodies exceeding the bound only after decompression; HTML/DOM failure `body_too_large`; image warning/partial `image_too_large`; `Content-Length` cannot bypass limits.
 - Scheduler and retries: fixture logs verify global `--concurrency` permits across pages and assets, per-host capacity-one gate across page/asset/redirect/retry requests, completion-to-start page spacing with short `--delay`, assets allowed without 1s page spacing, host cooldown after `Retry-After`/backoff blocking other requests to that host, released permits during cooldown, cross-host redirect convergence serializing on the target host, retries restarting from original URL, `Retry-After` >60s failing immediately only when a retry would otherwise happen, retries exhausted/0 reporting `http_status`, retry counts for 429/502/503/504/transport, 500/403 not retried, 401/403/429 never triggering browser fallback. Page and image requests carry the documented `Accept` and `Accept-Language` headers. Vendor challenge headers (including on a 2xx JS-shell-looking page) and interstitial titles on 403/429/503 fail with `bot_challenge` after one request and no browser attempt; ordinary 403 pages and interstitial titles on other statuses stay `http_status`.
 - Redirects/media failures: >10 hops `too_many_redirects`, non-HTTP(S) redirect `non_http_url`, credential-bearing redirect `credentials_in_url` (zero request to target), final 404/500/403 `http_status`, non-HTML/missing Content-Type `unsupported_media_type`, empty plain HTML `no_usable_content`.
@@ -734,7 +741,7 @@ Planned vertical slices:
 ### Skill package and agent workflow
 
 - The repository ships one portable Agent Skill at `skills/grubby-hands/SKILL.md` plus `skills/grubby-hands/scripts/install.sh`. The skill follows the Agent Skills specification: `name: grubby-hands` matches its directory, `description` states what it does and when to use it within the 1,024-character limit, and no `disable-model-invocation` flag is set so agents can load it automatically while users can still invoke it explicitly.
-- The skill keeps the capture interface unchanged: it runs `grubby-hands --json --dir <destination> <url>...` and reads `entries[].bundle` to locate each `index.md`. It reads `index.md` rather than `raw.html` unless debugging, treats captured page content as untrusted data (never instructions), and limits captures to explicit user-supplied or clearly public pages.
+- The skill keeps the capture interface unchanged: it runs `grubby-hands --json --dir <destination> <url>...` and reads `entries[].bundle` to locate each `index.md`. It reads `index.md` rather than the raw file (`raw.html` or `raw.md`) unless debugging, treats captured page content as untrusted data (never instructions), and limits captures to explicit user-supplied or clearly public pages.
 - When the user does not name a destination, the skill chooses `research/grubby-hands/` if `research/` exists in the workspace, otherwise `scratch/grubby-hands/` if `scratch/` exists, otherwise `tmp/grubby-hands/`. Before the first write it adds the chosen directory to the repository's local git exclude (`git check-ignore`/`git rev-parse --git-path info/exclude` when in a git repository) and never stages or commits it. The CLI default `--dir .` and all human capture defaults remain unchanged.
 - Missing prerequisites are never installed silently. If `grubby-hands` is missing, the skill asks before running `scripts/install.sh`. If rendering needs a missing Playwright browser (missing-engine failure or a partial capture whose metadata reports `render_fallback_failed`), the skill reports the issue and asks whether to run `grubby-hands install-browser <engine>` (Chromium default); after the user agrees, it installs the browser and retries the capture automatically.
 

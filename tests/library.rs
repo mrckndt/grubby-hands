@@ -129,7 +129,7 @@ async fn async_capture_writes_bundle_and_returns_report() {
     let raw = fs::read(bundle.join("raw.html")).unwrap();
     assert!(raw.starts_with(b"<!DOCTYPE html>"));
     let (_, metadata, parsed) = read_bundle(&bundle);
-    assert_eq!(metadata["schema_version"], 1);
+    assert_eq!(metadata["schema_version"], 2);
     assert_eq!(metadata["status"], "complete");
     assert_eq!(metadata["source_url"], url);
     assert_eq!(metadata["final_url"], url);

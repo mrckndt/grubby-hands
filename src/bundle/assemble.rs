@@ -3,7 +3,9 @@
 
 use std::path::Path;
 
-use super::{ReplaceOutcome, create_staging, replace_staged_bundle, write_staging_bundle};
+use super::{
+    RawArtifact, ReplaceOutcome, create_staging, replace_staged_bundle, write_staging_bundle,
+};
 use crate::assets::{AssetFile, ImageResolution};
 use crate::bundle::metadata::{BundleMetadata, ExtractionInfo, FetchInfo};
 use crate::bundle::report::CaptureEntry;
@@ -19,8 +21,8 @@ pub(crate) struct CapturedPage {
     pub final_url: String,
     pub fetch: FetchInfo,
     pub http_status: Option<u16>,
-    /// Exact bytes saved as `raw.html`.
-    pub raw_html: Vec<u8>,
+    /// The raw page saved as `raw.html` or `raw.md`.
+    pub raw: RawArtifact,
     pub extracted: ExtractedContent,
     /// Capture-path warnings recorded after the extraction warnings.
     pub warnings: Vec<Warning>,
@@ -41,7 +43,7 @@ pub(crate) fn assemble_bundle(
         final_url,
         fetch,
         http_status,
-        raw_html,
+        raw,
         extracted,
         warnings: capture_warnings,
     } = page;
@@ -80,6 +82,7 @@ pub(crate) fn assemble_bundle(
         fetched_at,
         fetch,
         extraction,
+        raw.file,
         images.assets,
         warnings,
     );
@@ -90,7 +93,7 @@ pub(crate) fn assemble_bundle(
         &source.normalized,
         &metadata,
         &index_md,
-        &raw_html,
+        &raw,
         &images.files,
     )
     .map_err(|message| EntryError::new(EntryErrorCode::BundleAssemblyFailed, message))?;
@@ -122,15 +125,14 @@ fn commit_bundle(
     normalized_source: &str,
     metadata: &BundleMetadata,
     index_md: &str,
-    raw_html: &[u8],
+    raw: &RawArtifact,
     files: &[AssetFile],
 ) -> Result<bool, String> {
     let mut metadata_json = serde_json::to_string_pretty(metadata)
         .map_err(|err| format!("failed to serialize bundle metadata: {err}"))?;
     metadata_json.push('\n');
     let staging = create_staging(destination, bundle_name)?;
-    if let Err(message) = write_staging_bundle(&staging, index_md, raw_html, &metadata_json, files)
-    {
+    if let Err(message) = write_staging_bundle(&staging, index_md, raw, &metadata_json, files) {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(message);
     }

@@ -3,8 +3,9 @@
 //! Each requested HTTP(S) URL is fetched over plain HTTP first and, in browser-enabled
 //! builds, captured in a real headless browser only when the page looks like a JavaScript
 //! shell or rendering is forced. Every captured page becomes a deterministic bundle
-//! directory containing `index.md` (the model input), `raw.html`, `metadata.json`, and an
-//! `assets/` directory when content images were saved. A run returns a transient capture
+//! directory containing `index.md` (the model input), the raw page (`raw.html`, or `raw.md`
+//! when the site serves Markdown), `metadata.json`, and an `assets/` directory when
+//! content images were saved. A run returns a transient capture
 //! report with every URL's outcome; each bundle's `metadata.json` is the persistent
 //! per-URL record. A failed rerun retains the last good bundle.
 //!

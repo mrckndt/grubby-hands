@@ -4,7 +4,7 @@ Domain vocabulary for `grubby-hands`.
 
 ## Bundle
 
-The capture of one normalized HTTP(S) URL: its Markdown document, raw HTML, metadata, and saved assets. A bundle represents one URL, not an entire site.
+The capture of one normalized HTTP(S) URL: its Markdown document, raw page (HTML, or Markdown when the site serves it), metadata, and saved assets. A bundle represents one URL, not an entire site.
 
 ## Owned Bundle
 

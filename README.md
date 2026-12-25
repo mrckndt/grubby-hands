@@ -1,6 +1,6 @@
 # grubby-hands
 
-Capture explicit public web pages as clean Markdown bundles for LLMs. Each page becomes a bundle with `index.md` for your model plus `raw.html`, `metadata.json`, and downloaded images; `--json` prints one run report.
+Capture explicit public web pages as clean Markdown bundles for LLMs. Each page becomes a bundle with `index.md` for your model plus the raw page (`raw.html`, or `raw.md` when the site serves Markdown), `metadata.json`, and downloaded images; `--json` prints one run report.
 
 ## Install
 
@@ -81,6 +81,6 @@ Human output is one summary line per URL on stdout; progress and errors go to st
   <host>-<slug>-<hash8>/
     index.md
     metadata.json
-    raw.html
+    raw.html            # raw.md when the site serves Markdown
     assets/
 ```

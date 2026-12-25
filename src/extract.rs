@@ -13,6 +13,7 @@ use url::Url;
 use crate::assets::ContentMarkdown;
 use crate::dom;
 use crate::error::{Warning, WarningCode};
+use crate::markdown;
 use crate::policy;
 
 /// Which extraction pipeline produced the cleaned content.
@@ -22,6 +23,8 @@ pub(crate) enum ExtractionMode {
     Main,
     Full,
     FallbackFull,
+    /// The site served Markdown; it is kept as written.
+    SourceMarkdown,
 }
 
 /// Discovered page metadata.
@@ -860,9 +863,10 @@ fn full_body_extraction(
         text_chars,
     } = content_candidate(body, urls, is_full_cleanup_target);
     let usable = policy::has_usable_markdown(&content.markdown);
-    let warnings = match mode {
-        ExtractionMode::FallbackFull => vec![extraction_fallback_warning()],
-        ExtractionMode::Main | ExtractionMode::Full => Vec::new(),
+    let warnings = if mode == ExtractionMode::FallbackFull {
+        vec![extraction_fallback_warning()]
+    } else {
+        Vec::new()
     };
     let extracted = ExtractedContent {
         mode,
@@ -913,6 +917,28 @@ pub(crate) fn extract_content(html: &str, final_url: &Url, full: bool) -> Extrac
         metadata,
         warnings: Vec::new(),
         usable: true,
+    }
+}
+
+/// Take source Markdown served by the site as the content: its leading YAML
+/// frontmatter is dropped (the raw artifact keeps it), links and images are resolved
+/// against `final_url`, and the title comes from the frontmatter `title` or the first
+/// ATX level-one heading. `--full` does not apply to source Markdown.
+pub(crate) fn extract_markdown(source: &str, final_url: &Url) -> ExtractedContent {
+    let split = markdown::split_frontmatter(source);
+    let title = split
+        .frontmatter
+        .and_then(markdown::frontmatter_title)
+        .or_else(|| markdown::first_atx_heading(split.body));
+    ExtractedContent {
+        mode: ExtractionMode::SourceMarkdown,
+        content: ContentMarkdown::from_markdown(split.body, final_url),
+        metadata: PageMetadata {
+            title,
+            ..PageMetadata::default()
+        },
+        warnings: Vec::new(),
+        usable: policy::has_usable_markdown(split.body),
     }
 }
 

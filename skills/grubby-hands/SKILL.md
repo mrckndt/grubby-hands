@@ -47,7 +47,7 @@ Capture explicit public web pages as clean Markdown bundles for reading, citatio
    Keep capture defaults unchanged unless the user asks otherwise (do not add `--full`, `--render`, or `--no-render` on your own). Diagnostics go to stderr and exactly one JSON Capture Report goes to stdout. Exit 0 means every URL is `complete`; exit 1 means either the report has a top-level `error` (a run-level failure, possibly with an empty or partial `entries` list) or at least one entry is `partial` or `failed`; exit 2 is invalid usage or input.
 
 4. **Read the results.** If the report has a top-level `error`, report its `code` and `message` first (even when `entries` is empty) and never present that run as successful. Then for each entry in `entries`:
-   - When `status` is `complete` or `partial`, its `bundle` field is a destination-relative bundle directory; read `$dest/<bundle>/index.md`, the model input. For large pages, use targeted reads or search instead of dumping the whole file. Read `raw.html` only when debugging extraction. Read `$dest/<bundle>/metadata.json` when warning details are needed.
+   - When `status` is `complete` or `partial`, its `bundle` field is a destination-relative bundle directory; read `$dest/<bundle>/index.md`, the model input. For large pages, use targeted reads or search instead of dumping the whole file. Read the raw file (`raw.html`, or `raw.md` when the site served Markdown) only when debugging extraction. Read `$dest/<bundle>/metadata.json` when warning details are needed.
    - Report failures using the entry's `error.code`, `error.message`, and `status`. Never present a failed capture as successful.
    - Mention the bundle directory when useful so follow-up questions can reuse it.
 

@@ -15,7 +15,7 @@ use crate::config::CaptureConfig;
 use crate::error::{EntryError, EntryErrorCode};
 use crate::naming::{self, UrlReject};
 use crate::policy;
-use crate::util::{is_html_media_type, media_type_essence};
+use crate::util::{is_html_media_type, is_markdown_media_type, media_type_essence};
 
 /// Maximum decoded HTML body bytes accepted from plain HTTP.
 pub(crate) const MAX_HTML_BYTES: usize = 8 * 1024 * 1024;
@@ -23,8 +23,8 @@ pub(crate) const MAX_HTML_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum redirect hops followed per attempt.
 pub(crate) const MAX_REDIRECTS: u32 = 10;
-/// `Accept` for top-level page requests: the HTML media types capture accepts.
-const PAGE_ACCEPT: &str = "text/html,application/xhtml+xml;q=0.9";
+/// `Accept` for top-level page requests: Markdown preferred, then the HTML media types.
+const PAGE_ACCEPT: &str = "text/markdown, text/html;q=0.9, application/xhtml+xml;q=0.9";
 /// `Accept` for content image requests: the image formats capture saves.
 const IMAGE_ACCEPT: &str = "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8";
 /// `Accept-Language` sent on every request: English preferred, anything accepted.
@@ -198,6 +198,28 @@ fn next_retry_delay(attempt: u32, retry_after: Option<Duration>) -> Option<Durat
     }
 }
 
+/// The format of an accepted page response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageFormat {
+    /// `text/html` or `application/xhtml+xml`.
+    Html,
+    /// `text/markdown` or `text/x-markdown`: source Markdown served by the site.
+    Markdown,
+}
+
+impl PageFormat {
+    /// The page format of a media type essence, if capture accepts it.
+    fn of(essence: &str) -> Option<Self> {
+        if is_html_media_type(essence) {
+            Some(Self::Html)
+        } else if is_markdown_media_type(essence) {
+            Some(Self::Markdown)
+        } else {
+            None
+        }
+    }
+}
+
 /// A fully fetched HTTP response.
 #[derive(Debug, Clone)]
 pub(crate) struct PageResponse {
@@ -278,7 +300,9 @@ impl PageFetchError {
             ),
             Self::UnsupportedMediaType(detail) => EntryError::new(
                 EntryErrorCode::UnsupportedMediaType,
-                format!("final response is not text/html or application/xhtml+xml ({detail})"),
+                format!(
+                    "final response is not HTML (text/html, application/xhtml+xml) or Markdown (text/markdown) ({detail})"
+                ),
             ),
             Self::BodyTooLarge => EntryError::new(
                 EntryErrorCode::BodyTooLarge,
@@ -387,20 +411,20 @@ impl HttpClient {
         })
     }
 
-    /// Fetch an HTML page with manual redirects, retries, backoff, and size bounds.
+    /// Fetch an HTML or Markdown page with manual redirects, retries, backoff, and
+    /// size bounds.
     pub(crate) async fn fetch_page(
         &self,
         scheduler: &Arc<Scheduler>,
         source_url: &Url,
-    ) -> Result<PageResponse, PageFetchFailure> {
+    ) -> Result<(PageResponse, PageFormat), PageFetchFailure> {
         let rule = FetchRule {
             kind: RequestKind::Page,
             accept: PAGE_ACCEPT,
             limit: MAX_HTML_BYTES,
-            media: |_, essence| is_html_media_type(essence).then_some(()),
+            media: |_, essence| PageFormat::of(essence),
         };
-        let (page, ()) = self.fetch(scheduler, source_url, &rule).await?;
-        Ok(page)
+        self.fetch(scheduler, source_url, &rule).await
     }
 
     /// Fetch a content image under the same redirect, retry, timeout and size policy
@@ -654,6 +678,16 @@ fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
 
 fn decode_with(encoding: &'static Encoding, bytes: &[u8]) -> String {
     let (decoded, _) = encoding.decode_without_bom_handling(bytes);
+    decoded.into_owned()
+}
+
+/// Decode source Markdown bytes: BOM, else the HTTP charset parameter, else UTF-8.
+pub(crate) fn decode_markdown(bytes: &[u8], content_type: Option<&str>) -> String {
+    let declared = content_type
+        .and_then(charset_from_content_type)
+        .and_then(|label| Encoding::for_label(label.as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8);
+    let (decoded, _, _) = declared.decode(bytes);
     decoded.into_owned()
 }
 

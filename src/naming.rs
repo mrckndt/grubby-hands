@@ -22,6 +22,8 @@ pub(crate) const TRASH_PREFIX: &str = ".grubby-hands.trash.";
 pub(crate) const INDEX_FILE: &str = "index.md";
 /// Bundle raw HTML file name.
 pub(crate) const RAW_HTML_FILE: &str = "raw.html";
+/// Bundle raw Markdown file name, for pages the site served as Markdown.
+pub(crate) const RAW_MARKDOWN_FILE: &str = "raw.md";
 /// Bundle metadata file name.
 pub(crate) const METADATA_FILE: &str = "metadata.json";
 

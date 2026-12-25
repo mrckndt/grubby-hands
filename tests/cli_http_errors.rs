@@ -1895,7 +1895,7 @@ fn page_and_image_requests_send_honest_accept_headers() {
     for req in seen {
         let path = req.path.as_str();
         let expected_accept = match path {
-            "/page" => "text/html,application/xhtml+xml;q=0.9",
+            "/page" => "text/markdown, text/html;q=0.9, application/xhtml+xml;q=0.9",
             "/img.png" => "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8",
             other => panic!("unexpected request {other}"),
         };

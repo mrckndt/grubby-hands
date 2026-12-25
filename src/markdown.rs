@@ -1,4 +1,19 @@
-//! HTML-to-Markdown conversion and safe YAML frontmatter rendering.
+//! HTML-to-Markdown conversion, source Markdown structure (frontmatter, title, link
+//! and image destinations), and safe YAML frontmatter rendering.
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+use pulldown_cmark::{
+    Event, HeadingLevel, LinkType, MetadataBlockKind, Options, Parser, Tag, TagEnd,
+};
+
+/// The Markdown dialect read from pages and produced by conversion: CommonMark with
+/// the GFM tables, strikethrough, task lists and footnotes.
+pub(crate) const GFM: Options = Options::ENABLE_TABLES
+    .union(Options::ENABLE_STRIKETHROUGH)
+    .union(Options::ENABLE_TASKLISTS)
+    .union(Options::ENABLE_FOOTNOTES);
 
 /// Convert an HTML fragment to Markdown using htmd's GFM defaults, including
 /// bare `<pre>` code blocks without an inner `<code>` element.
@@ -12,6 +27,323 @@ pub(crate) fn html_to_markdown(html: &str) -> String {
         Ok(markdown) => markdown.trim().to_string(),
         Err(_) => String::new(),
     }
+}
+
+/// A source Markdown document split at its leading YAML frontmatter block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SourceMarkdown<'a> {
+    /// YAML text of the leading `---` frontmatter block, without its delimiters.
+    pub frontmatter: Option<&'a str>,
+    /// Everything after the frontmatter block (the whole source when there is none).
+    pub body: &'a str,
+}
+
+/// Split a leading YAML frontmatter block off source Markdown.
+pub(crate) fn split_frontmatter(source: &str) -> SourceMarkdown<'_> {
+    let options = GFM | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+    let mut events = Parser::new_ext(source, options).into_offset_iter();
+    let mut yaml: Option<Range<usize>> = None;
+    let Some((Event::Start(Tag::MetadataBlock(MetadataBlockKind::YamlStyle)), _)) = events.next()
+    else {
+        return SourceMarkdown {
+            frontmatter: None,
+            body: source,
+        };
+    };
+    for (event, range) in events {
+        match event {
+            Event::Text(_) => {
+                yaml = Some(yaml.map_or(range.clone(), |seen| seen.start..range.end));
+            }
+            Event::End(TagEnd::MetadataBlock(_)) => {
+                // The block ends at its closing delimiter; its line break goes with it.
+                let rest = &source[range.end..];
+                return SourceMarkdown {
+                    frontmatter: Some(yaml.map_or("", |span| &source[span])),
+                    body: rest
+                        .strip_prefix("\r\n")
+                        .or_else(|| rest.strip_prefix('\n'))
+                        .unwrap_or(rest),
+                };
+            }
+            _ => {}
+        }
+    }
+    SourceMarkdown {
+        frontmatter: None,
+        body: source,
+    }
+}
+
+/// The `title` of YAML frontmatter when it is a plain, single-quoted or
+/// double-quoted scalar on one line; other forms are ignored.
+pub(crate) fn frontmatter_title(yaml: &str) -> Option<String> {
+    let value = yaml
+        .lines()
+        .find_map(|line| line.strip_prefix("title:"))?
+        .trim();
+    let title = if value.starts_with('"') {
+        serde_json::from_str::<String>(value).ok()?
+    } else if let Some(inner) = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+        inner.replace("''", "'")
+    } else if value.starts_with(['|', '>', '[', '{', '&', '*', '!']) {
+        return None;
+    } else {
+        value
+            .split_once(" #")
+            .map_or(value, |(plain, _comment)| plain)
+            .trim()
+            .to_string()
+    };
+    let title = title.trim();
+    (!title.is_empty()).then(|| title.to_string())
+}
+
+/// Text of the first ATX level-one heading (`# Title`), without inline markup.
+pub(crate) fn first_atx_heading(markdown: &str) -> Option<String> {
+    let mut events = Parser::new_ext(markdown, GFM).into_offset_iter();
+    while let Some((event, range)) = events.next() {
+        let Event::Start(Tag::Heading {
+            level: HeadingLevel::H1,
+            ..
+        }) = event
+        else {
+            continue;
+        };
+        if !markdown[range].trim_start().starts_with('#') {
+            continue;
+        }
+        let mut text = String::new();
+        for (event, _) in events.by_ref() {
+            match event {
+                Event::Text(part) | Event::Code(part) => text.push_str(&part),
+                Event::End(TagEnd::Heading(_)) => break,
+                _ => {}
+            }
+        }
+        let text = text.trim();
+        if !text.is_empty() {
+            return Some(text.to_string());
+        }
+    }
+    None
+}
+
+/// What a Markdown destination belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DestinationKind {
+    Link,
+    Image,
+}
+
+/// One link or image destination as written in the source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Destination {
+    /// Byte span of the destination in the source, angle brackets included.
+    pub span: Range<usize>,
+    /// The destination URL text.
+    pub url: String,
+    /// Whether the source wrote it as `<...>`.
+    pub angle: bool,
+    pub kind: DestinationKind,
+}
+
+/// The destinations of inline links and images and of the reference definitions
+/// that links and images use, in source order. A destination whose source text does
+/// not match the parsed URL (entity references) is left out, so rewriting never
+/// touches text it cannot place exactly. A definition used by an image is an image
+/// destination.
+pub(crate) fn destinations(markdown: &str) -> Vec<Destination> {
+    let mut found: BTreeMap<usize, Destination> = BTreeMap::new();
+    let mut add = |destination: Option<Destination>| {
+        if let Some(destination) = destination {
+            let entry = found
+                .entry(destination.span.start)
+                .or_insert(destination.clone());
+            if destination.kind == DestinationKind::Image {
+                entry.kind = DestinationKind::Image;
+            }
+        }
+    };
+    let mut events = Parser::new_ext(markdown, GFM).into_offset_iter();
+    let mut open: Vec<OpenLink> = Vec::new();
+    let mut references: Vec<(DestinationKind, String)> = Vec::new();
+    for (event, range) in events.by_ref() {
+        let opened = match event {
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                id,
+                ..
+            }) => Some((DestinationKind::Link, link_type, dest_url, id, 1)),
+            Event::Start(Tag::Image {
+                link_type,
+                dest_url,
+                id,
+                ..
+            }) => Some((DestinationKind::Image, link_type, dest_url, id, 2)),
+            Event::End(TagEnd::Link | TagEnd::Image) => {
+                let Some(link) = open.pop() else {
+                    continue;
+                };
+                if let Some(parent) = open.last_mut() {
+                    parent.children_end = parent.children_end.max(link.span.end);
+                }
+                match link.link_type {
+                    LinkType::Inline => add(inline_destination(
+                        markdown,
+                        link.children_end..link.span.end,
+                        link.url,
+                        link.kind,
+                    )),
+                    LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut => {
+                        references.push((link.kind, link.id));
+                    }
+                    _ => {}
+                }
+                None
+            }
+            _ => {
+                if let Some(parent) = open.last_mut() {
+                    parent.children_end = parent.children_end.max(range.end);
+                }
+                None
+            }
+        };
+        if let Some((kind, link_type, url, id, opener_len)) = opened {
+            open.push(OpenLink {
+                kind,
+                link_type,
+                url: url.to_string(),
+                id: id.to_string(),
+                children_end: range.start + opener_len,
+                span: range,
+            });
+        }
+    }
+    let definitions = events.reference_definitions();
+    for (kind, id) in references {
+        if let Some(definition) = definitions.get(&id) {
+            add(definition_destination(
+                markdown,
+                definition.span.clone(),
+                definition.dest.to_string(),
+                kind,
+            ));
+        }
+    }
+    found.into_values().collect()
+}
+
+/// A link or image whose end event is still to come.
+struct OpenLink {
+    kind: DestinationKind,
+    link_type: LinkType,
+    url: String,
+    id: String,
+    /// Span of the whole construct.
+    span: Range<usize>,
+    /// End of the last event inside it: its label ends at or after this offset.
+    children_end: usize,
+}
+
+/// Locate `url` as the destination after `](` in `markdown[search]`.
+fn inline_destination(
+    markdown: &str,
+    search: Range<usize>,
+    url: String,
+    kind: DestinationKind,
+) -> Option<Destination> {
+    let opener = search.start + markdown[search.clone()].find("](")? + 2;
+    destination_at(markdown, opener..search.end, url, kind)
+}
+
+/// Locate `url` as the destination after `]:` in a reference definition.
+fn definition_destination(
+    markdown: &str,
+    span: Range<usize>,
+    url: String,
+    kind: DestinationKind,
+) -> Option<Destination> {
+    let colon = span.start + markdown.get(span.clone())?.find("]:")? + 2;
+    destination_at(markdown, colon..span.end, url, kind)
+}
+
+/// The destination at the start of `markdown[window]` after whitespace, written as
+/// `<...>` or bare, when its text with backslash escapes removed is the parser's `url`.
+/// Only the extent of the destination token is scanned here; `pulldown-cmark` decides
+/// what is a link, and a mismatch (an entity, say) leaves the destination untouched.
+fn destination_at(
+    markdown: &str,
+    window: Range<usize>,
+    url: String,
+    kind: DestinationKind,
+) -> Option<Destination> {
+    if url.is_empty() {
+        return None;
+    }
+    let text = markdown.get(window.clone())?;
+    let start = window.start + (text.len() - text.trim_start().len());
+    let rest = &markdown[start..window.end];
+    let (angle, len, written) = if let Some(bracketed) = rest.strip_prefix('<') {
+        let end = destination_token_len(bracketed, true);
+        bracketed[end..]
+            .starts_with('>')
+            .then(|| (true, end + 2, &bracketed[..end]))?
+    } else {
+        let end = destination_token_len(rest, false);
+        (false, end, &rest[..end])
+    };
+    (unescape_punctuation(written) == url).then(|| Destination {
+        span: start..start + len,
+        url,
+        angle,
+        kind,
+    })
+}
+
+/// Byte length of a link destination token: up to an unescaped `>` or line end when
+/// `angle`, otherwise up to whitespace, a control character or an unbalanced `)`.
+fn destination_token_len(text: &str, angle: bool) -> usize {
+    let mut depth = 0usize;
+    let mut chars = text.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '\\' if chars
+                .peek()
+                .is_some_and(|(_, next)| next.is_ascii_punctuation()) =>
+            {
+                chars.next();
+            }
+            '\n' | '\r' => return idx,
+            '>' if angle => return idx,
+            _ if angle => {}
+            c if c.is_whitespace() || c.is_control() => return idx,
+            '(' => depth += 1,
+            ')' if depth == 0 => return idx,
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// `text` with CommonMark backslash escapes of ASCII punctuation removed.
+fn unescape_punctuation(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && let Some(&next) = chars.peek()
+            && next.is_ascii_punctuation()
+        {
+            out.push(next);
+            chars.next();
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Frontmatter fields for `index.md`. Every value is a string.
@@ -65,7 +397,9 @@ pub(crate) fn render_index_markdown(front: &Frontmatter<'_>, body: &str) -> Stri
     push_yaml_field(&mut out, "fetched_at", front.fetched_at);
     push_yaml_field(&mut out, "fetch_mode", front.fetch_mode);
     out.push_str("---\n\n");
-    out.push_str(body.trim());
+    // Leading spaces may be Markdown (an indented code block), so only blank lines
+    // are trimmed from the start.
+    out.push_str(body.trim_start_matches(['\n', '\r']).trim_end());
     out.push('\n');
     out
 }
@@ -96,6 +430,74 @@ mod tests {
         assert!(md.contains("fn main()"), "{md}");
         assert!(md.contains("nested"), "{md}");
         assert!(has_usable_markdown(&md));
+    }
+
+    #[test]
+    fn source_frontmatter_is_split_and_title_read() {
+        let split =
+            split_frontmatter("---\ntitle: \"A \\\"quoted\\\" title\"\ntags: [a]\n---\n\n# Body\n");
+        assert_eq!(
+            split.frontmatter,
+            Some("title: \"A \\\"quoted\\\" title\"\ntags: [a]\n")
+        );
+        assert_eq!(split.body, "\n# Body\n");
+        assert_eq!(
+            frontmatter_title(split.frontmatter.unwrap()).as_deref(),
+            Some("A \"quoted\" title")
+        );
+
+        let none = split_frontmatter("# Title\n\n---\n\ntext\n");
+        assert_eq!(none.frontmatter, None);
+        assert_eq!(none.body, "# Title\n\n---\n\ntext\n");
+
+        assert_eq!(
+            frontmatter_title("title: Plain words # note").as_deref(),
+            Some("Plain words")
+        );
+        assert_eq!(frontmatter_title("title: 'It''s'").as_deref(), Some("It's"));
+        assert_eq!(frontmatter_title("title: >\n  folded"), None);
+        assert_eq!(frontmatter_title("  title: nested"), None);
+        assert_eq!(frontmatter_title("title: \"\""), None);
+    }
+
+    #[test]
+    fn first_atx_heading_skips_setext_and_lower_levels() {
+        assert_eq!(
+            first_atx_heading("Setext\n======\n\n## Two\n\n# The `real` *one* #\n").as_deref(),
+            Some("The real one")
+        );
+        assert_eq!(first_atx_heading("    # code\n\ntext"), None);
+    }
+
+    #[test]
+    fn destinations_are_located_exactly_or_skipped() {
+        let source = "[a](rel/a) [b](<with space.html> \"t\") ![i](img.png)\n\
+                      [![inner](in.png)](outer)\n\
+                      [esc](a\\(b) [ent](a&amp;b) <https://auto.example/> [ref][r] ![refimg][r]\n\n\
+                      [r]: /defined\n";
+        let all = destinations(source);
+        let found: Vec<(&str, DestinationKind, bool)> = all
+            .iter()
+            .map(|d| {
+                assert_eq!(
+                    unescape_punctuation(source[d.span.clone()].trim_matches(['<', '>'])),
+                    d.url
+                );
+                (d.url.as_str(), d.kind, d.angle)
+            })
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                ("rel/a", DestinationKind::Link, false),
+                ("with space.html", DestinationKind::Link, true),
+                ("img.png", DestinationKind::Image, false),
+                ("in.png", DestinationKind::Image, false),
+                ("outer", DestinationKind::Link, false),
+                ("a(b", DestinationKind::Link, false),
+                ("/defined", DestinationKind::Image, false),
+            ]
+        );
     }
 
     #[test]

@@ -19,9 +19,9 @@ use serde::de::IgnoredAny;
 use crate::assets::AssetFile;
 use crate::error::{EntryStatus, RunErrorCode};
 use crate::naming::{
-    self, INDEX_FILE, LOCK_FILE, METADATA_FILE, RAW_HTML_FILE, parse_staging_name, parse_trash_name,
+    self, INDEX_FILE, LOCK_FILE, METADATA_FILE, RAW_HTML_FILE, RAW_MARKDOWN_FILE,
+    parse_staging_name, parse_trash_name,
 };
-use metadata::SCHEMA_VERSION;
 
 /// A run-level failure detected while preparing the locked destination.
 #[derive(Debug, Clone)]
@@ -238,9 +238,33 @@ struct OwnershipProbe {
     schema_version: u32,
     status: EntryStatus,
     source_url: String,
+    #[serde(default)]
+    artifacts: Option<ArtifactsProbe>,
     assets: Vec<AssetProbe>,
     #[serde(default)]
     warnings: Vec<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct ArtifactsProbe {
+    raw: Option<String>,
+}
+
+impl OwnershipProbe {
+    /// The raw artifact file the bundle must hold: always `raw.html` in schema 1; in
+    /// schema 2 the `raw.html` or `raw.md` named in `artifacts.raw`. `None` for any
+    /// other schema or raw name.
+    fn raw_file(&self) -> Option<&'static str> {
+        match self.schema_version {
+            1 => Some(RAW_HTML_FILE),
+            2 => match self.artifacts.as_ref()?.raw.as_deref()? {
+                RAW_HTML_FILE => Some(RAW_HTML_FILE),
+                RAW_MARKDOWN_FILE => Some(RAW_MARKDOWN_FILE),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -252,16 +276,17 @@ struct AssetProbe {
 /// complete or partial bundle for `normalized_source`.
 fn owned_warning_count(target: &Path, normalized_source: &str) -> Option<u32> {
     let root = fs::canonicalize(target).ok()?;
-    let required = [INDEX_FILE, RAW_HTML_FILE, METADATA_FILE];
-    if !required
-        .iter()
-        .all(|name| is_file_within(&root, &target.join(name)))
-    {
+    if !is_file_within(&root, &target.join(METADATA_FILE)) {
         return None;
     }
     let text = fs::read_to_string(target.join(METADATA_FILE)).ok()?;
     let probe: OwnershipProbe = serde_json::from_str(&text).ok()?;
-    if probe.schema_version != SCHEMA_VERSION || probe.status == EntryStatus::Failed {
+    let raw_file = probe.raw_file()?;
+    if probe.status == EntryStatus::Failed
+        || ![INDEX_FILE, raw_file]
+            .iter()
+            .all(|name| is_file_within(&root, &target.join(name)))
+    {
         return None;
     }
     let source = naming::parse_http_url(&probe.source_url).ok()?;
@@ -336,16 +361,41 @@ fn write_synced_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// The raw page saved next to `index.md`: its bundle file name and exact bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RawArtifact {
+    pub file: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+impl RawArtifact {
+    /// HTML as fetched or rendered, saved as `raw.html`.
+    pub(crate) fn html(bytes: Vec<u8>) -> Self {
+        Self {
+            file: RAW_HTML_FILE,
+            bytes,
+        }
+    }
+
+    /// Markdown as served, saved as `raw.md`.
+    pub(crate) fn markdown(bytes: Vec<u8>) -> Self {
+        Self {
+            file: RAW_MARKDOWN_FILE,
+            bytes,
+        }
+    }
+}
+
 /// Write and flush all bundle files into staging. Assets are written only when non-empty.
 fn write_staging_bundle(
     staging: &Path,
     index_md: &str,
-    raw_html: &[u8],
+    raw: &RawArtifact,
     metadata_json: &str,
     files: &[AssetFile],
 ) -> Result<(), String> {
     write_synced_file(&staging.join(INDEX_FILE), index_md.as_bytes())?;
-    write_synced_file(&staging.join(RAW_HTML_FILE), raw_html)?;
+    write_synced_file(&staging.join(raw.file), &raw.bytes)?;
     write_synced_file(&staging.join(METADATA_FILE), metadata_json.as_bytes())?;
     if !files.is_empty() {
         let assets_dir = staging.join("assets");
@@ -522,7 +572,7 @@ mod tests {
             },
             artifacts: Artifacts {
                 markdown: "index.md".into(),
-                raw_html: "raw.html".into(),
+                raw: "raw.html".into(),
             },
             assets: vec![],
             warnings: vec![],
@@ -535,7 +585,7 @@ mod tests {
         write_staging_bundle(
             &staging,
             "---\nsource_url: \"x\"\n---\n\n# Title\n",
-            b"<html>raw</html>",
+            &RawArtifact::html(b"<html>raw</html>".to_vec()),
             &serde_json::to_string_pretty(&metadata).unwrap(),
             &[],
         )
@@ -670,14 +720,51 @@ mod tests {
             TargetState::Foreign
         );
 
-        // Unsupported schema is foreign.
+        // Schema 2 requires the raw file its artifacts name.
         metadata["source_url"] = serde_json::Value::String(normalized.into());
         metadata["schema_version"] = serde_json::json!(2);
+        let set_raw = |metadata: &mut serde_json::Value, raw: &str| {
+            metadata["artifacts"]["raw"] = serde_json::Value::String(raw.into());
+            fs::write(
+                target.join("metadata.json"),
+                serde_json::to_vec(&*metadata).unwrap(),
+            )
+            .unwrap();
+        };
+        set_raw(&mut metadata, "raw.html");
+        assert_eq!(
+            inspect_target(dest, &bundle_name, normalized),
+            TargetState::Owned { warnings: 0 }
+        );
+        set_raw(&mut metadata, "raw.md");
+        assert_eq!(
+            inspect_target(dest, &bundle_name, normalized),
+            TargetState::Foreign
+        );
+        fs::write(target.join("raw.md"), b"# Raw").unwrap();
+        assert_eq!(
+            inspect_target(dest, &bundle_name, normalized),
+            TargetState::Owned { warnings: 0 }
+        );
+        set_raw(&mut metadata, "metadata.json");
+        assert_eq!(
+            inspect_target(dest, &bundle_name, normalized),
+            TargetState::Foreign
+        );
+        metadata["artifacts"] = serde_json::json!({"markdown": "index.md"});
         fs::write(
             target.join("metadata.json"),
             serde_json::to_vec(&metadata).unwrap(),
         )
         .unwrap();
+        assert_eq!(
+            inspect_target(dest, &bundle_name, normalized),
+            TargetState::Foreign
+        );
+
+        // Unsupported schema is foreign.
+        metadata["schema_version"] = serde_json::json!(3);
+        set_raw(&mut metadata, "raw.html");
         assert_eq!(
             inspect_target(dest, &bundle_name, normalized),
             TargetState::Foreign
@@ -763,7 +850,7 @@ mod tests {
         write_staging_bundle(
             &staging,
             "md",
-            b"raw",
+            &RawArtifact::html(b"raw".to_vec()),
             &serde_json::to_string(&metadata).unwrap(),
             &[],
         )
@@ -786,7 +873,7 @@ mod tests {
         write_staging_bundle(
             &staging,
             "new-index",
-            b"new-raw",
+            &RawArtifact::html(b"new-raw".to_vec()),
             &serde_json::to_string(&metadata).unwrap(),
             &[],
         )
@@ -809,7 +896,7 @@ mod tests {
             })
             .collect();
         assert!(leftover_trash.is_empty());
-        assert_eq!(SCHEMA_VERSION, 1);
+        assert_eq!(super::metadata::METADATA_SCHEMA_VERSION, 2);
     }
 
     #[test]

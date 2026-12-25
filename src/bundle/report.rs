@@ -4,12 +4,15 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::metadata::{SCHEMA_VERSION, tool_version};
+use super::metadata::tool_version;
 use crate::error::{
     CaptureError, EntryError, EntryErrorCode, EntryStatus, RunErrorCode, RunErrorInfo,
 };
 use crate::naming::destination_display;
 use crate::util::now_rfc3339;
+
+/// Current capture report schema version (independent of the metadata schema).
+pub(crate) const REPORT_SCHEMA_VERSION: u32 = 1;
 
 /// One URL's outcome in the run report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,7 +165,7 @@ impl RunStart {
 
     fn finish(self, error: Option<RunErrorInfo>, entries: Vec<CaptureEntry>) -> CaptureReport {
         CaptureReport {
-            schema_version: SCHEMA_VERSION,
+            schema_version: REPORT_SCHEMA_VERSION,
             tool_version: tool_version(),
             destination: self.destination,
             started_at: self.started_at,

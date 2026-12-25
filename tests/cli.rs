@@ -125,7 +125,7 @@ fn complete_http_capture_produces_bundle_and_json_report() {
         "raw.html must be byte-exact decompressed HTTP body"
     );
     let (_, metadata, parsed) = read_bundle(&bundle);
-    assert_eq!(metadata["schema_version"], 1);
+    assert_eq!(metadata["schema_version"], 2);
     assert_eq!(metadata["tool_version"], "0.1.0");
     assert_eq!(metadata["status"], "complete");
     assert_eq!(metadata["source_url"], url);
@@ -151,7 +151,7 @@ fn complete_http_capture_produces_bundle_and_json_report() {
         "2026-01-02T03:04:05Z"
     );
     assert_eq!(metadata["artifacts"]["markdown"], "index.md");
-    assert_eq!(metadata["artifacts"]["raw_html"], "raw.html");
+    assert_eq!(metadata["artifacts"]["raw"], "raw.html");
     assert_eq!(metadata["warnings"], serde_json::json!([]));
 
     // index.md frontmatter and body.

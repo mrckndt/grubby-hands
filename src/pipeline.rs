@@ -1,6 +1,7 @@
 //! Run orchestration: per-URL render-mode dispatch, extraction, images, and the
 //! transient run report. Bundle files are assembled by [`crate::bundle`].
 
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -11,12 +12,13 @@ use crate::assets::process_images;
 use crate::bundle::metadata::FetchInfo;
 use crate::bundle::report::{CaptureEntry, CaptureReport, RunStart};
 use crate::bundle::{
-    CapturedPage, TargetState, assemble_bundle, inspect_target, lock_destination_blocking,
+    CapturedPage, RawArtifact, TargetState, assemble_bundle, inspect_target,
+    lock_destination_blocking,
 };
 use crate::config::{CaptureConfig, RenderMode, ValidUrl, validate_config};
 use crate::error::{CaptureError, EntryError, EntryErrorCode, RunErrorCode, Warning, WarningCode};
-use crate::extract::{ExtractedContent, extract_content};
-use crate::http::{HttpClient, PageResponse, Scheduler, decode_html};
+use crate::extract::{ExtractedContent, extract_content, extract_markdown};
+use crate::http::{HttpClient, PageFormat, PageResponse, Scheduler, decode_html, decode_markdown};
 use crate::naming;
 use crate::policy;
 
@@ -186,23 +188,59 @@ impl Job {
         }
     }
 
-    /// Fetch the page over HTTP and decode it, returning whether it looks like a JS shell.
-    async fn fetch_http(&self) -> Result<(PageResponse, String, bool), CaptureEntry> {
-        let page = self
+    /// Fetch the page over HTTP. An HTML page continues decoded, with whether it looks
+    /// like a JS shell; a fetch failure or a Markdown page (never rendered) is finished
+    /// here.
+    async fn fetch_http(&self) -> ControlFlow<CaptureEntry, (PageResponse, String, bool)> {
+        let (page, format) = match self
             .ctx
             .http
             .fetch_page(&self.ctx.scheduler, &self.url.parsed)
             .await
-            .map_err(|failure| self.failure(failure.final_url, failure.error.to_entry_error()))?;
+        {
+            Ok(fetched) => fetched,
+            Err(failure) => {
+                return ControlFlow::Break(
+                    self.failure(failure.final_url, failure.error.to_entry_error()),
+                );
+            }
+        };
+        if format == PageFormat::Markdown {
+            return ControlFlow::Break(self.markdown_page(page).await);
+        }
         let decoded = decode_html(&page.body, page.content_type.as_deref());
         let shell = policy::detect_js_shell(&decoded);
-        Ok((page, decoded, shell))
+        ControlFlow::Continue((page, decoded, shell))
+    }
+
+    /// Bundle source Markdown served by the site.
+    async fn markdown_page(&self, page: PageResponse) -> CaptureEntry {
+        let source = decode_markdown(&page.body, page.content_type.as_deref());
+        let extracted = extract_markdown(&source, &page.final_url);
+        if !extracted.usable {
+            return self.failure(
+                Some(naming::normalized_url_string(&page.final_url)),
+                EntryError::new(
+                    EntryErrorCode::NoUsableContent,
+                    "the served Markdown has no usable content",
+                ),
+            );
+        }
+        self.bundle(CapturedPage {
+            final_url: naming::normalized_url_string(&page.final_url),
+            fetch: FetchInfo::http(),
+            http_status: Some(page.status),
+            raw: RawArtifact::markdown(page.body),
+            extracted,
+            warnings: Vec::new(),
+        })
+        .await
     }
 
     async fn http_only(&self) -> CaptureEntry {
         let (page, decoded, shell) = match self.fetch_http().await {
-            Ok(fetched) => fetched,
-            Err(entry) => return entry,
+            ControlFlow::Continue(fetched) => fetched,
+            ControlFlow::Break(entry) => return entry,
         };
         if !shell {
             return self.http_page(page, &decoded).await;
@@ -225,8 +263,8 @@ impl Job {
     #[cfg(feature = "browser")]
     async fn auto(&self) -> CaptureEntry {
         let (page, decoded, shell) = match self.fetch_http().await {
-            Ok(fetched) => fetched,
-            Err(entry) => return entry,
+            ControlFlow::Continue(fetched) => fetched,
+            ControlFlow::Break(entry) => return entry,
         };
         if !shell {
             return self.http_page(page, &decoded).await;
@@ -291,7 +329,7 @@ impl Job {
             final_url: naming::normalized_url_string(&page.final_url),
             fetch: FetchInfo::http(),
             http_status: Some(page.status),
-            raw_html: page.body,
+            raw: RawArtifact::html(page.body),
             extracted,
             warnings,
         })
@@ -330,7 +368,7 @@ impl Job {
             final_url: naming::normalized_url_string(&valid.final_url),
             fetch: FetchInfo::browser(self.ctx.browser.engine(), render_reason),
             http_status: valid.http_status,
-            raw_html: valid.dom.into_bytes(),
+            raw: RawArtifact::html(valid.dom.into_bytes()),
             extracted,
             warnings: Vec::new(),
         })
