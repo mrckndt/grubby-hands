@@ -352,6 +352,106 @@ fn post_load_navigation_validates_latest_response_status_and_media_type() {
 
 #[test]
 #[ignore = "requires installed Playwright chromium; run `grubby-hands install-browser chromium` first"]
+fn history_api_url_changes_keep_document_response_status_validation() {
+    let long_text = "This rendered application content has enough technical prose to be extracted as a usable article by Readability. ".repeat(4);
+    let page = format!(
+        r#"<!DOCTYPE html><html><head><title>SPA PushState</title></head><body>
+        <div id="root"></div>
+        <script>
+          window.addEventListener('load', function () {{
+            setInterval(function () {{ document.body.setAttribute('data-tick', String(Date.now())); }}, 50);
+            history.pushState({{}}, '', '/dashboard/overview');
+            document.getElementById('root').innerHTML = '<main><article><h1>SPA PushState</h1><p>{long_text}</p></article></main>';
+          }});
+        </script>
+        </body></html>"#
+    );
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/spa-200" => Response::html(page.clone()),
+        "/spa-404" => Response::html(page.clone()).with_status(404),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("real-browser-history-api");
+
+    let dest = dir.join("spa-404");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--render",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            &server.url("/spa-404"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        1,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "failed", "{entry}");
+    assert_eq!(entry["bundle"], serde_json::Value::Null, "{entry}");
+    assert_eq!(entry["error"]["code"], "http_status", "{entry}");
+    assert_eq!(entry["error"]["http_status"], 404, "{entry}");
+    assert_eq!(
+        entry["final_url"],
+        server.url("/dashboard/overview"),
+        "{entry}"
+    );
+    let bundle_dirs: Vec<_> = fs::read_dir(&dest)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("127.0.0.1-"))
+        .collect();
+    assert!(bundle_dirs.is_empty(), "404 SPA must leave no bundle");
+
+    let dest = dir.join("spa-200");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--render",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            &server.url("/spa-200"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "complete", "{entry}");
+    assert_eq!(
+        entry["final_url"],
+        server.url("/dashboard/overview"),
+        "{entry}"
+    );
+    let bundle = dest.join(entry["bundle"].as_str().unwrap());
+    let metadata = read_json(&bundle.join("metadata.json"));
+    assert_eq!(metadata["http_status"], 200, "{metadata}");
+    assert_eq!(metadata["fetch"]["mode"], "browser", "{metadata}");
+    assert_eq!(metadata["fetch"]["render_reason"], "forced", "{metadata}");
+}
+
+#[test]
+#[ignore = "requires installed Playwright chromium; run `grubby-hands install-browser chromium` first"]
 fn forced_render_credential_bearing_final_url_fails_credentials_in_url() {
     let server = Server::new(|req| match req.path.as_str() {
         "/cred" => {

@@ -172,34 +172,6 @@ fn document_base_url(html: &str, final_url: &Url) -> Url {
     final_url.clone()
 }
 
-fn strip_css_priority(value: &str) -> &str {
-    let trimmed = value.trim();
-    if let Some(bang) = trimmed.rfind('!')
-        && trimmed[bang + 1..].trim().eq_ignore_ascii_case("important")
-    {
-        return trimmed[..bang].trim_end();
-    }
-    trimmed
-}
-
-fn style_declares_hidden(style: &str) -> bool {
-    for declaration in style.split(';') {
-        let Some((prop, value)) = declaration.split_once(':') else {
-            continue;
-        };
-        let prop = prop.trim().to_ascii_lowercase();
-        let value = strip_css_priority(value).to_ascii_lowercase();
-        let first_token = value.split_whitespace().next().unwrap_or("");
-        if prop == "display" && first_token == "none" {
-            return true;
-        }
-        if prop == "visibility" && first_token == "hidden" {
-            return true;
-        }
-    }
-    false
-}
-
 fn is_non_content_tag(tag: &str) -> bool {
     matches!(tag, "script" | "style" | "noscript" | "template")
 }
@@ -211,12 +183,7 @@ fn is_full_cleanup_target(node: &Handle) -> bool {
     if is_non_content_tag(&tag) {
         return true;
     }
-    if get_attr(node, "hidden").is_some() {
-        return true;
-    }
-    get_attr(node, "style")
-        .as_deref()
-        .is_some_and(style_declares_hidden)
+    dom::is_hidden_element(node)
 }
 
 const BOILERPLATE_MARKERS: &[&str] = &[
@@ -252,6 +219,28 @@ fn is_layout_modifier_token(token: &str) -> bool {
         .any(|prefix| normalized.starts_with(prefix) || normalized.contains(&format!("-{prefix}")))
 }
 
+fn token_contains_marker(token: &str, marker: &str) -> bool {
+    let marker_starts_word = marker
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphanumeric());
+    let mut offset = 0usize;
+    while offset < token.len() {
+        let Some(found) = token[offset..].find(marker) else {
+            return false;
+        };
+        let start = offset + found;
+        let end = start + marker.len();
+        let before = token[..start].chars().next_back();
+        let before_ok = !marker_starts_word || before.is_none_or(|ch| !ch.is_ascii_alphanumeric());
+        if before_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
 fn matched_boilerplate_markers(tokens: &[String]) -> Vec<&'static str> {
     let mut matched = Vec::new();
     for token in tokens {
@@ -259,7 +248,7 @@ fn matched_boilerplate_markers(tokens: &[String]) -> Vec<&'static str> {
             continue;
         }
         for &marker in BOILERPLATE_MARKERS {
-            if token.contains(marker) && !matched.contains(&marker) {
+            if token_contains_marker(token, marker) && !matched.contains(&marker) {
                 matched.push(marker);
             }
         }
@@ -419,6 +408,28 @@ fn token_is_css_utility(token: &str) -> bool {
         .any(|prefix| token.starts_with(prefix) || utility.starts_with(prefix))
 }
 
+fn marker_is_semantic_plural(token: &str, start: usize, marker: &str) -> bool {
+    if start != 0
+        || !marker
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric())
+    {
+        return false;
+    }
+    let Some(after_marker) = token.get(start + marker.len()..) else {
+        return false;
+    };
+    let Some(after_s) = after_marker.strip_prefix('s') else {
+        return false;
+    };
+    after_s.is_empty()
+        || after_s
+            .chars()
+            .next()
+            .is_some_and(|ch| !ch.is_ascii_alphanumeric())
+}
+
 /// Whether a class token only trips Readability's substring matcher by accident,
 /// such as Tailwind's `overflow-hidden` containing `hidden` or `unrelated`
 /// containing `related`.
@@ -445,7 +456,7 @@ fn should_drop_readability_class_token(token: &str) -> bool {
             let embedded = marker_is_word
                 && (before.is_some_and(|ch| ch.is_ascii_alphanumeric())
                     || after.is_some_and(|ch| ch.is_ascii_alphanumeric()));
-            if !embedded {
+            if !embedded || marker_is_semantic_plural(&lower, start, marker) {
                 return false;
             }
             offset = start + marker.len();
@@ -639,6 +650,15 @@ fn annotate_code_languages(root: &Handle) {
     }
 }
 
+fn is_placeholder_var_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.len() >= 2
+        && trimmed.chars().any(|ch| ch.is_ascii_uppercase())
+        && trimmed
+            .chars()
+            .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || matches!(ch, '_' | '-'))
+}
+
 fn restore_code_placeholders(root: &Handle) {
     let pres: Vec<Handle> = descendants(root)
         .into_iter()
@@ -651,10 +671,10 @@ fn restore_code_placeholders(root: &Handle) {
             .collect();
         for var in vars {
             let text = dom::text_collect(&var);
-            if text.is_empty() || (text.contains('<') && text.contains('>')) {
+            if !is_placeholder_var_text(&text) {
                 continue;
             }
-            let replacement = format!("<{text}>");
+            let replacement = format!("<{}>", text.trim());
             let _ = dom::replace_with_text(&var, &replacement);
         }
     }
@@ -704,14 +724,6 @@ fn normalize_tables(root: &Handle) {
             .any(|child| is_element(child, "thead"));
         let rows = table_rows(&table);
         if rows.is_empty() {
-            continue;
-        }
-        let has_th = rows.iter().any(|(row, _)| {
-            table_row_cells(row)
-                .iter()
-                .any(|cell| is_element(cell, "th"))
-        });
-        if !has_thead && !has_th {
             continue;
         }
         let preserve_first_header = if has_thead {
@@ -1144,21 +1156,23 @@ mod tests {
 
     #[test]
     fn style_hidden_detection_cases() {
-        assert!(style_declares_hidden("display: none"));
-        assert!(style_declares_hidden(
+        assert!(dom::style_declares_hidden("display: none"));
+        assert!(dom::style_declares_hidden(
             "color:red; DISPLAY : NONE !important"
         ));
-        assert!(style_declares_hidden("display:none!important"));
-        assert!(style_declares_hidden("visibility:hidden!important"));
-        assert!(style_declares_hidden("color:red; DISPLAY:NONE ! important"));
-        assert!(style_declares_hidden("visibility:hidden"));
-        assert!(!style_declares_hidden(
+        assert!(dom::style_declares_hidden("display:none!important"));
+        assert!(dom::style_declares_hidden("visibility:hidden!important"));
+        assert!(dom::style_declares_hidden(
+            "color:red; DISPLAY:NONE ! important"
+        ));
+        assert!(dom::style_declares_hidden("visibility:hidden"));
+        assert!(!dom::style_declares_hidden(
             "display: block; visibility: visible"
         ));
-        assert!(!style_declares_hidden("display: inline"));
-        assert!(!style_declares_hidden("display:block!important"));
-        assert!(!style_declares_hidden("visibility:visible!important"));
-        assert!(!style_declares_hidden(""));
-        assert!(!style_declares_hidden("aria-hidden: true"));
+        assert!(!dom::style_declares_hidden("display: inline"));
+        assert!(!dom::style_declares_hidden("display:block!important"));
+        assert!(!dom::style_declares_hidden("visibility:visible!important"));
+        assert!(!dom::style_declares_hidden(""));
+        assert!(!dom::style_declares_hidden("aria-hidden: true"));
     }
 }

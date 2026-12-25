@@ -339,6 +339,65 @@ fn image_media_type_acceptance_extension_precedence_and_redirects() {
 }
 
 #[test]
+fn page_text_matching_placeholder_token_is_not_rewritten() {
+    let pixel = b"\x89PNG\r\n\x1a\nplaceholder-collision-pixel".to_vec();
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/page" => Response::html(article_with_images(
+            r#"<p>Literal token: grubbyhandsassetplaceholder0x end.</p><img src="/img/pixel.png" alt="pixel">"#,
+        )),
+        "/img/pixel.png" => Response::new(200)
+            .with_header("Content-Type", "image/png")
+            .with_body(pixel.clone()),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("image-placeholder-text");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/page"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "complete", "{entry}");
+    let bundle = dest.join(entry["bundle"].as_str().unwrap());
+    let metadata = read_json(&bundle.join("metadata.json"));
+    let assets = metadata["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 1, "{assets:#?}");
+    let rel = assets[0]["path"].as_str().unwrap();
+    let parsed = parse_index_md(&fs::read_to_string(bundle.join("index.md")).unwrap());
+    assert!(
+        parsed
+            .body
+            .contains("Literal token: grubbyhandsassetplaceholder0x end."),
+        "page text was rewritten:\n{}",
+        parsed.body
+    );
+    assert_eq!(
+        parsed.body.matches(rel).count(),
+        1,
+        "the image must be referenced once, not by page text:\n{}",
+        parsed.body
+    );
+}
+
+#[test]
 fn data_uri_srcset_candidate_is_saved_and_recorded() {
     let png_data = b"\x89PNG\r\n\x1a\ndata-srcset-png".to_vec();
     let png_uri = format!("data:image/png;base64,{}", b64(&png_data));
@@ -395,6 +454,55 @@ fn data_uri_srcset_candidate_is_saved_and_recorded() {
     assert!(parsed.body.contains(rel), "{}", parsed.body);
     assert!(!parsed.body.contains(&png_uri), "data payload leaked");
     assert!(metadata["warnings"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn unpadded_base64_data_uri_is_decoded() {
+    let data = b"unpadded-base64-data-image".to_vec();
+    let encoded = b64(&data);
+    assert!(encoded.ends_with('='), "fixture must need padding");
+    let uri = format!("data:image/png;base64,{}", encoded.trim_end_matches('='));
+    let html = article_with_images(&format!(r#"<img src="{uri}" alt="unpadded">"#));
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/page" => Response::html(html.clone()),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("images-unpadded-data");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/page"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "complete", "{entry}");
+    assert_eq!(entry["warnings"], 0, "{entry}");
+    let bundle = dest.join(entry["bundle"].as_str().unwrap());
+    let metadata = read_json(&bundle.join("metadata.json"));
+    let assets = metadata["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 1, "{assets:#?}");
+    assert_eq!(assets[0]["media_type"], "image/png");
+    assert_eq!(assets[0]["bytes"], data.len() as u64);
+    assert_eq!(assets[0]["sha256"], sha256_hex(&data));
+    let saved = fs::read(bundle.join(assets[0]["path"].as_str().unwrap())).unwrap();
+    assert_eq!(saved, data);
 }
 
 #[test]

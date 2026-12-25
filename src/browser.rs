@@ -240,6 +240,16 @@ fn select_final_navigation_response<'a>(
         .find(|response| urls_match_ignoring_fragment(&response.url, page_url))
 }
 
+/// Resolve the response for the current document. History API URL changes
+/// (pushState/replaceState) do not create a new response, so fall back to the latest
+/// committed main-frame navigation response when the current URL no longer matches it.
+fn select_current_document_response<'a>(
+    responses: &'a [NavigationResponse],
+    page_url: &str,
+) -> Option<&'a NavigationResponse> {
+    select_final_navigation_response(responses, page_url).or_else(|| responses.last())
+}
+
 async fn capture_in_context(
     context: &BrowserContext,
     url: &Url,
@@ -331,11 +341,14 @@ async fn capture_in_context(
 
     let page_url = page.url();
     let responses = lock_navigation_responses(&tracked_responses).clone();
-    let final_response = select_final_navigation_response(&responses, &page_url);
-    let final_url = final_response
-        .map(|response| response.url.clone())
-        .filter(|response_url| !response_url.is_empty())
-        .unwrap_or(page_url);
+    let final_response = select_current_document_response(&responses, &page_url);
+    let final_url = if page_url.is_empty() {
+        final_response
+            .map(|response| response.url.clone())
+            .unwrap_or_default()
+    } else {
+        page_url
+    };
     let http_status = final_response.map(|response| response.status);
     let content_type = final_response.and_then(|response| response.content_type.clone());
     Ok(BrowserCaptureData {
@@ -488,6 +501,19 @@ mod tests {
         );
         // Non-response navigations (for example about:blank) have no matching response.
         assert!(select_final_navigation_response(&responses, "about:blank").is_none());
+        // History API URL changes keep the latest committed document response.
+        let pushstate_responses = vec![NavigationResponse {
+            url: "https://example.com/app".to_string(),
+            status: 200,
+            content_type: Some("text/html".to_string()),
+        }];
+        let selected = select_current_document_response(
+            &pushstate_responses,
+            "https://example.com/dashboard/overview",
+        )
+        .unwrap();
+        assert_eq!(selected.status, 200);
+        assert_eq!(selected.url, "https://example.com/app");
         assert!(urls_match_ignoring_fragment(
             "http://127.0.0.1/a#one",
             "http://127.0.0.1/a#two"

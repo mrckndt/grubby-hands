@@ -51,7 +51,9 @@ fn readable_text_outside_ignored(node: &Handle, out: &mut String) {
         match &current.data {
             NodeData::Text { contents } => out.push_str(&contents.borrow()),
             NodeData::Element { .. } => {
-                if element_name(&current).is_some_and(|tag| is_ignored_text_tag(&tag)) {
+                if element_name(&current).is_some_and(|tag| is_ignored_text_tag(&tag))
+                    || dom::is_hidden_element(&current)
+                {
                     continue;
                 }
                 let children = current.children.borrow();
@@ -109,6 +111,9 @@ fn subtree_is_empty_mount(node: &Handle) -> bool {
             NodeData::Element { .. } => {
                 if let Some(tag) = element_name(&current) {
                     if matches!(tag.as_str(), "script" | "style" | "template" | "noscript") {
+                        continue;
+                    }
+                    if dom::is_hidden_element(&current) {
                         continue;
                     }
                     if matches!(
@@ -187,25 +192,40 @@ fn has_empty_mount(root: &Handle) -> bool {
     false
 }
 
-fn script_stats(root: &Handle) -> (usize, usize, usize) {
+fn script_stats(root: &Handle) -> (usize, usize) {
     let mut script_count = 0usize;
     let mut inline_bytes = 0usize;
-    let mut visible_elements = 0usize;
     for element in descendants(root) {
-        let Some(tag) = element_name(&element) else {
-            continue;
-        };
-        match tag.as_str() {
-            "script" => {
-                script_count += 1;
-                inline_bytes += text_collect(&element).len();
-            }
-            "style" | "template" | "noscript" => {}
-            "html" | "head" | "body" => {}
-            _ => visible_elements += 1,
+        if element_name(&element).is_some_and(|tag| tag == "script") {
+            script_count += 1;
+            inline_bytes += text_collect(&element).len();
         }
     }
-    (script_count, inline_bytes, visible_elements)
+    (script_count, inline_bytes)
+}
+
+fn visible_element_count(body: &Handle) -> usize {
+    let mut count = 0usize;
+    let mut stack: Vec<Handle> = body.children.borrow().iter().rev().cloned().collect();
+    while let Some(node) = stack.pop() {
+        if matches!(node.data, NodeData::Element { .. }) {
+            let Some(tag) = element_name(&node) else {
+                continue;
+            };
+            if is_ignored_text_tag(&tag)
+                || matches!(tag.as_str(), "html" | "head" | "body")
+                || dom::is_hidden_element(&node)
+            {
+                continue;
+            }
+            count += 1;
+        }
+        let children = node.children.borrow();
+        for child in children.iter().rev() {
+            stack.push(child.clone());
+        }
+    }
+    count
 }
 
 /// Detect whether an HTML document looks like a JavaScript shell.
@@ -223,7 +243,8 @@ pub(crate) fn detect_js_shell(html: &str) -> bool {
     if non_ws_chars(&readable) >= LOW_READABLE_CHARS {
         return false;
     }
-    let (script_count, inline_bytes, visible_elements) = script_stats(&body);
+    let (script_count, inline_bytes) = script_stats(&dom.document);
+    let visible_elements = visible_element_count(&body);
     let script_heavy = script_count >= 2
         || inline_bytes >= SCRIPT_HEAVY_BYTES
         || (script_count >= 1 && visible_elements == 0);
@@ -592,6 +613,21 @@ mod tests {
         let long = "word ".repeat(200);
         assert!(!detect_js_shell(&format!(
             r#"<html><body><div id="root"></div><p>{long}</p></body></html>"#
+        )));
+        // Script-heavy markup in <head> still counts as a shell marker.
+        assert!(detect_js_shell(
+            r#"<html><head><script>window.a=1;</script><script>window.b=2;</script></head><body></body></html>"#
+        ));
+        assert!(detect_js_shell(
+            r#"<html><head><script src="/bundle.js"></script></head><body></body></html>"#
+        ));
+        // Hidden body text is not readable and must not suppress shell detection.
+        let hidden_text = "hidden boilerplate text ".repeat(30);
+        assert!(detect_js_shell(&format!(
+            r#"<html><body><div id="root"></div><script src="/app.js"></script><div hidden>{hidden_text}</div></body></html>"#
+        )));
+        assert!(detect_js_shell(&format!(
+            r#"<html><body><div id="root"></div><script src="/app.js"></script><div style="display:none">{hidden_text}</div></body></html>"#
         )));
     }
 

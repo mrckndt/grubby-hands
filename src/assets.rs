@@ -54,12 +54,44 @@ struct SelectedSource {
     resolved: String,
 }
 
-/// Placeholder prefix embedded in Markdown image destinations before rewriting.
+/// Base prefix for internal placeholders embedded in Markdown image destinations
+/// before rewriting. Random bytes are appended per image pipeline run so page text
+/// cannot accidentally match the token.
 const PLACEHOLDER_TOKEN: &str = "grubbyhandsassetplaceholder";
 
-fn placeholder_token(index: usize) -> String {
-    // The trailing non-digit terminator prevents token 1 from matching inside token 10.
-    format!("{PLACEHOLDER_TOKEN}{index}x")
+#[derive(Debug, Clone)]
+struct PlaceholderScheme {
+    prefix: String,
+}
+
+impl PlaceholderScheme {
+    fn random() -> Self {
+        Self {
+            prefix: format!("{PLACEHOLDER_TOKEN}{}-", naming::nonce16()),
+        }
+    }
+
+    fn token(&self, index: usize) -> String {
+        // The trailing non-digit terminator prevents token 1 from matching inside token 10.
+        format!("{}{index}x", self.prefix)
+    }
+
+    fn parse_at(&self, markdown: &str, start: usize) -> Option<(usize, usize, usize)> {
+        if !markdown[start..].starts_with(&self.prefix) {
+            return None;
+        }
+        let bytes = markdown.as_bytes();
+        let digits_start = start + self.prefix.len();
+        let mut end = digits_start;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end == digits_start || end >= bytes.len() || bytes[end] != b'x' {
+            return None;
+        }
+        let index = markdown[digits_start..end].parse::<usize>().ok()?;
+        Some((digits_start, end, index))
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -261,7 +293,11 @@ fn unwrap_picture_for_img(img: &Handle) {
     img.parent.set(Some(Rc::downgrade(&grand)));
 }
 
-fn normalize_content_images(cleaned_html: &str, base_url: &Url) -> (String, Vec<SelectedSource>) {
+fn normalize_content_images(
+    cleaned_html: &str,
+    base_url: &Url,
+    placeholders: &PlaceholderScheme,
+) -> (String, Vec<SelectedSource>) {
     let dom = dom::parse_fragment_html(cleaned_html);
     let body = dom::body_handle(&dom);
     let images: Vec<Handle> = descendants(&body)
@@ -278,7 +314,7 @@ fn normalize_content_images(cleaned_html: &str, base_url: &Url) -> (String, Vec<
         let resolved = resolve_reference(&raw, base_url);
         let index = sources.len();
         sources.push(SelectedSource { resolved });
-        set_attr(&img, "src", &placeholder_token(index));
+        set_attr(&img, "src", &placeholders.token(index));
         remove_attr(&img, "srcset");
         remove_attr(&img, "data-srcset");
         remove_attr(&img, "data-src");
@@ -289,26 +325,24 @@ fn normalize_content_images(cleaned_html: &str, base_url: &Url) -> (String, Vec<
     (serialize_children(&body), sources)
 }
 
-fn scan_surviving_placeholders(markdown_body: &str, source_count: usize) -> Vec<usize> {
+fn scan_surviving_placeholders(
+    markdown_body: &str,
+    placeholders: &PlaceholderScheme,
+    source_count: usize,
+) -> Vec<usize> {
     let mut seen = HashSet::new();
     let mut order = Vec::new();
     let mut search_from = 0usize;
-    while let Some(rel) = markdown_body[search_from..].find(PLACEHOLDER_TOKEN) {
+    while let Some(rel) = markdown_body[search_from..].find(&placeholders.prefix) {
         let start = search_from + rel;
-        let digits_start = start + PLACEHOLDER_TOKEN.len();
-        let bytes = markdown_body.as_bytes();
-        let mut end = digits_start;
-        while end < bytes.len() && bytes[end].is_ascii_digit() {
-            end += 1;
+        if let Some((_, end, index)) = placeholders.parse_at(markdown_body, start) {
+            if index < source_count && seen.insert(index) {
+                order.push(index);
+            }
+            search_from = end + 1;
+        } else {
+            search_from = start + placeholders.prefix.len();
         }
-        if end > digits_start
-            && let Ok(index) = markdown_body[digits_start..end].parse::<usize>()
-            && index < source_count
-            && seen.insert(index)
-        {
-            order.push(index);
-        }
-        search_from = end.max(start + PLACEHOLDER_TOKEN.len());
     }
     order
 }
@@ -351,15 +385,33 @@ fn decode_data_uri_payload(uri: &str) -> DataUriDecode {
         if cleaned.len() > MAX_IMAGE_BYTES.saturating_mul(2) {
             return DataUriDecode::TooLarge;
         }
-        match base64::engine::general_purpose::STANDARD.decode(cleaned.as_bytes()) {
-            Ok(bytes) => {
+        // Accept unpadded base64 as web data URIs do, while keeping strict alphabet
+        // and padding validation for malformed input.
+        let decoded = if cleaned.contains('=') {
+            base64::engine::general_purpose::STANDARD
+                .decode(cleaned.as_bytes())
+                .ok()
+        } else {
+            let remainder = cleaned.len() % 4;
+            if remainder == 1 {
+                None
+            } else {
+                let mut padded = cleaned.into_bytes();
+                padded.extend(std::iter::repeat_n(b'=', (4 - remainder) % 4));
+                base64::engine::general_purpose::STANDARD
+                    .decode(&padded)
+                    .ok()
+            }
+        };
+        match decoded {
+            Some(bytes) => {
                 if bytes.len() > MAX_IMAGE_BYTES {
                     DataUriDecode::TooLarge
                 } else {
                     DataUriDecode::Bytes(bytes)
                 }
             }
-            Err(_) => DataUriDecode::Invalid("data URI contains invalid base64".to_string()),
+            None => DataUriDecode::Invalid("data URI contains invalid base64".to_string()),
         }
     } else {
         let bytes: Vec<u8> = percent_decode_str(payload).collect();
@@ -577,30 +629,29 @@ pub(crate) fn assign_asset_filenames(items: &[(String, String, String)]) -> Vec<
     names
 }
 
-fn rewrite_placeholders(markdown: &str, replacements: &[Option<String>]) -> String {
+fn rewrite_placeholders(
+    markdown: &str,
+    placeholders: &PlaceholderScheme,
+    replacements: &[Option<String>],
+) -> String {
     let mut out = String::with_capacity(markdown.len());
-    let bytes = markdown.as_bytes();
     let mut cursor = 0usize;
-    while let Some(rel) = markdown[cursor..].find(PLACEHOLDER_TOKEN) {
+    while let Some(rel) = markdown[cursor..].find(&placeholders.prefix) {
         let start = cursor + rel;
-        let digits_start = start + PLACEHOLDER_TOKEN.len();
-        let mut end = digits_start;
-        while end < bytes.len() && bytes[end].is_ascii_digit() {
-            end += 1;
+        if let Some((digits_start, end, index)) = placeholders.parse_at(markdown, start) {
+            if let Some(Some(replacement)) = replacements.get(index) {
+                out.push_str(&markdown[cursor..start]);
+                out.push_str(replacement);
+                cursor = end + 1;
+            } else {
+                out.push_str(&markdown[cursor..digits_start]);
+                cursor = digits_start;
+            }
+        } else {
+            let after_prefix = start + placeholders.prefix.len();
+            out.push_str(&markdown[cursor..after_prefix]);
+            cursor = after_prefix;
         }
-        if end > digits_start
-            && end < bytes.len()
-            && bytes[end] == b'x'
-            && let Ok(index) = markdown[digits_start..end].parse::<usize>()
-            && let Some(Some(replacement)) = replacements.get(index)
-        {
-            out.push_str(&markdown[cursor..start]);
-            out.push_str(replacement);
-            cursor = end + 1;
-            continue;
-        }
-        out.push_str(&markdown[cursor..digits_start]);
-        cursor = digits_start;
     }
     out.push_str(&markdown[cursor..]);
     out
@@ -614,9 +665,11 @@ pub(crate) async fn process_images(
     http: &HttpClient,
     scheduler: &std::sync::Arc<Scheduler>,
 ) -> ImageResolution {
-    let (normalized_html, sources) = normalize_content_images(cleaned_html, base_url);
+    let placeholders = PlaceholderScheme::random();
+    let (normalized_html, sources) =
+        normalize_content_images(cleaned_html, base_url, &placeholders);
     let preliminary = markdown::html_to_markdown(&normalized_html);
-    let surviving = scan_surviving_placeholders(&preliminary, sources.len());
+    let surviving = scan_surviving_placeholders(&preliminary, &placeholders, sources.len());
 
     // Deduplicate surviving sources in first-appearance order before resolving.
     let mut unique_sources: Vec<String> = Vec::new();
@@ -746,7 +799,7 @@ pub(crate) async fn process_images(
         };
         replacements[placeholder_idx] = Some(replacement);
     }
-    let markdown_body = rewrite_placeholders(&preliminary, &replacements);
+    let markdown_body = rewrite_placeholders(&preliminary, &placeholders, &replacements);
 
     ImageResolution {
         markdown: markdown_body,
@@ -873,6 +926,9 @@ mod tests {
 
     #[test]
     fn lazy_and_picture_source_selection() {
+        let placeholders = PlaceholderScheme {
+            prefix: PLACEHOLDER_TOKEN.to_string(),
+        };
         let html = r#"
             <img src="/fallback.png" data-src="/lazy.png" alt="lazy">
             <img srcset="/small.png 300w, /big.png 900w" src="/fallback.png" alt="srcset">
@@ -889,7 +945,7 @@ mod tests {
             <img alt="no source">
         "#;
         let base = Url::parse("https://example.com/dir/page").unwrap();
-        let (normalized, sources) = normalize_content_images(html, &base);
+        let (normalized, sources) = normalize_content_images(html, &base, &placeholders);
         let resolved: Vec<&str> = sources.iter().map(|s| s.resolved.as_str()).collect();
         assert_eq!(
             resolved,
@@ -909,7 +965,7 @@ mod tests {
         // Markdown conversion preserves placeholders exactly once.
         let md = markdown::html_to_markdown(&normalized);
         assert_eq!(
-            scan_surviving_placeholders(&md, sources.len()),
+            scan_surviving_placeholders(&md, &placeholders, sources.len()),
             vec![0, 1, 2, 3, 4],
             "{md}"
         );
@@ -919,9 +975,12 @@ mod tests {
     #[test]
     fn non_ascii_image_sources_and_data_prefix_checks_are_char_boundary_safe() {
         let base = Url::parse("https://example.com/dir/page").unwrap();
+        let placeholders = PlaceholderScheme {
+            prefix: PLACEHOLDER_TOKEN.to_string(),
+        };
         for src in ["图片.png", "ééé.png", "日本", "数据:图.png"] {
             let html = format!(r#"<p>Text</p><img src="{src}" alt="x">"#);
-            let (normalized, sources) = normalize_content_images(&html, &base);
+            let (normalized, sources) = normalize_content_images(&html, &base, &placeholders);
             assert_eq!(sources.len(), 1, "src {src}");
             assert!(
                 normalized.contains("grubbyhandsassetplaceholder0"),
@@ -942,6 +1001,9 @@ mod tests {
 
     #[test]
     fn placeholder_rewrite_is_single_pass_and_exact() {
+        let placeholders = PlaceholderScheme {
+            prefix: PLACEHOLDER_TOKEN.to_string(),
+        };
         let replacements = vec![
             Some("assets/one.png".to_string()),
             Some("assets/grubbyhandsassetplaceholder0x.png".to_string()),
@@ -950,12 +1012,20 @@ mod tests {
         let markdown = "A grubbyhandsassetplaceholder0x B grubbyhandsassetplaceholder1x \
             C grubbyhandsassetplaceholder2x D grubbyhandsassetplaceholder10x \
             E grubbyhandsassetplaceholder1y F grubbyhandsassetplaceholder0";
-        let rewritten = rewrite_placeholders(markdown, &replacements);
+        let rewritten = rewrite_placeholders(markdown, &placeholders, &replacements);
         assert_eq!(
             rewritten,
             "A assets/one.png B assets/grubbyhandsassetplaceholder0x.png \
              C grubbyhandsassetplaceholder2x D grubbyhandsassetplaceholder10x \
              E grubbyhandsassetplaceholder1y F grubbyhandsassetplaceholder0"
+        );
+        assert_eq!(
+            scan_surviving_placeholders(
+                "A grubbyhandsassetplaceholder0 B grubbyhandsassetplaceholder1x C grubbyhandsassetplaceholder2y",
+                &placeholders,
+                2
+            ),
+            vec![1]
         );
     }
 

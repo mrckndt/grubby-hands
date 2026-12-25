@@ -606,6 +606,12 @@ fn charset_server() -> Server {
                 .with_header("Content-Type", "text/html")
                 .with_body(body)
         }
+        "/metacomment" => {
+            let html = "<!DOCTYPE html><html><head><!-- <meta charset=\"windows-1252\"> --><meta charset=\"utf-8\"><title>Comment Meta</title></head><body><article><h1>Comment Meta</h1><p>Café 日本語 résumé naïve déjà vu. This paragraph is long enough for readability extraction with plenty of technical words and details.</p></article></body></html>";
+            Response::new(200)
+                .with_header("Content-Type", "text/html")
+                .with_body(html.as_bytes().to_vec())
+        }
         _ => Response::new(404).without_content_type(),
     })
 }
@@ -620,6 +626,7 @@ fn charset_decoding_precedence_keeps_raw_html_byte_exact() {
         ("/utf16bom", vec!["Hello 世界"]),
         ("/conflict", vec!["Café", "résumé"]),
         ("/nocharset", vec!["naïve", "café", "résumé"]),
+        ("/metacomment", vec!["Café", "日本語", "résumé"]),
     ];
     for (index, (path, expected)) in cases.iter().enumerate() {
         let dest = dir.join(&format!("dest-{index}"));
@@ -1124,6 +1131,91 @@ fn redirects_media_types_and_final_status_failures_are_classified() {
         assert_eq!(entry["bundle"], serde_json::Value::Null);
         assert_eq!(entry["retained"], false);
     }
+}
+
+#[test]
+fn redirect_failures_do_not_echo_raw_locations() {
+    let page_html = format!(
+        "<!DOCTYPE html><html><head><title>Image Redirect</title></head><body><article><h1>Image Redirect</h1><p>{}</p><img src=\"/img/redirect\" alt=\"redirected image\"></article></body></html>",
+        "This article paragraph has enough readable technical prose to keep the article as the main content during extraction. ".repeat(4)
+    );
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/cred" => Response::redirect(302, "http://user:secret@exa mple.invalid/"),
+        "/data" => Response::redirect(302, "data:text/plain;base64,SECRETPAYLOAD123"),
+        "/img-page" => Response::html(page_html.clone()),
+        "/img/redirect" => Response::redirect(302, "data:image/png;base64,IMGDATALEAK456"),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("redirect-message-redaction");
+
+    for path in ["/cred", "/data"] {
+        let dest = dir.join(path.trim_start_matches('/'));
+        let run = run_cli(
+            &[
+                "--dir",
+                dest.to_str().unwrap(),
+                "--json",
+                "--delay",
+                "0",
+                "--retries",
+                "0",
+                "--no-render",
+                &server.url(path),
+            ],
+            dir.path(),
+        );
+        assert_eq!(
+            run.code(),
+            1,
+            "path {path}\nstdout:\n{}\nstderr:\n{}",
+            run.stdout,
+            run.stderr
+        );
+        let report = run.json();
+        assert_eq!(
+            report["entries"][0]["error"]["code"], "non_http_url",
+            "path {path}: {report}"
+        );
+        for forbidden in ["user:secret", "SECRETPAYLOAD123", "exa mple.invalid"] {
+            assert!(
+                !run.stdout.contains(forbidden),
+                "path {path}: raw location leaked {forbidden:?}: {}",
+                run.stdout
+            );
+        }
+    }
+
+    let dest = dir.join("image");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/img-page"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        1,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "partial", "{entry}");
+    assert_eq!(entry["warnings"], 1, "{entry}");
+    let bundle = dest.join(entry["bundle"].as_str().unwrap());
+    let metadata_text = fs::read_to_string(bundle.join("metadata.json")).unwrap();
+    let index_text = fs::read_to_string(bundle.join("index.md")).unwrap();
+    assert!(!metadata_text.contains("IMGDATALEAK456"), "{metadata_text}");
+    assert!(!index_text.contains("IMGDATALEAK456"), "{index_text}");
 }
 
 #[test]

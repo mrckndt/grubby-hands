@@ -90,6 +90,43 @@ pub(crate) fn remove_attr(node: &Handle, name: &str) {
     }
 }
 
+fn strip_css_priority(value: &str) -> &str {
+    let trimmed = value.trim();
+    if let Some(bang) = trimmed.rfind('!')
+        && trimmed[bang + 1..].trim().eq_ignore_ascii_case("important")
+    {
+        return trimmed[..bang].trim_end();
+    }
+    trimmed
+}
+
+/// Whether an inline `style` attribute declares `display: none` or `visibility: hidden`.
+pub(crate) fn style_declares_hidden(style: &str) -> bool {
+    for declaration in style.split(';') {
+        let Some((prop, value)) = declaration.split_once(':') else {
+            continue;
+        };
+        let prop = prop.trim().to_ascii_lowercase();
+        let value = strip_css_priority(value).to_ascii_lowercase();
+        let first_token = value.split_whitespace().next().unwrap_or("");
+        if prop == "display" && first_token == "none" {
+            return true;
+        }
+        if prop == "visibility" && first_token == "hidden" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether an element is hidden by the `hidden` attribute or inline CSS.
+pub(crate) fn is_hidden_element(node: &Handle) -> bool {
+    get_attr(node, "hidden").is_some()
+        || get_attr(node, "style")
+            .as_deref()
+            .is_some_and(style_declares_hidden)
+}
+
 /// Parent handle of a node, if any.
 pub(crate) fn parent_of(node: &Handle) -> Option<Handle> {
     let weak = node.parent.take();

@@ -412,6 +412,61 @@ fn render_disabled_shell_policy_is_explicit() {
     assert_eq!(server.count("/should-not-fetch.png"), 0);
 }
 
+#[test]
+fn shell_detection_uses_head_scripts_and_ignores_hidden_body_text() {
+    let head_shell = "<!DOCTYPE html><html><head><title>Head Shell</title>\
+        <script>window.a = 1;</script><script>window.b = 2;</script></head><body></body></html>";
+    let hidden_text = "hidden boilerplate text ".repeat(30);
+    let hidden_shell = format!(
+        "<!DOCTYPE html><html><head><title>Hidden Shell</title></head><body>\
+         <div id=\"root\"></div><script src=\"/app.js\"></script>\
+         <div hidden>{hidden_text}</div></body></html>"
+    );
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/head-shell" => Response::html(head_shell),
+        "/hidden-shell" => Response::html(hidden_shell.clone()),
+        "/app.js" => Response::new(200)
+            .with_header("Content-Type", "application/javascript")
+            .with_body(b"console.log('never fetched')".to_vec()),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("shell-detection-edge");
+
+    for path in ["/head-shell", "/hidden-shell"] {
+        let dest = dir.join(path.trim_start_matches('/'));
+        let run = run_cli(
+            &[
+                "--dir",
+                dest.to_str().unwrap(),
+                "--json",
+                "--no-render",
+                "--delay",
+                "0",
+                "--retries",
+                "0",
+                &server.url(path),
+            ],
+            dir.path(),
+        );
+        assert_eq!(
+            run.code(),
+            1,
+            "path {path}\nstdout:\n{}\nstderr:\n{}",
+            run.stdout,
+            run.stderr
+        );
+        let report = run.json();
+        let entry = &report["entries"][0];
+        assert_eq!(entry["status"], "failed", "path {path}: {entry}");
+        assert_eq!(
+            entry["error"]["code"], "render_required",
+            "path {path}: {entry}"
+        );
+        assert_eq!(entry["bundle"], serde_json::Value::Null, "path {path}");
+    }
+    assert_eq!(server.count("/app.js"), 0);
+}
+
 #[cfg(not(feature = "browser"))]
 #[test]
 fn http_only_build_auto_behaves_as_http_only_and_rejects_render() {
@@ -1178,6 +1233,68 @@ fn main_extraction_preserves_row_header_tables_and_headers() {
 }
 
 #[test]
+fn main_extraction_preserves_all_td_tables_as_gfm_tables() {
+    let html = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Plain Table</title></head><body>
+      <main><article>
+        <h1>Plain Table</h1>
+        <p>This synthetic technical article has enough readable prose to keep the article as the main content block and contains a table whose cells are all ordinary data cells.</p>
+        <table>
+          <tbody>
+            <tr><td>Row A</td><td>No</td></tr>
+            <tr><td>Row B</td><td>Yes</td></tr>
+          </tbody>
+        </table>
+        <p>This trailing paragraph provides additional technical prose so the article remains substantial after extraction.</p>
+      </article></main>
+    </body></html>"#;
+    let server = Server::new(move |_| Response::html(html));
+    let dir = TestDir::new("all-td-table");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/plain-table"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let (_, _, parsed) = read_bundle_index(&dest, &report);
+    let table_rows: Vec<&str> = parsed
+        .body
+        .lines()
+        .filter(|line| line.trim_start().starts_with('|'))
+        .collect();
+    assert!(
+        table_rows.iter().any(|line| line.contains("---")),
+        "expected a GFM delimiter row:\n{}",
+        parsed.body
+    );
+    for (label, value) in [("Row A", "No"), ("Row B", "Yes")] {
+        assert!(
+            table_rows
+                .iter()
+                .any(|line| line.contains(label) && line.contains(value)),
+            "missing table row {label}={value}: {table_rows:?}\n{}",
+            parsed.body
+        );
+    }
+}
+
+#[test]
 fn main_extraction_keeps_cards_with_overflow_hidden_utility_class() {
     let long_paragraph = "This synthetic article paragraph contains enough detailed technical prose and multiple sentences so that strict readability cleaning accepts the article without falling back to a relaxed pass while still preserving the meaningful cards below. ".repeat(3);
     let html = format!(
@@ -1242,6 +1359,64 @@ fn main_extraction_keeps_cards_with_overflow_hidden_utility_class() {
 }
 
 #[test]
+fn main_extraction_handles_marker_substrings_and_semantic_comments_class() {
+    let long_paragraph = "This synthetic technical article contains enough explanatory prose and multiple sentences so that Readability keeps the article as the main content block. ".repeat(4);
+    let html = format!(
+        r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Class Markers</title></head><body>
+        <main><article>
+          <h1>Class Markers</h1>
+          <p>{long_paragraph}</p>
+          <div class="unrelated">
+            <h2>Important unrelated section</h2>
+            <p>Important content inside a class named unrelated must stay in the extracted article body.</p>
+          </div>
+        </article></main>
+        <section class="comments">
+          <h2>Reader comments</h2>
+          <p>Reader comment prose must not be included in the extracted documentation body.</p>
+        </section>
+        </body></html>"#
+    );
+    let server = Server::new(move |_| Response::html(html.clone()));
+    let dir = TestDir::new("class-marker-boundaries");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/classes"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let (_, metadata, parsed) = read_bundle_index(&dest, &report);
+    assert_eq!(metadata["extraction"]["mode"], "main", "{metadata}");
+    assert!(
+        parsed.body.contains("Important unrelated section"),
+        "unrelated-class content was dropped:\n{}",
+        parsed.body
+    );
+    assert!(
+        !parsed.body.contains("Reader comments"),
+        "comments section leaked into body:\n{}",
+        parsed.body
+    );
+}
+
+#[test]
 fn rendered_code_var_placeholders_keep_angle_brackets() {
     let html = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Var Code</title></head><body>
       <main><article>
@@ -1288,6 +1463,60 @@ fn rendered_code_var_placeholders_keep_angle_brackets() {
             .body
             .contains("$ sbx template rm <REPOSITORY>@sha256:<DIGEST>"),
         "missing restored repository/digest brackets:\n{}",
+        parsed.body
+    );
+}
+
+#[test]
+fn code_variables_keep_text_without_invented_angle_brackets() {
+    let html = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Code Variables</title></head><body>
+      <article>
+        <h1>Code Variables</h1>
+        <p>This page has enough readable prose to be captured as technical documentation with a code variable example.</p>
+        <pre><code class="language-rust">let <var>x</var> = 1;
+println!("{}", <var>value</var>);</code></pre>
+      </article>
+    </body></html>"#;
+    let server = Server::new(move |_| Response::html(html));
+    let dir = TestDir::new("code-var-text");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--full",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/var-text"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let (_, _, parsed) = read_bundle_index(&dest, &report);
+    assert!(
+        parsed.body.contains("let x = 1;"),
+        "ordinary <var> text must stay unchanged:\n{}",
+        parsed.body
+    );
+    assert!(
+        parsed.body.contains("println!(\"{}\", value);"),
+        "ordinary <var> text must stay unchanged:\n{}",
+        parsed.body
+    );
+    assert!(
+        !parsed.body.contains("<x>") && !parsed.body.contains("<value>"),
+        "invented angle brackets leaked into code:\n{}",
         parsed.body
     );
 }

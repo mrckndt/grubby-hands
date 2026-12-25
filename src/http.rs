@@ -232,7 +232,7 @@ pub(crate) enum PageFetchError {
     RequestFailed(String),
     RetryAfterTooLong { status: u16 },
     TooManyRedirects,
-    NonHttpUrl(String),
+    NonHttpUrl,
     CredentialsInUrl,
     UnsupportedMediaType(String),
     BodyTooLarge,
@@ -260,13 +260,9 @@ impl PageFetchError {
                 EntryErrorCode::TooManyRedirects,
                 "redirect chain exceeded 10 hops",
             ),
-            Self::NonHttpUrl(detail) => EntryError::new(
+            Self::NonHttpUrl => EntryError::new(
                 EntryErrorCode::NonHttpUrl,
-                if detail.is_empty() {
-                    "redirect target is not an absolute HTTP(S) URL".to_string()
-                } else {
-                    format!("redirect target is not an absolute HTTP(S) URL: {detail}")
-                },
+                "redirect target is not an absolute HTTP(S) URL",
             ),
             Self::CredentialsInUrl => EntryError::new(
                 EntryErrorCode::CredentialsInUrl,
@@ -464,7 +460,7 @@ impl HttpClient {
                     drop(permit);
                     let Ok(joined) = current.join(&location) else {
                         return AttemptOutcome::Terminal {
-                            error: PageFetchError::NonHttpUrl(location),
+                            error: PageFetchError::NonHttpUrl,
                             final_url: None,
                         };
                     };
@@ -472,7 +468,7 @@ impl HttpClient {
                         Ok(url) => url,
                         Err(UrlReject::NotHttp) => {
                             return AttemptOutcome::Terminal {
-                                error: PageFetchError::NonHttpUrl(location),
+                                error: PageFetchError::NonHttpUrl,
                                 final_url: None,
                             };
                         }
@@ -646,14 +642,14 @@ impl HttpClient {
                     drop(permit);
                     let Ok(joined) = current.join(&location) else {
                         return ImageAttemptOutcome::Terminal(ImageFetchError::DownloadFailed(
-                            format!("image redirect target is not a valid URL: {location}"),
+                            "image redirect target is not a valid URL".to_string(),
                         ));
                     };
                     let validated = match naming::validate_http_url(joined) {
                         Ok(url) => url,
                         Err(UrlReject::NotHttp) => {
                             return ImageAttemptOutcome::Terminal(ImageFetchError::DownloadFailed(
-                                format!("image redirect target is not HTTP(S): {location}"),
+                                "image redirect target is not HTTP(S)".to_string(),
                             ));
                         }
                         Err(UrlReject::Credentials) => {
@@ -877,8 +873,28 @@ fn charset_from_meta(bytes: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(prefix);
     let lower = text.to_ascii_lowercase();
     let mut search_from = 0usize;
-    while let Some(rel) = lower[search_from..].find("<meta") {
-        let start = search_from + rel;
+    while search_from < lower.len() {
+        let next_comment = lower[search_from..]
+            .find("<!--")
+            .map(|rel| search_from + rel);
+        let next_meta = lower[search_from..]
+            .find("<meta")
+            .map(|rel| search_from + rel);
+        if let Some(comment_start) = next_comment
+            && next_meta.is_none_or(|meta_start| comment_start < meta_start)
+        {
+            let after_comment = comment_start + 4;
+            match lower[after_comment..].find("-->") {
+                Some(end) => {
+                    search_from = after_comment + end + 3;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        let Some(start) = next_meta else {
+            break;
+        };
         let after_name = start + 5;
         if after_name < lower.len() {
             let next = lower[after_name..].chars().next().unwrap_or(' ');
