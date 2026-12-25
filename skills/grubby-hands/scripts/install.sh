@@ -128,10 +128,7 @@ report_path() {
 
 attempt_release() {
   cur_base=${1%/}
-  if [ -n "$tag" ]; then
-    cur_tag="$tag"
-    cur_version="$version"
-  else
+  if [ -z "$tag" ]; then
     latest_url=$(fetch "$cur_base/releases/latest" --max-time 60 -o /dev/null -w '%{url_effective}') || return 1
     case "$latest_url" in
       */releases/tag/*) ;;
@@ -140,29 +137,27 @@ attempt_release() {
         return 1
         ;;
     esac
-    cur_tag=${latest_url##*/releases/tag/}
-    cur_tag=${cur_tag%%\?*}
-    cur_tag=${cur_tag%%#*}
-    [ -n "$cur_tag" ] || return 1
-    case "$cur_tag" in
+    tag=${latest_url##*/releases/tag/}
+    tag=${tag%%\?*}
+    tag=${tag%%#*}
+    [ -n "$tag" ] || return 1
+    case "$tag" in
       v*) ;;
-      *) cur_tag="v${cur_tag}" ;;
+      *) tag="v${tag}" ;;
     esac
-    cur_version=${cur_tag#v}
-    tag="$cur_tag"
-    version="$cur_version"
+    version=${tag#v}
   fi
 
-  asset="grubby-hands-${cur_version}-${target}.tar.gz"
+  asset="grubby-hands-${version}-${target}.tar.gz"
   work_dir="$tmp_dir/attempt"
   rm -rf "$work_dir"
   mkdir -p "$work_dir"
 
-  if ! fetch "$cur_base/releases/download/$cur_tag/$asset" --max-time 300 -o "$work_dir/$asset"; then
+  if ! fetch "$cur_base/releases/download/$tag/$asset" --max-time 300 -o "$work_dir/$asset"; then
     printf 'warning: release asset not available from %s\n' "$cur_base" >&2
     return 1
   fi
-  if ! fetch "$cur_base/releases/download/$cur_tag/SHA256SUMS" --max-time 60 -o "$work_dir/SHA256SUMS"; then
+  if ! fetch "$cur_base/releases/download/$tag/SHA256SUMS" --max-time 60 -o "$work_dir/SHA256SUMS"; then
     printf 'warning: SHA256SUMS not available from %s\n' "$cur_base" >&2
     return 1
   fi
