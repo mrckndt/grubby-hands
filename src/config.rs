@@ -6,21 +6,8 @@ use std::time::Duration;
 use crate::error::{ConfigError, ConfigErrorCode};
 use crate::naming;
 
-/// Default `--delay`: minimum completion-to-start spacing between page requests per host.
-pub(crate) const DEFAULT_DELAY: Duration = Duration::from_secs(1);
-/// Default `--concurrency`: global scheduler permits across hosts.
-pub(crate) const DEFAULT_CONCURRENCY: usize = 4;
-/// Default `--timeout`: HTTP request-attempt and browser navigation/load timeout.
-pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
-/// Default `--retries`: HTTP retries after the initial attempt.
-pub(crate) const DEFAULT_RETRIES: u32 = 2;
 /// Maximum accepted delay/timeout duration, well inside `Instant` and Tokio timer bounds.
 const MAX_CONFIG_DURATION: Duration = Duration::from_secs(365 * 24 * 60 * 60);
-
-/// The default user agent: `grubby-hands/<version>`.
-pub(crate) fn default_user_agent() -> String {
-    format!("grubby-hands/{}", env!("CARGO_PKG_VERSION"))
-}
 
 /// How the page may be fetched or rendered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -78,6 +65,19 @@ pub struct CaptureConfig {
 }
 
 impl CaptureConfig {
+    /// Default minimum completion-to-start spacing between page requests to one host
+    /// (`--delay`).
+    pub const DEFAULT_DELAY: Duration = Duration::from_secs(1);
+    /// Default global scheduler permit count across hosts (`--concurrency`).
+    pub const DEFAULT_CONCURRENCY: usize = 4;
+    /// Default HTTP request-attempt and browser navigation/load timeout (`--timeout`).
+    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+    /// Default HTTP retries after the initial attempt (`--retries`).
+    pub const DEFAULT_RETRIES: u32 = 2;
+    /// Default HTTP user agent, `grubby-hands/<version>` (`--user-agent`).
+    pub const DEFAULT_USER_AGENT: &'static str =
+        concat!("grubby-hands/", env!("CARGO_PKG_VERSION"));
+
     /// Creates a configuration with an explicit destination directory.
     ///
     /// The library never defaults the destination to the process working directory.
@@ -87,11 +87,11 @@ impl CaptureConfig {
             full: false,
             render_mode: RenderMode::Auto,
             browser: BrowserEngine::Chromium,
-            delay: DEFAULT_DELAY,
-            concurrency: DEFAULT_CONCURRENCY,
-            timeout: DEFAULT_TIMEOUT,
-            retries: DEFAULT_RETRIES,
-            user_agent: default_user_agent(),
+            delay: Self::DEFAULT_DELAY,
+            concurrency: Self::DEFAULT_CONCURRENCY,
+            timeout: Self::DEFAULT_TIMEOUT,
+            retries: Self::DEFAULT_RETRIES,
+            user_agent: Self::DEFAULT_USER_AGENT.to_string(),
         }
     }
 

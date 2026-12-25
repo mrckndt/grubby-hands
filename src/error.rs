@@ -296,20 +296,10 @@ pub enum CaptureError {
         code: RunErrorCode,
         /// Human-readable explanation.
         message: String,
-        /// Report with only finalized entries, when any URL outcome was recorded.
-        partial_report: Option<CaptureReport>,
+        /// The run's report: its real start time and destination, this error, and only
+        /// the per-URL outcomes finalized before the failure.
+        report: CaptureReport,
     },
-}
-
-impl CaptureError {
-    /// A run-level `internal_error` without a partial report.
-    pub(crate) fn internal(message: impl Into<String>) -> Self {
-        Self::Run {
-            code: RunErrorCode::InternalError,
-            message: message.into(),
-            partial_report: None,
-        }
-    }
 }
 
 impl fmt::Display for CaptureError {

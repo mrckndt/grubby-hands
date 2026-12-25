@@ -28,15 +28,58 @@ fn expect_config_error(result: Result<CaptureReport, CaptureError>) -> grubby_ha
 
 fn expect_run_error(
     result: Result<CaptureReport, CaptureError>,
-) -> (RunErrorCode, String, Option<CaptureReport>) {
+) -> (RunErrorCode, String, CaptureReport) {
     match result {
         Err(CaptureError::Run {
             code,
             message,
-            partial_report,
-        }) => (code, message, partial_report),
+            report,
+        }) => (code, message, report),
         other => panic!("expected CaptureError::Run, got {other:?}"),
     }
+}
+
+/// A run error's report is a real report shell: the run's own start time, the
+/// normalized destination, the run error, and only finalized entries.
+fn assert_run_error_report(
+    report: &CaptureReport,
+    code: RunErrorCode,
+    message: &str,
+    destination: &str,
+    called_at: &str,
+) {
+    assert_eq!(report.schema_version, 1);
+    assert_eq!(report.tool_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(report.destination, destination);
+    assert!(report.started_at.ends_with('Z') && report.started_at.len() == 20);
+    assert!(report.finished_at.ends_with('Z') && report.finished_at.len() == 20);
+    assert!(
+        called_at <= report.started_at.as_str() && report.started_at <= report.finished_at,
+        "called {called_at}, started {}, finished {}",
+        report.started_at,
+        report.finished_at
+    );
+    assert_eq!(
+        report.error,
+        Some(RunErrorInfo {
+            code,
+            message: message.to_string(),
+        })
+    );
+    assert!(report.entries.is_empty());
+}
+
+fn utc_now_second() -> String {
+    let now = time::OffsetDateTime::now_utc();
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second()
+    )
 }
 
 #[tokio::test]
@@ -260,7 +303,7 @@ async fn config_and_input_errors_are_typed_and_have_no_side_effects() {
 }
 
 #[tokio::test]
-async fn per_url_failures_are_entries_and_run_level_errors_carry_partial_reports() {
+async fn per_url_failures_are_entries_and_run_level_errors_carry_reports() {
     let server = Server::new(|req| match req.path.as_str() {
         "/good" => Response::html(article_html("Good", "")),
         "/missing" => Response::new(404).with_header("Content-Type", "text/html"),
@@ -288,24 +331,67 @@ async fn per_url_failures_are_entries_and_run_level_errors_carry_partial_reports
     assert_eq!(err.http_status, Some(404));
     assert!(!dest.join("grubby-hands-manifest.json").exists());
 
-    // destination_unusable -> Run error without entries.
+    // destination_unusable -> Run error whose report has no entries. The destination
+    // is lexically normalized in the report.
     let file_dest = dir.join("a-file");
     fs::write(&file_dest, b"file").unwrap();
-    let (code, message, partial) = expect_run_error(
-        grubby_hands::capture(std::slice::from_ref(&u_good), &quiet_config(&file_dest)).await,
+    let dotted = dest.join("..").join("a-file");
+    let called_at = utc_now_second();
+    let (code, message, report) = expect_run_error(
+        grubby_hands::capture(std::slice::from_ref(&u_good), &quiet_config(&dotted)).await,
     );
     assert_eq!(code, RunErrorCode::DestinationUnusable);
     assert!(!message.is_empty());
-    assert!(partial.is_none());
+    assert_run_error_report(
+        &report,
+        code,
+        &message,
+        file_dest.to_str().unwrap(),
+        &called_at,
+    );
 
-    // destination_lock_failed -> Run error without entries.
+    // destination_lock_failed -> Run error whose report has no entries, also through
+    // the blocking facade.
     let blocked = dir.join("blocked");
     fs::create_dir_all(blocked.join(".grubby-hands.lock")).unwrap();
-    let (code, _, partial) = expect_run_error(
+    let called_at = utc_now_second();
+    let (code, message, report) = expect_run_error(
         grubby_hands::capture(std::slice::from_ref(&u_good), &quiet_config(&blocked)).await,
     );
     assert_eq!(code, RunErrorCode::DestinationLockFailed);
-    assert!(partial.is_none());
+    assert_run_error_report(
+        &report,
+        code,
+        &message,
+        blocked.to_str().unwrap(),
+        &called_at,
+    );
+    let blocking_config = quiet_config(&blocked);
+    let (code, message, report) = tokio::task::spawn_blocking(move || {
+        expect_run_error(grubby_hands::capture_blocking(&[u_good], &blocking_config))
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, RunErrorCode::DestinationLockFailed);
+    assert_run_error_report(
+        &report,
+        code,
+        &message,
+        blocked.to_str().unwrap(),
+        &called_at,
+    );
+}
+
+#[test]
+fn public_defaults_match_new_config_and_cli() {
+    assert_eq!(CaptureConfig::DEFAULT_DELAY, Duration::from_secs(1));
+    assert_eq!(CaptureConfig::DEFAULT_CONCURRENCY, 4);
+    assert_eq!(CaptureConfig::DEFAULT_TIMEOUT, Duration::from_secs(30));
+    assert_eq!(CaptureConfig::DEFAULT_RETRIES, 2);
+    assert_eq!(
+        CaptureConfig::DEFAULT_USER_AGENT,
+        format!("grubby-hands/{}", env!("CARGO_PKG_VERSION"))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

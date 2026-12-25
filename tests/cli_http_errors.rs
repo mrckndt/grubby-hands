@@ -331,6 +331,42 @@ fn destination_unusable_and_lock_failed_are_run_level_errors() {
     let report = run.json();
     assert_eq!(report["error"]["code"], "destination_unusable");
     assert_eq!(report["entries"], serde_json::json!([]));
+    // The run-error report keeps the full Capture Report shape.
+    let mut keys: Vec<&str> = report
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "destination",
+            "entries",
+            "error",
+            "finished_at",
+            "schema_version",
+            "started_at",
+            "tool_version"
+        ]
+    );
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["tool_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(report["destination"], file_dest.to_str().unwrap());
+    assert!(
+        report["error"]["message"]
+            .as_str()
+            .is_some_and(|m| !m.is_empty())
+    );
+    for field in ["started_at", "finished_at"] {
+        let stamp = report[field].as_str().unwrap();
+        assert!(
+            stamp.ends_with('Z') && stamp.len() == 20,
+            "{field}: {stamp}"
+        );
+    }
+    assert!(report["started_at"].as_str() <= report["finished_at"].as_str());
     assert_eq!(fs::read(&file_dest).unwrap(), b"keep me");
     assert!(server.logs().is_empty());
 

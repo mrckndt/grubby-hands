@@ -3,13 +3,12 @@
 //! This module belongs to the binary only. It maps library results to stdout/stderr and
 //! exit codes and never influences library behavior.
 
-use std::path::{Component, Path};
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use grubby_hands::{
     BrowserEngine, CaptureConfig, CaptureEntry, CaptureError, CaptureReport, EntryStatus,
-    RenderMode, RunErrorInfo,
+    RenderMode,
 };
 
 mod install_skill;
@@ -31,8 +30,15 @@ impl From<BrowserArg> for BrowserEngine {
     }
 }
 
-fn parse_duration(raw: &str) -> Result<Duration, String> {
-    humantime::parse_duration(raw).map_err(|err| format!("invalid duration {raw:?}: {err}"))
+fn parse_duration(raw: &str) -> Result<humantime::Duration, String> {
+    humantime::parse_duration(raw)
+        .map(humantime::Duration::from)
+        .map_err(|err| format!("invalid duration {raw:?}: {err}"))
+}
+
+/// A library default duration as a clap default, displayed as `1s`, `30s`, ...
+fn default_duration(duration: Duration) -> humantime::Duration {
+    humantime::Duration::from(duration)
 }
 
 #[derive(Debug, Parser)]
@@ -76,19 +82,29 @@ struct CaptureArgs {
     json: bool,
 
     /// Minimum spacing between page requests to one host
-    #[arg(long, value_name = "DURATION", default_value = "1s", value_parser = parse_duration)]
-    delay: Duration,
+    #[arg(
+        long,
+        value_name = "DURATION",
+        default_value_t = default_duration(CaptureConfig::DEFAULT_DELAY),
+        value_parser = parse_duration
+    )]
+    delay: humantime::Duration,
 
     /// Global scheduler permits across hosts
-    #[arg(long, value_name = "N", default_value_t = 4)]
+    #[arg(long, value_name = "N", default_value_t = CaptureConfig::DEFAULT_CONCURRENCY)]
     concurrency: usize,
 
     /// HTTP request-attempt and browser navigation/load timeout
-    #[arg(long, value_name = "DURATION", default_value = "30s", value_parser = parse_duration)]
-    timeout: Duration,
+    #[arg(
+        long,
+        value_name = "DURATION",
+        default_value_t = default_duration(CaptureConfig::DEFAULT_TIMEOUT),
+        value_parser = parse_duration
+    )]
+    timeout: humantime::Duration,
 
     /// HTTP retries after the initial attempt
-    #[arg(long, value_name = "N", default_value_t = 2)]
+    #[arg(long, value_name = "N", default_value_t = CaptureConfig::DEFAULT_RETRIES)]
     retries: u32,
 
     /// Override the HTTP user agent
@@ -193,9 +209,9 @@ fn run_capture(args: CaptureArgs) -> i32 {
         .with_full(args.full)
         .with_render_mode(render_mode)
         .with_browser(args.browser.into())
-        .with_delay(args.delay)
+        .with_delay(args.delay.into())
         .with_concurrency(args.concurrency)
-        .with_timeout(args.timeout)
+        .with_timeout(args.timeout.into())
         .with_retries(args.retries);
     if let Some(user_agent) = args.user_agent {
         config = config.with_user_agent(user_agent);
@@ -221,29 +237,12 @@ fn run_capture(args: CaptureArgs) -> i32 {
         Err(CaptureError::Run {
             code,
             message,
-            partial_report,
+            report,
         }) => {
             if args.json {
-                let report = partial_report.unwrap_or_else(|| {
-                    let now = now_rfc3339();
-                    CaptureReport {
-                        schema_version: 1,
-                        tool_version: env!("CARGO_PKG_VERSION").to_string(),
-                        destination: destination_display(Path::new(&args.dir)),
-                        started_at: now.clone(),
-                        finished_at: now,
-                        error: Some(RunErrorInfo {
-                            code,
-                            message: message.clone(),
-                        }),
-                        entries: Vec::new(),
-                    }
-                });
                 emit_json(&report);
             } else {
-                if let Some(report) = &partial_report {
-                    print_entries(report);
-                }
+                print_entries(&report);
                 eprintln!("error: {code}: {message}");
             }
             1
@@ -314,53 +313,4 @@ fn print_entry(destination: &str, entry: &CaptureEntry) {
             }
         }
     }
-}
-
-fn destination_display(path: &Path) -> String {
-    let mut absolute = false;
-    let mut prefix = String::new();
-    let mut parts: Vec<String> = Vec::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => prefix.push_str(&p.as_os_str().to_string_lossy()),
-            Component::RootDir => absolute = true,
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if let Some(last) = parts.last()
-                    && last != ".."
-                {
-                    parts.pop();
-                    continue;
-                }
-                if !absolute {
-                    parts.push("..".to_string());
-                }
-            }
-            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
-        }
-    }
-    let joined = parts.join("/");
-    if !prefix.is_empty() {
-        let sep = if joined.is_empty() { "" } else { "/" };
-        format!("{prefix}{sep}{joined}")
-    } else if absolute {
-        format!("/{joined}")
-    } else if joined.is_empty() {
-        ".".to_string()
-    } else {
-        joined
-    }
-}
-
-fn now_rfc3339() -> String {
-    let now = time::OffsetDateTime::now_utc();
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        now.year(),
-        u8::from(now.month()),
-        now.day(),
-        now.hour(),
-        now.minute(),
-        now.second()
-    )
 }

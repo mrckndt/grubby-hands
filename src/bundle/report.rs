@@ -1,9 +1,15 @@
 //! Capture report types shared by the library and `--json`.
 
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 use super::metadata::{SCHEMA_VERSION, tool_version};
-use crate::error::{EntryError, EntryErrorCode, EntryStatus, RunErrorCode, RunErrorInfo};
+use crate::error::{
+    CaptureError, EntryError, EntryErrorCode, EntryStatus, RunErrorCode, RunErrorInfo,
+};
+use crate::naming::destination_display;
+use crate::util::now_rfc3339;
 
 /// One URL's outcome in the run report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,43 +118,57 @@ pub struct CaptureReport {
     pub entries: Vec<CaptureEntry>,
 }
 
-impl CaptureReport {
-    pub(crate) fn new(
-        destination: String,
-        started_at: String,
-        finished_at: String,
-        error: Option<RunErrorInfo>,
-        entries: Vec<CaptureEntry>,
-    ) -> Self {
+/// The report shell of a started run: its start time and normalized destination. Every
+/// outcome of the run, completed or failed, is a report built from it.
+#[derive(Debug, Clone)]
+pub(crate) struct RunStart {
+    destination: String,
+    started_at: String,
+}
+
+impl RunStart {
+    /// Start a run into `destination` now.
+    pub(crate) fn now(destination: &Path) -> Self {
         Self {
+            destination: destination_display(destination),
+            started_at: now_rfc3339(),
+        }
+    }
+
+    /// The completed run report, finishing now.
+    pub(crate) fn completed(self, entries: Vec<CaptureEntry>) -> CaptureReport {
+        self.finish(None, entries)
+    }
+
+    /// A run-level failure, finishing now, whose report holds only the per-URL
+    /// outcomes finalized before the failure.
+    pub(crate) fn failed(
+        self,
+        code: RunErrorCode,
+        message: impl Into<String>,
+        finalized: Vec<CaptureEntry>,
+    ) -> CaptureError {
+        let message = message.into();
+        let error = RunErrorInfo {
+            code,
+            message: message.clone(),
+        };
+        CaptureError::Run {
+            code,
+            message,
+            report: self.finish(Some(error), finalized),
+        }
+    }
+
+    fn finish(self, error: Option<RunErrorInfo>, entries: Vec<CaptureEntry>) -> CaptureReport {
+        CaptureReport {
             schema_version: SCHEMA_VERSION,
             tool_version: tool_version(),
-            destination,
-            started_at,
-            finished_at,
+            destination: self.destination,
+            started_at: self.started_at,
+            finished_at: now_rfc3339(),
             error,
             entries,
         }
     }
-}
-
-/// Construct a partial report carrying a run-level error.
-pub(crate) fn partial_report(
-    destination: &str,
-    started_at: &str,
-    finished_at: &str,
-    code: RunErrorCode,
-    message: &str,
-    entries: Vec<CaptureEntry>,
-) -> CaptureReport {
-    CaptureReport::new(
-        destination.to_string(),
-        started_at.to_string(),
-        finished_at.to_string(),
-        Some(RunErrorInfo {
-            code,
-            message: message.to_string(),
-        }),
-        entries,
-    )
 }

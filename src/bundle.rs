@@ -19,8 +19,7 @@ use serde::de::IgnoredAny;
 use crate::assets::AssetFile;
 use crate::error::{EntryStatus, RunErrorCode};
 use crate::naming::{
-    self, INDEX_FILE, LOCK_FILE, METADATA_FILE, RAW_HTML_FILE, destination_display,
-    parse_staging_name, parse_trash_name,
+    self, INDEX_FILE, LOCK_FILE, METADATA_FILE, RAW_HTML_FILE, parse_staging_name, parse_trash_name,
 };
 use metadata::SCHEMA_VERSION;
 
@@ -34,7 +33,6 @@ pub(crate) struct LockFailure {
 /// A held exclusive destination lock with a recovered destination directory.
 pub(crate) struct LockedDestination {
     pub path: PathBuf,
-    pub display: String,
     _lock_file: File,
 }
 
@@ -127,7 +125,6 @@ pub(crate) fn lock_destination_blocking(path: &Path) -> Result<LockedDestination
 
     Ok(LockedDestination {
         path: path.to_path_buf(),
-        display: destination_display(path),
         _lock_file: lock_file,
     })
 }

@@ -9,7 +9,7 @@ use url::Url;
 
 use crate::assets::process_images;
 use crate::bundle::metadata::FetchInfo;
-use crate::bundle::report::{CaptureEntry, CaptureReport, partial_report};
+use crate::bundle::report::{CaptureEntry, CaptureReport, RunStart};
 use crate::bundle::{
     CapturedPage, TargetState, assemble_bundle, inspect_target, lock_destination_blocking,
 };
@@ -19,7 +19,6 @@ use crate::extract::{ExtractedContent, extract_content};
 use crate::http::{HttpClient, PageResponse, Scheduler, decode_html};
 use crate::naming;
 use crate::policy;
-use crate::util::now_rfc3339;
 
 #[cfg(feature = "browser")]
 use crate::browser::{BrowserBackend, BrowserCaptureData, BrowserError, PlaywrightBackend};
@@ -38,61 +37,34 @@ struct RunContext {
     browser: Arc<dyn BrowserBackend>,
 }
 
-fn run_failure_with_finalized(
-    display: &str,
-    started_at: &str,
-    code: RunErrorCode,
-    message: String,
-    finalized: Vec<CaptureEntry>,
-) -> CaptureError {
-    let partial = if finalized.is_empty() {
-        None
-    } else {
-        Some(partial_report(
-            display,
-            started_at,
-            &now_rfc3339(),
-            code,
-            &message,
-            finalized,
-        ))
-    };
-    CaptureError::Run {
-        code,
-        message,
-        partial_report: partial,
-    }
-}
-
 /// Execute a validated capture run.
 pub(crate) async fn run_capture(
     urls: &[String],
     config: &CaptureConfig,
 ) -> Result<CaptureReport, CaptureError> {
     let validated = validate_config(urls, config).map_err(CaptureError::Config)?;
-    let started_at = now_rfc3339();
+    let start = RunStart::now(&config.destination);
 
-    let http = HttpClient::new(config).map_err(CaptureError::internal)?;
+    let http = match HttpClient::new(config) {
+        Ok(http) => http,
+        Err(message) => return Err(start.failed(RunErrorCode::InternalError, message, Vec::new())),
+    };
 
     let lock_dest = config.destination.clone();
-    let locked =
-        match tokio::task::spawn_blocking(move || lock_destination_blocking(&lock_dest)).await {
-            Ok(Ok(locked)) => locked,
-            Ok(Err(failure)) => {
-                return Err(CaptureError::Run {
-                    code: failure.code,
-                    message: failure.message,
-                    partial_report: None,
-                });
-            }
-            Err(join_err) => {
-                return Err(CaptureError::internal(format!(
-                    "destination lock task failed: {join_err}"
-                )));
-            }
-        };
+    let locked = match tokio::task::spawn_blocking(move || lock_destination_blocking(&lock_dest))
+        .await
+    {
+        Ok(Ok(locked)) => locked,
+        Ok(Err(failure)) => return Err(start.failed(failure.code, failure.message, Vec::new())),
+        Err(join_err) => {
+            return Err(start.failed(
+                RunErrorCode::InternalError,
+                format!("destination lock task failed: {join_err}"),
+                Vec::new(),
+            ));
+        }
+    };
     let destination = locked.path.clone();
-    let display = locked.display.clone();
 
     let context = Arc::new(RunContext {
         http,
@@ -151,31 +123,18 @@ pub(crate) async fn run_capture(
     #[cfg(feature = "browser")]
     context.browser.close().await;
 
-    if let Some((code, message)) = run_failure {
-        let finalized: Vec<CaptureEntry> = entries.into_iter().flatten().collect();
-        return Err(run_failure_with_finalized(
-            &display,
-            &started_at,
-            code,
-            message,
-            finalized,
-        ));
-    }
-
     let finalized: Vec<CaptureEntry> = entries.into_iter().flatten().collect();
+    if let Some((code, message)) = run_failure {
+        return Err(start.failed(code, message, finalized));
+    }
     if finalized.len() != validated.len() {
-        let message = "internal error: missing per-URL outcomes".to_string();
-        return Err(run_failure_with_finalized(
-            &display,
-            &started_at,
+        return Err(start.failed(
             RunErrorCode::InternalError,
-            message,
+            "internal error: missing per-URL outcomes",
             finalized,
         ));
     }
-
-    let report = CaptureReport::new(display, started_at, now_rfc3339(), None, finalized);
-    Ok(report)
+    Ok(start.completed(finalized))
 }
 
 async fn drain_completed_outcomes(

@@ -60,8 +60,8 @@
 //! firewall, or proxy). The tool is not SSRF-safe.
 
 #![forbid(unsafe_code)]
-// The public `CaptureError::Run` variant carries the finalized partial report inline as
-// required by the library API contract, so its size exceeds clippy's default threshold.
+// The public `CaptureError::Run` variant carries the run's report inline as required by
+// the library API contract, so its size exceeds clippy's default threshold.
 #![allow(clippy::result_large_err)]
 
 mod assets;
@@ -81,6 +81,8 @@ mod util;
 
 use std::future::Future;
 
+use bundle::report::RunStart;
+
 pub use bundle::report::{CaptureEntry, CaptureReport};
 pub use config::{BrowserEngine, CaptureConfig, RenderMode};
 pub use error::{
@@ -97,7 +99,8 @@ pub use error::{InstallError, InstallStage};
 ///
 /// Input and configuration are validated before any filesystem or network work. Per-URL
 /// failures are returned as entries in `Ok(report)`. Run-level failures return
-/// [`CaptureError::Run`] with a partial report when any per-URL outcomes were finalized.
+/// [`CaptureError::Run`] carrying the run's report with only the per-URL outcomes
+/// finalized before the failure.
 pub async fn capture(
     urls: &[String],
     config: &CaptureConfig,
@@ -121,9 +124,10 @@ pub fn capture_blocking(
     urls: &[String],
     config: &CaptureConfig,
 ) -> Result<CaptureReport, CaptureError> {
+    let start = RunStart::now(&config.destination);
     let urls = urls.to_vec();
     let config = config.clone();
-    run_on_helper_thread(async move { capture(&urls, &config).await })
+    run_on_helper_thread(start, async move { capture(&urls, &config).await })
 }
 
 /// Blocking convenience wrapper for a one-entry run.
@@ -134,7 +138,9 @@ pub fn capture_one_blocking(
     capture_blocking(&[url.to_string()], config)
 }
 
-fn run_on_helper_thread<F>(future: F) -> Result<CaptureReport, CaptureError>
+/// Run `future` on a helper thread; failures of the helper itself are run-level
+/// `internal_error`s reported from `start`.
+fn run_on_helper_thread<F>(start: RunStart, future: F) -> Result<CaptureReport, CaptureError>
 where
     F: Future<Output = Result<CaptureReport, CaptureError>> + Send + 'static,
 {
@@ -147,22 +153,18 @@ where
             {
                 Ok(runtime) => runtime,
                 Err(err) => {
-                    return Err(CaptureError::internal(format!(
-                        "failed to build helper Tokio runtime: {err}"
-                    )));
+                    return Err(format!("failed to build helper Tokio runtime: {err}"));
                 }
             };
-            runtime.block_on(future)
+            Ok(runtime.block_on(future))
         });
-    match handle {
+    let failure = match handle {
         Ok(handle) => match handle.join() {
-            Ok(result) => result,
-            Err(_) => Err(CaptureError::internal(
-                "blocking capture helper thread panicked",
-            )),
+            Ok(Ok(result)) => return result,
+            Ok(Err(message)) => message,
+            Err(_) => "blocking capture helper thread panicked".to_string(),
         },
-        Err(err) => Err(CaptureError::internal(format!(
-            "failed to spawn blocking capture helper thread: {err}"
-        ))),
-    }
+        Err(err) => format!("failed to spawn blocking capture helper thread: {err}"),
+    };
+    Err(start.failed(RunErrorCode::InternalError, failure, Vec::new()))
 }
