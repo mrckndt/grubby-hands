@@ -95,8 +95,12 @@ if [ -z "$release_bases" ]; then
 fi
 
 tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/grubby-hands-install.XXXXXX") || die "failed to create temporary directory"
+staged_tmp=""
 cleanup() {
   rm -rf "$tmp_dir"
+  if [ -n "$staged_tmp" ]; then
+    rm -f "$staged_tmp"
+  fi
 }
 trap cleanup 0
 trap 'exit 1' INT TERM HUP
@@ -183,27 +187,33 @@ attempt_release() {
     return 1
   fi
 
-  chmod 755 "$work_dir/grubby-hands" || return 1
-  if ! "$work_dir/grubby-hands" --version >/dev/null 2>&1; then
-    printf 'warning: downloaded binary from %s failed to run\n' "$cur_base" >&2
-    return 1
-  fi
-
   bin_dir="$HOME/.local/bin"
   mkdir -p "$bin_dir" || return 1
   install_tmp="$bin_dir/.grubby-hands.$$.tmp"
+  staged_tmp="$install_tmp"
+  rm -f "$install_tmp"
   if ! cp "$work_dir/grubby-hands" "$install_tmp"; then
     rm -f "$install_tmp"
+    staged_tmp=""
     return 1
   fi
   if ! chmod 755 "$install_tmp"; then
     rm -f "$install_tmp"
+    staged_tmp=""
+    return 1
+  fi
+  if ! "$install_tmp" --version >/dev/null 2>&1; then
+    printf 'warning: downloaded binary from %s failed to run\n' "$cur_base" >&2
+    rm -f "$install_tmp"
+    staged_tmp=""
     return 1
   fi
   if ! mv -f "$install_tmp" "$bin_dir/grubby-hands"; then
     rm -f "$install_tmp"
+    staged_tmp=""
     return 1
   fi
+  staged_tmp=""
 
   installed_path="$bin_dir/grubby-hands"
   installed_version="$cur_version"

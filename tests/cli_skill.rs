@@ -343,6 +343,35 @@ fn install_skill_rejects_claude_skills_symlink_to_other_directory() {
 
 #[cfg(unix)]
 #[test]
+fn install_skill_rejects_symlinked_claude_ancestor() {
+    let dir = TestDir::new("install-skill-claude-ancestor-symlink");
+    let cwd = dir.join("project");
+    let external = dir.join("external-claude");
+    fs::create_dir_all(cwd.join(".agents")).unwrap();
+    fs::create_dir_all(&external).unwrap();
+    symlink(&external, cwd.join(".claude")).unwrap();
+
+    let run = run_cli(&["install-skill"], &cwd);
+    assert_eq!(
+        run.code(),
+        1,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(!run.stderr.is_empty());
+    assert!(
+        !cwd.join(".agents/skills/grubby-hands").exists(),
+        "must reject a symlinked .claude ancestor before writing agents skill files"
+    );
+    assert!(
+        !external.join("skills/grubby-hands").exists(),
+        "must not write through a symlinked .claude ancestor"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn install_skill_skips_nested_symlink_when_claude_skills_already_links_to_agents_skills() {
     let dir = TestDir::new("install-skill-claude-dir-link");
     let cwd = dir.join("project");
@@ -422,6 +451,8 @@ fn skill_package_and_install_docs_are_present_and_valid() {
         ".claude/skills",
         "install.sh",
         "--global",
+        "git clone",
+        "$src/skills/grubby-hands/scripts/install.sh",
     ] {
         assert!(
             install_md.contains(required),

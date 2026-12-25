@@ -228,7 +228,7 @@ fn install_skill(root: &Path, global: bool) -> Result<String, String> {
     check_agents_files(&agents_skill)?;
     let skip_claude_link = paths_resolve_to_same_dir(&claude_skills, &agents_skills);
     if !skip_claude_link {
-        check_claude_entry(&claude_skills, &claude_entry)?;
+        check_claude_entry(root, &claude_skills, &claude_entry)?;
     }
 
     for (relative, content) in SKILL_FILES {
@@ -263,11 +263,7 @@ fn install_skill(root: &Path, global: bool) -> Result<String, String> {
 }
 
 fn check_parent_directories(root: &Path, agents_skills: &Path) -> Result<(), String> {
-    for parent in [
-        root.join(".agents"),
-        agents_skills.to_path_buf(),
-        root.join(".claude"),
-    ] {
+    for parent in [root.join(".agents"), agents_skills.to_path_buf()] {
         match fs::metadata(&parent) {
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => {
@@ -337,7 +333,31 @@ fn check_agents_files(agents_skill: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn check_claude_entry(claude_skills: &Path, claude_entry: &Path) -> Result<(), String> {
+fn check_claude_entry(
+    root: &Path,
+    claude_skills: &Path,
+    claude_entry: &Path,
+) -> Result<(), String> {
+    let claude_dir = root.join(".claude");
+    match fs::symlink_metadata(&claude_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "{} is a symlink; refusing to install through a symlinked .claude directory",
+                claude_dir.display()
+            ));
+        }
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "{} exists but is not a directory",
+                claude_dir.display()
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!("failed to inspect {}: {err}", claude_dir.display()));
+        }
+    }
     match fs::symlink_metadata(claude_skills) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(format!(

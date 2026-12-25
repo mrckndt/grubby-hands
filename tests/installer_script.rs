@@ -474,6 +474,15 @@ fn installer_preserves_existing_binary_when_downloaded_binary_fails_smoke_test()
         "existing binary permissions must stay intact"
     );
     assert!(home.join(".cargo/bin/grubby-hands").is_file());
+    let leftover_staging: Vec<_> = fs::read_dir(&local_bin)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name != "grubby-hands")
+        .collect();
+    assert!(
+        leftover_staging.is_empty(),
+        "failed smoke test must remove staged temporary binary: {leftover_staging:?}"
+    );
     let cargo_args = fs::read_to_string(home.join("cargo-args")).unwrap();
     assert!(
         cargo_args.contains(
@@ -481,6 +490,46 @@ fn installer_preserves_existing_binary_when_downloaded_binary_fails_smoke_test()
         ),
         "{cargo_args}"
     );
+}
+
+#[test]
+fn installer_smoke_tests_staged_binary_in_local_bin_and_cleans_temp() {
+    let Some(target) = host_target() else {
+        return;
+    };
+    let dir = TestDir::new("installer-smoke-staged-in-local-bin");
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let binary_body = "#!/bin/sh\nif [ \"${1:-}\" = \"--version\" ]; then\n  printf '%s\\n' \"$0\" > \"$HOME/smoke-invocation-path\"\n  printf 'grubby-hands 0.6.0\\n'\n  exit 0\nfi\nexit 1\n";
+    let fixture = ReleaseFixture::with_binary(dir.path(), "0.6.0", target, binary_body);
+    let base = fixture.server.base();
+
+    let output = run_script(
+        &dir,
+        &home,
+        &["--version", "v0.6.0"],
+        &[("GRUBBY_HANDS_RELEASE_BASE", &base)],
+    );
+    assert_ok(&output);
+    let invoked = fs::read_to_string(home.join("smoke-invocation-path")).unwrap();
+    let invoked = Path::new(invoked.trim());
+    let local_bin = home.join(".local/bin");
+    assert!(
+        invoked.starts_with(&local_bin) && invoked != local_bin.join("grubby-hands"),
+        "smoke test must run a staged file inside ~/.local/bin, got {}",
+        invoked.display()
+    );
+    let name = invoked.file_name().unwrap().to_string_lossy();
+    assert!(
+        name.starts_with(".grubby-hands.") && name.ends_with(".tmp"),
+        "staged binary should be hidden temp file, got {name}"
+    );
+    let entries: Vec<_> = fs::read_dir(&local_bin)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["grubby-hands".to_string()]);
+    assert!(local_bin.join("grubby-hands").is_file());
 }
 
 #[test]
