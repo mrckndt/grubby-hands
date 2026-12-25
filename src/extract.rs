@@ -409,12 +409,18 @@ fn token_is_css_utility(token: &str) -> bool {
 }
 
 fn marker_is_semantic_plural(token: &str, start: usize, marker: &str) -> bool {
-    if start != 0
-        || !marker
-            .chars()
-            .next_back()
-            .is_some_and(|ch| ch.is_ascii_alphanumeric())
+    if !marker
+        .chars()
+        .next_back()
+        .is_some_and(|ch| ch.is_ascii_alphanumeric())
     {
+        return false;
+    }
+    let preceded_by_alphanumeric = token
+        .get(..start)
+        .and_then(|before| before.chars().next_back())
+        .is_some_and(|ch| ch.is_ascii_alphanumeric());
+    if preceded_by_alphanumeric {
         return false;
     }
     let Some(after_marker) = token.get(start + marker.len()..) else {
@@ -1049,6 +1055,32 @@ mod tests {
             .find(|node| get_attr(node, "id").as_deref() == Some(id))
             .unwrap_or_else(|| panic!("missing element with id {id}"));
         is_main_cleanup_target(&node)
+    }
+
+    #[test]
+    fn readability_class_sanitization_keeps_prefixed_semantic_plural_markers() {
+        for kept in [
+            "comments",
+            "post-comments",
+            "article-comments",
+            "user-comments-list",
+        ] {
+            assert!(
+                !should_drop_readability_class_token(kept),
+                "{kept} should be kept for Readability"
+            );
+        }
+        for dropped in [
+            "mycomments",
+            "uncommentsbox",
+            "overflow-hidden",
+            "unrelated",
+        ] {
+            assert!(
+                should_drop_readability_class_token(dropped),
+                "{dropped} should be dropped"
+            );
+        }
     }
 
     #[test]

@@ -1359,7 +1359,7 @@ fn main_extraction_keeps_cards_with_overflow_hidden_utility_class() {
 }
 
 #[test]
-fn main_extraction_handles_marker_substrings_and_semantic_comments_class() {
+fn main_extraction_handles_marker_substrings_and_semantic_plural_comments_classes() {
     let long_paragraph = "This synthetic technical article contains enough explanatory prose and multiple sentences so that Readability keeps the article as the main content block. ".repeat(4);
     let html = format!(
         r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Class Markers</title></head><body>
@@ -1369,6 +1369,14 @@ fn main_extraction_handles_marker_substrings_and_semantic_comments_class() {
           <div class="unrelated">
             <h2>Important unrelated section</h2>
             <p>Important content inside a class named unrelated must stay in the extracted article body.</p>
+          </div>
+          <div class="post-comments">
+            <h2>Post reader comments</h2>
+            <p>Prefixed reader comment prose must not be included in the extracted documentation body.</p>
+          </div>
+          <div class="article-comments">
+            <h2>Article reader comments</h2>
+            <p>Hyphen-prefixed reader comment prose must not be included in the extracted documentation body.</p>
           </div>
         </article></main>
         <section class="comments">
@@ -1412,6 +1420,12 @@ fn main_extraction_handles_marker_substrings_and_semantic_comments_class() {
     assert!(
         !parsed.body.contains("Reader comments"),
         "comments section leaked into body:\n{}",
+        parsed.body
+    );
+    assert!(
+        !parsed.body.contains("Post reader comments")
+            && !parsed.body.contains("Article reader comments"),
+        "prefixed semantic plural comments section leaked into body:\n{}",
         parsed.body
     );
 }
