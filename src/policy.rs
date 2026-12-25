@@ -1,9 +1,10 @@
 //! Feature-independent capture policy: render-mode matrix, JS-shell detection,
 //! and the usable-Markdown predicate.
 
+use dom_query::NodeRef;
+
 use crate::config::RenderMode;
-use crate::dom::{self, descendants, element_name, get_attr, text_collect};
-use markup5ever_rcdom::{Handle, NodeData};
+use crate::dom;
 
 /// Maximum number of non-whitespace readable body characters still considered "low".
 const LOW_READABLE_CHARS: usize = 300;
@@ -37,125 +38,73 @@ pub(crate) fn resolve_render_plan(
     }
 }
 
-fn is_ignored_text_tag(tag: &str) -> bool {
-    matches!(tag, "script" | "style" | "noscript" | "template")
-}
-
 fn non_ws_chars(text: &str) -> usize {
     text.chars().filter(|c| !c.is_whitespace()).count()
 }
 
-fn readable_text_outside_ignored(node: &Handle, out: &mut String) {
-    let mut stack = vec![node.clone()];
-    while let Some(current) = stack.pop() {
-        match &current.data {
-            NodeData::Text { contents } => out.push_str(&contents.borrow()),
-            NodeData::Element { .. } => {
-                if element_name(&current).is_some_and(|tag| is_ignored_text_tag(&tag))
-                    || dom::is_hidden_element(&current)
-                {
-                    continue;
-                }
-                let children = current.children.borrow();
-                for child in children.iter().rev() {
-                    stack.push(child.clone());
-                }
-            }
-            _ => {}
-        }
-    }
+/// Children of `node` in reverse order, so popping a stack visits them in document order.
+fn children_rev<'a>(node: &NodeRef<'a>) -> impl Iterator<Item = NodeRef<'a>> {
+    node.children().into_iter().rev()
 }
 
-fn noscript_text_length(root: &Handle) -> usize {
+fn readable_text_outside_ignored(root: NodeRef<'_>) -> String {
+    let mut out = String::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.is_text() {
+            out.push_str(&node.text());
+        } else if node.is_element() && !dom::is_non_content(&node) && !dom::is_hidden(&node) {
+            stack.extend(children_rev(&node));
+        }
+    }
+    out
+}
+
+fn noscript_text_length(root: NodeRef<'_>) -> usize {
     let mut total = 0;
     // Iterative traversal with explicit noscript depth.
-    let mut frames: Vec<(Handle, usize)> = vec![(root.clone(), 0)];
+    let mut frames = vec![(root, 0usize)];
     while let Some((node, depth)) = frames.pop() {
-        match &node.data {
-            NodeData::Element { .. } => {
-                let is_noscript = element_name(&node).is_some_and(|t| t == "noscript");
-                let next_depth = if is_noscript { depth + 1 } else { depth };
-                let children = node.children.borrow();
-                for child in children.iter().rev() {
-                    frames.push((child.clone(), next_depth));
-                }
+        if node.is_text() {
+            if depth > 0 {
+                total += non_ws_chars(&node.text());
             }
-            NodeData::Text { contents } => {
-                if depth > 0 {
-                    total += non_ws_chars(&contents.borrow());
-                }
-            }
-            _ => {
-                let children = node.children.borrow();
-                for child in children.iter().rev() {
-                    frames.push((child.clone(), depth));
-                }
-            }
+            continue;
         }
+        let next_depth = if node.has_name("noscript") {
+            depth + 1
+        } else {
+            depth
+        };
+        frames.extend(children_rev(&node).map(|child| (child, next_depth)));
     }
     total
 }
 
-fn subtree_is_empty_mount(node: &Handle) -> bool {
-    let mut frames = vec![node.clone()];
+const MOUNT_CONTENT_TAGS: &[&str] = &[
+    "img", "picture", "svg", "canvas", "video", "audio", "iframe", "object", "embed", "table",
+    "ul", "ol", "pre", "article", "section", "p", "h1", "h2", "h3", "h4", "h5", "h6", "a",
+    "button", "input", "form",
+];
+
+fn subtree_is_empty_mount(mount: NodeRef<'_>) -> bool {
+    let mut frames = vec![mount];
     let mut text_chars = 0usize;
-    while let Some(current) = frames.pop() {
-        match &current.data {
-            NodeData::Text { contents } => {
-                // Allow a short loading placeholder inside an application mount, but not content.
-                text_chars += non_ws_chars(&contents.borrow());
-                if text_chars > 40 {
-                    return false;
-                }
+    while let Some(node) = frames.pop() {
+        if node.is_text() {
+            // Allow a short loading placeholder inside an application mount, but not content.
+            text_chars += non_ws_chars(&node.text());
+            if text_chars > 40 {
+                return false;
             }
-            NodeData::Element { .. } => {
-                if let Some(tag) = element_name(&current) {
-                    if matches!(tag.as_str(), "script" | "style" | "template" | "noscript") {
-                        continue;
-                    }
-                    if dom::is_hidden_element(&current) {
-                        continue;
-                    }
-                    if matches!(
-                        tag.as_str(),
-                        "img"
-                            | "picture"
-                            | "svg"
-                            | "canvas"
-                            | "video"
-                            | "audio"
-                            | "iframe"
-                            | "object"
-                            | "embed"
-                            | "table"
-                            | "ul"
-                            | "ol"
-                            | "pre"
-                            | "article"
-                            | "section"
-                            | "p"
-                            | "h1"
-                            | "h2"
-                            | "h3"
-                            | "h4"
-                            | "h5"
-                            | "h6"
-                            | "a"
-                            | "button"
-                            | "input"
-                            | "form"
-                    ) && !std::rc::Rc::ptr_eq(&current, node)
-                    {
-                        return false;
-                    }
-                }
-                let children = current.children.borrow();
-                for child in children.iter() {
-                    frames.push(child.clone());
-                }
+        } else if node.is_element() {
+            if dom::is_non_content(&node) || dom::is_hidden(&node) {
+                continue;
             }
-            NodeData::Comment { .. } | NodeData::Doctype { .. } => {}
-            _ => {}
+            if node.id != mount.id && MOUNT_CONTENT_TAGS.iter().any(|tag| node.has_name(tag)) {
+                return false;
+            }
+            frames.extend(node.children());
         }
     }
     true
@@ -180,50 +129,28 @@ fn is_mount_id(id: &str) -> bool {
     )
 }
 
-fn has_empty_mount(root: &Handle) -> bool {
-    for element in descendants(root) {
-        if let Some(id) = get_attr(&element, "id")
-            && is_mount_id(&id)
-            && subtree_is_empty_mount(&element)
-        {
-            return true;
-        }
-    }
-    false
+fn has_empty_mount(body: NodeRef<'_>) -> bool {
+    dom::select(body, "[id]").into_iter().any(|element| {
+        element.attr("id").is_some_and(|id| is_mount_id(&id)) && subtree_is_empty_mount(element)
+    })
 }
 
-fn script_stats(root: &Handle) -> (usize, usize) {
-    let mut script_count = 0usize;
-    let mut inline_bytes = 0usize;
-    for element in descendants(root) {
-        if element_name(&element).is_some_and(|tag| tag == "script") {
-            script_count += 1;
-            inline_bytes += text_collect(&element).len();
-        }
-    }
-    (script_count, inline_bytes)
-}
-
-fn visible_element_count(body: &Handle) -> usize {
+fn visible_element_count(body: NodeRef<'_>) -> usize {
     let mut count = 0usize;
-    let mut stack: Vec<Handle> = body.children.borrow().iter().rev().cloned().collect();
+    let mut stack: Vec<NodeRef<'_>> = children_rev(&body).collect();
     while let Some(node) = stack.pop() {
-        if matches!(node.data, NodeData::Element { .. }) {
-            let Some(tag) = element_name(&node) else {
-                continue;
-            };
-            if is_ignored_text_tag(&tag)
-                || matches!(tag.as_str(), "html" | "head" | "body")
-                || dom::is_hidden_element(&node)
+        if node.is_element() {
+            if dom::is_non_content(&node)
+                || ["html", "head", "body"]
+                    .iter()
+                    .any(|tag| node.has_name(tag))
+                || dom::is_hidden(&node)
             {
                 continue;
             }
             count += 1;
         }
-        let children = node.children.borrow();
-        for child in children.iter().rev() {
-            stack.push(child.clone());
-        }
+        stack.extend(children_rev(&node));
     }
     count
 }
@@ -234,25 +161,27 @@ fn visible_element_count(body: &Handle) -> usize {
 /// script-heavy markup, an empty/root-only application mount, or primary content
 /// confined to `<noscript>`. Plain empty pages and image-only pages are not shells.
 pub(crate) fn detect_js_shell(html: &str) -> bool {
-    let dom = dom::parse_document_html(html);
-    let Some(body) = dom::find_first(&dom.document, "body") else {
+    let doc = dom::parse_html(html);
+    let Some(body) = doc.body() else {
         return false;
     };
-    let mut readable = String::new();
-    readable_text_outside_ignored(&body, &mut readable);
-    if non_ws_chars(&readable) >= LOW_READABLE_CHARS {
+    let readable = non_ws_chars(&readable_text_outside_ignored(body));
+    if readable >= LOW_READABLE_CHARS {
         return false;
     }
-    let (script_count, inline_bytes) = script_stats(&dom.document);
-    let visible_elements = visible_element_count(&body);
+    let scripts = doc.select("script");
+    let script_count = scripts.length();
+    let inline_bytes: usize = scripts
+        .nodes()
+        .iter()
+        .map(|script| script.text().len())
+        .sum();
     let script_heavy = script_count >= 2
         || inline_bytes >= SCRIPT_HEAVY_BYTES
-        || (script_count >= 1 && visible_elements == 0);
-    let noscript_chars = noscript_text_length(&body);
-    let noscript_confined =
-        noscript_chars >= NOSCRIPT_MIN_CHARS && noscript_chars > non_ws_chars(&readable);
-    let mount = has_empty_mount(&body);
-    script_heavy || noscript_confined || mount
+        || (script_count >= 1 && visible_element_count(body) == 0);
+    let noscript_chars = noscript_text_length(body);
+    let noscript_confined = noscript_chars >= NOSCRIPT_MIN_CHARS && noscript_chars > readable;
+    script_heavy || noscript_confined || has_empty_mount(body)
 }
 
 fn strip_images_and_markup(line: &str) -> String {

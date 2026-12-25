@@ -2,20 +2,16 @@
 //! identifiers, deterministic asset naming, and Markdown rewriting.
 
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 
 use base64::Engine;
-use markup5ever_rcdom::Handle;
+use dom_query::NodeRef;
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 #[cfg(test)]
 use crate::config::CaptureConfig;
-use crate::dom::{
-    self, descendants, detach, get_attr, is_element, parent_of, remove_attr, serialize_children,
-    set_attr,
-};
+use crate::dom;
 use crate::error::{Warning, WarningCode};
 use crate::http::{HttpClient, ImageFetchError, MAX_IMAGE_BYTES, Scheduler};
 use crate::markdown;
@@ -199,27 +195,27 @@ pub(crate) fn select_srcset_candidate(input: &str) -> Option<String> {
     best.map(|(idx, _)| candidates[idx].0.clone())
 }
 
-fn select_from_element(node: &Handle) -> Option<String> {
+fn select_from_element(node: &NodeRef<'_>) -> Option<String> {
     // Lazy attributes first, then ordinary srcset/src.
-    if let Some(value) = get_attr(node, "data-srcset")
+    if let Some(value) = node.attr("data-srcset")
         && let Some(chosen) = select_srcset_candidate(&value)
     {
         return Some(chosen);
     }
     for attr in ["data-src", "data-original", "data-lazy-src"] {
-        if let Some(value) = get_attr(node, attr) {
+        if let Some(value) = node.attr(attr) {
             let trimmed = value.trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_string());
             }
         }
     }
-    if let Some(value) = get_attr(node, "srcset")
+    if let Some(value) = node.attr("srcset")
         && let Some(chosen) = select_srcset_candidate(&value)
     {
         return Some(chosen);
     }
-    if let Some(value) = get_attr(node, "src") {
+    if let Some(value) = node.attr("src") {
         let trimmed = value.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());
@@ -228,21 +224,24 @@ fn select_from_element(node: &Handle) -> Option<String> {
     None
 }
 
-fn select_picture_source(img: &Handle) -> String {
-    if let Some(parent) = parent_of(img)
-        && is_element(&parent, "picture")
-    {
-        for child in parent.children.borrow().iter() {
-            if !is_element(child, "source") {
+/// The `<picture>` element directly wrapping `img`, if any.
+fn picture_parent<'a>(img: &NodeRef<'a>) -> Option<NodeRef<'a>> {
+    img.parent().filter(|parent| parent.has_name("picture"))
+}
+
+fn select_picture_source(img: &NodeRef<'_>) -> String {
+    if let Some(picture) = picture_parent(img) {
+        for source in picture.element_children() {
+            if !source.has_name("source") {
                 continue;
             }
-            if let Some(media_type) = get_attr(child, "type") {
+            if let Some(media_type) = source.attr("type") {
                 let trimmed = media_type.trim().to_ascii_lowercase();
                 if !trimmed.is_empty() && !trimmed.starts_with("image/") {
                     continue;
                 }
             }
-            if let Some(candidate) = select_from_element(child) {
+            if let Some(candidate) = select_from_element(&source) {
                 return candidate;
             }
         }
@@ -267,81 +266,78 @@ fn resolve_reference(raw: &str, base_url: &Url) -> String {
     }
 }
 
-fn unwrap_picture_for_img(img: &Handle) {
-    let Some(parent) = parent_of(img) else {
-        return;
-    };
-    if !is_element(&parent, "picture") {
-        return;
-    }
-    let Some(grand) = parent_of(&parent) else {
-        return;
-    };
-    parent
-        .children
-        .borrow_mut()
-        .retain(|child| !Rc::ptr_eq(child, img));
-    {
-        let mut gp = grand.children.borrow_mut();
-        if let Some(pos) = gp.iter().position(|child| Rc::ptr_eq(child, &parent)) {
-            gp.remove(pos);
-            gp.insert(pos, img.clone());
-        } else {
-            gp.push(img.clone());
-        }
-    }
-    img.parent.set(Some(Rc::downgrade(&grand)));
-}
-
 /// Replace `data:` link targets with their bounded identifier so payloads never
 /// reach `index.md`.
-fn bound_data_links(root: &Handle) {
-    for link in descendants(root) {
-        if !(is_element(&link, "a") || is_element(&link, "area")) {
-            continue;
-        }
-        let Some(href) = get_attr(&link, "href") else {
+fn bound_data_links(root: NodeRef<'_>) {
+    for link in dom::select(root, "a[href], area[href]") {
+        let Some(href) = link.attr("href") else {
             continue;
         };
         let trimmed = href.trim();
         if is_data_uri(trimmed) {
             let identifier = naming::data_identifier(trimmed, &data_uri_normalized_media(trimmed));
-            set_attr(&link, "href", &identifier);
+            link.set_attr("href", &identifier);
         }
     }
 }
 
+/// Point every content image under `root` at a placeholder (dropping images without a
+/// usable source and unwrapping `<picture>`), bound `data:` links, and return the
+/// resolved source behind each placeholder index.
 fn normalize_content_images(
-    cleaned_html: &str,
+    root: NodeRef<'_>,
     base_url: &Url,
     placeholders: &PlaceholderScheme,
-) -> (String, Vec<SelectedSource>) {
-    let dom = dom::parse_fragment_html(cleaned_html);
-    let body = dom::body_handle(&dom);
-    let images: Vec<Handle> = descendants(&body)
-        .into_iter()
-        .filter(|node| is_element(node, "img"))
-        .collect();
+) -> Vec<SelectedSource> {
     let mut sources: Vec<SelectedSource> = Vec::new();
-    for img in images {
+    for img in dom::select(root, "img") {
         let raw = select_picture_source(&img);
         if raw.trim().is_empty() {
-            detach(&img);
+            img.remove_from_parent();
             continue;
         }
         let resolved = resolve_reference(&raw, base_url);
-        let index = sources.len();
+        img.set_attr("src", &placeholders.token(sources.len()));
         sources.push(SelectedSource { resolved });
-        set_attr(&img, "src", &placeholders.token(index));
-        remove_attr(&img, "srcset");
-        remove_attr(&img, "data-srcset");
-        remove_attr(&img, "data-src");
-        remove_attr(&img, "data-original");
-        remove_attr(&img, "data-lazy-src");
-        unwrap_picture_for_img(&img);
+        img.remove_attrs(&[
+            "srcset",
+            "data-srcset",
+            "data-src",
+            "data-original",
+            "data-lazy-src",
+        ]);
+        if let Some(picture) = picture_parent(&img)
+            && picture.parent().is_some()
+        {
+            picture.replace_with(&img);
+        }
     }
-    bound_data_links(&body);
-    (serialize_children(&body), sources)
+    bound_data_links(root);
+    sources
+}
+
+/// Content Markdown whose image destinations are internal placeholders, with the
+/// resolved source behind each placeholder index.
+#[derive(Debug, Clone)]
+pub(crate) struct ContentMarkdown {
+    pub markdown: String,
+    placeholders: PlaceholderScheme,
+    sources: Vec<SelectedSource>,
+}
+
+impl ContentMarkdown {
+    /// Normalize the content images under `root` in place and convert its children to
+    /// Markdown once; [`process_images`] later resolves the surviving placeholders.
+    pub(crate) fn from_dom(root: NodeRef<'_>, base_url: &Url) -> Self {
+        let placeholders = PlaceholderScheme::random();
+        let sources = normalize_content_images(root, base_url, &placeholders);
+        let markdown = markdown::html_to_markdown(&root.inner_html());
+        Self {
+            markdown,
+            placeholders,
+            sources,
+        }
+    }
 }
 
 fn scan_surviving_placeholders(
@@ -698,19 +694,19 @@ fn rewrite_placeholders(
     out
 }
 
-/// Run the full image pipeline: normalize sources, convert to Markdown, resolve only
-/// surviving placeholders, and rewrite them to local paths or bounded failure markers.
+/// Resolve only the placeholders that survived Markdown conversion, and rewrite them to
+/// local paths or bounded failure markers.
 pub(crate) async fn process_images(
-    cleaned_html: &str,
-    base_url: &Url,
+    content: &ContentMarkdown,
     http: &HttpClient,
     scheduler: &std::sync::Arc<Scheduler>,
 ) -> ImageResolution {
-    let placeholders = PlaceholderScheme::random();
-    let (normalized_html, sources) =
-        normalize_content_images(cleaned_html, base_url, &placeholders);
-    let preliminary = markdown::html_to_markdown(&normalized_html);
-    let surviving = scan_surviving_placeholders(&preliminary, &placeholders, sources.len());
+    let ContentMarkdown {
+        markdown: preliminary,
+        placeholders,
+        sources,
+    } = content;
+    let surviving = scan_surviving_placeholders(preliminary, placeholders, sources.len());
 
     // Deduplicate surviving sources in first-appearance order before resolving.
     let mut unique_sources: Vec<String> = Vec::new();
@@ -840,7 +836,7 @@ pub(crate) async fn process_images(
         };
         replacements[placeholder_idx] = Some(replacement);
     }
-    let markdown_body = rewrite_placeholders(&preliminary, &placeholders, &replacements);
+    let markdown_body = rewrite_placeholders(preliminary, placeholders, &replacements);
 
     ImageResolution {
         markdown: markdown_body,
@@ -863,6 +859,31 @@ fn test_client() -> (HttpClient, std::sync::Arc<Scheduler>) {
 mod tests {
     use super::*;
     use crate::naming::sha256_prefix;
+
+    /// Normalize the images of an HTML body fragment, returning the serialized body.
+    fn normalize_html(
+        html: &str,
+        base_url: &Url,
+        placeholders: &PlaceholderScheme,
+    ) -> (String, Vec<SelectedSource>) {
+        let doc = dom::parse_html(html);
+        let body = doc.body().unwrap();
+        let sources = normalize_content_images(body, base_url, placeholders);
+        (body.inner_html().to_string(), sources)
+    }
+
+    async fn process_html(
+        html: &str,
+        base_url: &Url,
+        http: &HttpClient,
+        scheduler: &std::sync::Arc<Scheduler>,
+    ) -> ImageResolution {
+        let content = {
+            let doc = dom::parse_html(html);
+            ContentMarkdown::from_dom(doc.body().unwrap(), base_url)
+        };
+        process_images(&content, http, scheduler).await
+    }
 
     #[test]
     fn srcset_selection_rules() {
@@ -986,7 +1007,7 @@ mod tests {
             <img alt="no source">
         "#;
         let base = Url::parse("https://example.com/dir/page").unwrap();
-        let (normalized, sources) = normalize_content_images(html, &base, &placeholders);
+        let (normalized, sources) = normalize_html(html, &base, &placeholders);
         let resolved: Vec<&str> = sources.iter().map(|s| s.resolved.as_str()).collect();
         assert_eq!(
             resolved,
@@ -1021,7 +1042,7 @@ mod tests {
         };
         for src in ["图片.png", "ééé.png", "日本", "数据:图.png"] {
             let html = format!(r#"<p>Text</p><img src="{src}" alt="x">"#);
-            let (normalized, sources) = normalize_content_images(&html, &base, &placeholders);
+            let (normalized, sources) = normalize_html(&html, &base, &placeholders);
             assert_eq!(sources.len(), 1, "src {src}");
             assert!(
                 normalized.contains("grubbyhandsassetplaceholder0"),
@@ -1085,7 +1106,7 @@ mod tests {
             <img src="data:image/svg+xml,%3Csvg%3E%3C/svg%3E" alt="svg">
             "#
         );
-        let result = process_images(&html, &base, &http, &scheduler).await;
+        let result = process_html(&html, &base, &http, &scheduler).await;
         assert_eq!(result.assets.len(), 2);
         assert_eq!(result.files.len(), 2);
         assert_eq!(result.warnings.len(), 2);
@@ -1150,7 +1171,7 @@ mod tests {
         let b64 = base64::engine::general_purpose::STANDARD.encode(&big);
         let uri = format!("data:image/png;base64,{b64}");
         let html = format!(r#"<p>Text</p><img src="{uri}" alt="big">"#);
-        let result = process_images(&html, &base, &http, &scheduler).await;
+        let result = process_html(&html, &base, &http, &scheduler).await;
         assert!(result.assets.is_empty());
         assert_eq!(result.warnings.len(), 1);
         assert_eq!(result.warnings[0].code, WarningCode::ImageTooLarge);
@@ -1172,7 +1193,7 @@ mod tests {
             <img src="https://user:pass@example.com/secret.png" alt="creds">
             <img src="ftp://example.com/file.png" alt="ftp">
         "#;
-        let result = process_images(html, &base, &http, &scheduler).await;
+        let result = process_html(html, &base, &http, &scheduler).await;
         assert!(result.assets.is_empty());
         assert_eq!(result.warnings.len(), 3);
         for warning in &result.warnings {
@@ -1199,7 +1220,7 @@ mod tests {
             <img src="{svg_b}" alt="b2">
         "#
         );
-        let result = process_images(&html, &base, &http, &scheduler).await;
+        let result = process_html(&html, &base, &http, &scheduler).await;
         assert_eq!(result.assets.len(), 2);
         assert_eq!(
             result.assets[0].url,

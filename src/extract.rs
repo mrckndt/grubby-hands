@@ -1,12 +1,17 @@
 //! Readability-style extraction, full-body cleanup, extraction fallback, and metadata discovery.
+//!
+//! Each page is parsed once: the base URL is read and boilerplate removed on that
+//! document, which then goes to Readability; its article is post-cleaned in place,
+//! content images are normalized, and the result is converted to Markdown once. Only a
+//! whole-body fallback parses the page again, because the main path consumed it.
 
-use dom_smoothie::{Article, Config, Metadata, Readability};
-use markup5ever_rcdom::Handle;
+use dom_query::{Document, NodeRef};
+use dom_smoothie::{Config, Metadata, Readability};
 use url::Url;
 
-use crate::dom::{self, descendants, detach, get_attr, is_element, serialize_children, set_attr};
+use crate::assets::ContentMarkdown;
+use crate::dom;
 use crate::error::{Warning, WarningCode};
-use crate::markdown;
 use crate::policy;
 
 /// Which extraction pipeline produced the cleaned content.
@@ -36,12 +41,11 @@ pub(crate) struct PageMetadata {
     pub published_at: Option<String>,
 }
 
-/// Result of extraction: cleaned HTML ready for image normalization plus metadata.
+/// Result of extraction: content Markdown with image placeholders, plus metadata.
 #[derive(Debug, Clone)]
 pub(crate) struct ExtractedContent {
     pub mode: ExtractionMode,
-    pub cleaned_html: String,
-    pub base_url: Url,
+    pub content: ContentMarkdown,
     pub metadata: PageMetadata,
     pub warnings: Vec<Warning>,
     pub usable: bool,
@@ -69,96 +73,33 @@ fn metadata_from_meta(meta: Metadata) -> PageMetadata {
     }
 }
 
-fn metadata_from_article(article: &Article) -> PageMetadata {
-    PageMetadata {
-        title: non_empty(&article.title),
-        byline: non_empty_opt(article.byline.clone()),
-        site_name: non_empty_opt(article.site_name.clone()),
-        published_at: non_empty_opt(article.published_time.clone()),
+/// Readability over an already parsed document. Built directly rather than through
+/// `Readability::with_document`, whose only failure is a document URL that is not
+/// absolute; `final_url` is always a validated absolute HTTP(S) URL.
+fn readability(doc: Document, final_url: &Url, config: Config) -> Readability {
+    Readability {
+        doc,
+        doc_url: Some(final_url.to_string()),
+        config,
     }
 }
 
-/// Lightweight metadata discovery used if Readability cannot process the document.
-fn fallback_metadata(html: &str) -> PageMetadata {
-    let dom = dom::parse_document_html(html);
-    let mut title = None;
-    let mut og_title = None;
-    let mut byline = None;
-    let mut site_name = None;
-    let mut published_at = None;
-    let mut stack = vec![dom.document.clone()];
-    while let Some(node) = stack.pop() {
-        if let Some(tag) = dom::element_name(&node) {
-            match tag.as_str() {
-                "title" if title.is_none() => {
-                    title = non_empty(&dom::text_collect(&node));
-                }
-                "meta" => {
-                    let key = get_attr(&node, "property")
-                        .or_else(|| get_attr(&node, "name"))
-                        .unwrap_or_default()
-                        .trim()
-                        .to_ascii_lowercase();
-                    let content = get_attr(&node, "content").unwrap_or_default();
-                    match key.as_str() {
-                        "og:title" | "twitter:title" if og_title.is_none() => {
-                            og_title = non_empty(&content);
-                        }
-                        "author" | "article:author" if byline.is_none() => {
-                            byline = non_empty(&content);
-                        }
-                        "og:site_name" | "application-name" if site_name.is_none() => {
-                            site_name = non_empty(&content);
-                        }
-                        "article:published_time"
-                        | "date"
-                        | "datepublished"
-                        | "pubdate"
-                        | "publishdate"
-                            if published_at.is_none() =>
-                        {
-                            published_at = non_empty(&content);
-                        }
-                        _ => {}
-                    }
-                }
-                _ => {}
-            }
-        }
-        let children = node.children.borrow();
-        for child in children.iter().rev() {
-            stack.push(child.clone());
-        }
-    }
-    PageMetadata {
-        title: og_title.or(title),
-        byline,
-        site_name,
-        published_at,
-    }
-}
-
-fn metadata_only(html: &str, final_url: &Url) -> PageMetadata {
-    match Readability::new(html, Some(final_url.as_str()), None) {
-        Ok(readability) => {
-            let json_ld = readability.parse_json_ld();
-            let meta = readability.get_article_metadata(json_ld);
-            metadata_from_meta(meta)
-        }
-        Err(_) => fallback_metadata(html),
-    }
+/// Readability metadata (meta tags and JSON-LD) of an unmodified document, which is
+/// handed back for further processing.
+fn document_metadata(doc: Document, final_url: &Url) -> (PageMetadata, Document) {
+    let readability = readability(doc, final_url, Config::default());
+    let meta = readability.get_article_metadata(readability.parse_json_ld());
+    (metadata_from_meta(meta), readability.doc)
 }
 
 /// Resolve the document base URL from the first `<base href>` (resolved against the
 /// final URL). As in browsers only the first `<base>` with an `href` counts; when it is
 /// empty, unparseable, or not HTTP(S), the final URL is the base.
-fn document_base_url(html: &str, final_url: &Url) -> Url {
-    let dom = dom::parse_document_html(html);
-    let first_href = descendants(&dom.document)
-        .into_iter()
-        .filter(|node| is_element(node, "base"))
-        .find_map(|node| get_attr(&node, "href"));
-    first_href
+fn document_base_url(doc: &Document, final_url: &Url) -> Url {
+    doc.select("base[href]")
+        .nodes()
+        .first()
+        .and_then(|base| base.attr("href"))
         .map(|href| href.trim().to_string())
         .filter(|href| !href.is_empty())
         .and_then(|href| final_url.join(&href).ok())
@@ -166,22 +107,32 @@ fn document_base_url(html: &str, final_url: &Url) -> Url {
         .unwrap_or_else(|| final_url.clone())
 }
 
-fn is_heading_tag(tag: &str) -> bool {
-    matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+/// Where links in the captured page resolve.
+struct PageUrls<'a> {
+    /// Document base URL (`<base href>` or the final URL).
+    base: Url,
+    /// Final URL of the captured page.
+    page: &'a Url,
 }
 
-fn is_non_content_tag(tag: &str) -> bool {
-    matches!(tag, "script" | "style" | "noscript" | "template")
+const HEADINGS: &str = "h1, h2, h3, h4, h5, h6";
+
+fn is_heading(node: &NodeRef<'_>) -> bool {
+    ["h1", "h2", "h3", "h4", "h5", "h6"]
+        .iter()
+        .any(|tag| node.has_name(tag))
 }
 
-fn is_full_cleanup_target(node: &Handle) -> bool {
-    let Some(tag) = dom::element_name(node) else {
-        return false;
-    };
-    if is_non_content_tag(&tag) {
-        return true;
+/// Replace `node` with its children.
+fn unwrap(node: &NodeRef<'_>) {
+    if let Some(first) = node.first_child() {
+        node.insert_siblings_before(&first);
     }
-    dom::is_hidden_element(node)
+    node.remove_from_parent();
+}
+
+fn is_full_cleanup_target(node: &NodeRef<'_>) -> bool {
+    dom::is_non_content(node) || dom::is_hidden(node)
 }
 
 const BOILERPLATE_MARKERS: &[&str] = &[
@@ -264,27 +215,18 @@ fn matched_boilerplate_markers(class_tokens: &[String], id: Option<&str>) -> Vec
     matched
 }
 
-fn contains_main_landmark(node: &Handle) -> bool {
-    dom::find_first(node, "main").is_some()
-}
-
-fn contains_descendant_article(node: &Handle) -> bool {
-    descendants(node)
-        .iter()
-        .any(|descendant| is_element(descendant, "article"))
-}
-
-fn is_main_cleanup_target(node: &Handle) -> bool {
-    let Some(tag) = dom::element_name(node) else {
-        return false;
-    };
-    if is_non_content_tag(&tag) || matches!(tag.as_str(), "nav" | "aside" | "footer" | "dialog") {
+fn is_main_cleanup_target(node: &NodeRef<'_>) -> bool {
+    if dom::is_non_content(node)
+        || ["nav", "aside", "footer", "dialog"]
+            .iter()
+            .any(|tag| node.has_name(tag))
+    {
         return true;
     }
-    if is_heading_tag(&tag) {
+    if is_heading(node) {
         return false;
     }
-    if let Some(role) = get_attr(node, "role")
+    if let Some(role) = node.attr("role")
         && matches!(
             role.trim().to_ascii_lowercase().as_str(),
             "navigation"
@@ -299,7 +241,8 @@ fn is_main_cleanup_target(node: &Handle) -> bool {
     {
         return true;
     }
-    let class_tokens: Vec<String> = get_attr(node, "class")
+    let class_tokens: Vec<String> = node
+        .attr("class")
         .map(|class| {
             class
                 .split_whitespace()
@@ -307,24 +250,26 @@ fn is_main_cleanup_target(node: &Handle) -> bool {
                 .collect()
         })
         .unwrap_or_default();
-    let id = get_attr(node, "id").map(|id| id.trim().to_ascii_lowercase());
+    let id = node.attr("id").map(|id| id.trim().to_ascii_lowercase());
     let matched = matched_boilerplate_markers(&class_tokens, id.as_deref());
     if matched.is_empty() {
         return false;
     }
-    if contains_main_landmark(node) {
+    // Layout wrappers around the main landmark (or the landmark itself) are kept, as are
+    // `sidebar` layouts around an article.
+    if node.has_name("main") || !dom::select(*node, "main").is_empty() {
         return false;
     }
-    if contains_descendant_article(node) && matched.iter().all(|marker| *marker == "sidebar") {
+    if matched.iter().all(|marker| *marker == "sidebar")
+        && !dom::select(*node, "article").is_empty()
+    {
         return false;
     }
     true
 }
 
-fn is_empty_anchor(node: &Handle) -> bool {
-    is_element(node, "a")
-        && descendants(node).is_empty()
-        && dom::text_collect(node).trim().is_empty()
+fn is_empty_anchor(node: &NodeRef<'_>) -> bool {
+    node.has_name("a") && node.first_element_child().is_none() && node.text().trim().is_empty()
 }
 
 /// Whether `href` points at a fragment of the captured page itself.
@@ -345,10 +290,11 @@ fn is_same_page_fragment(href: &str, base_url: &Url, page_url: &Url) -> bool {
     resolved == page
 }
 
-fn is_same_page_anchor(node: &Handle, base_url: &Url, page_url: &Url) -> bool {
-    is_element(node, "a")
-        && get_attr(node, "href")
-            .is_some_and(|href| is_same_page_fragment(&href, base_url, page_url))
+fn is_same_page_anchor(node: &NodeRef<'_>, urls: &PageUrls<'_>) -> bool {
+    node.has_name("a")
+        && node
+            .attr("href")
+            .is_some_and(|href| is_same_page_fragment(&href, &urls.base, urls.page))
 }
 
 /// Permalink glyphs that carry no content once a heading anchor is gone.
@@ -363,72 +309,50 @@ fn is_permalink_glyph(ch: char) -> bool {
 
 /// Same-page permalink anchors such as `<a href="#x">¶</a>` or icon-only
 /// `<a href="#x"><svg>...</svg></a>` that would render as noise links.
-fn is_decorative_fragment_anchor(node: &Handle, base_url: &Url, page_url: &Url) -> bool {
-    is_same_page_anchor(node, base_url, page_url)
-        && dom::text_collect(node).chars().all(is_permalink_glyph)
-        && !descendants(node)
-            .iter()
-            .any(|child| is_element(child, "img"))
+fn is_decorative_fragment_anchor(node: &NodeRef<'_>, urls: &PageUrls<'_>) -> bool {
+    is_same_page_anchor(node, urls)
+        && node.text().chars().all(is_permalink_glyph)
+        && dom::select(*node, "img").is_empty()
 }
 
-fn is_ignorable_child(node: &Handle) -> bool {
-    match &node.data {
-        markup5ever_rcdom::NodeData::Text { contents } => contents.borrow().trim().is_empty(),
-        markup5ever_rcdom::NodeData::Comment { .. } => true,
-        _ => false,
-    }
-}
-
-fn heading_elements(root: &Handle) -> Vec<Handle> {
-    descendants(root)
-        .into_iter()
-        .filter(|node| dom::element_name(node).is_some_and(|tag| is_heading_tag(&tag)))
-        .collect()
+fn is_ignorable_child(node: &NodeRef<'_>) -> bool {
+    node.is_comment() || (node.is_text() && node.text().trim().is_empty())
 }
 
 /// Headings whose only content is a link to their own fragment, such as
 /// `<h2><a href="#sign-in">Sign in</a></h2>`, become plain heading text.
-fn unwrap_heading_self_links(root: &Handle, base_url: &Url, page_url: &Url) {
-    for heading in heading_elements(root) {
-        let content: Vec<Handle> = heading
-            .children
-            .borrow()
-            .iter()
+fn unwrap_heading_self_links(root: NodeRef<'_>, urls: &PageUrls<'_>) {
+    for heading in dom::select(root, HEADINGS) {
+        let content: Vec<NodeRef<'_>> = heading
+            .children()
+            .into_iter()
             .filter(|child| !is_ignorable_child(child))
-            .cloned()
             .collect();
         if let [only] = content.as_slice()
-            && is_same_page_anchor(only, base_url, page_url)
+            && is_same_page_anchor(only, urls)
         {
-            dom::unwrap(only);
+            unwrap(only);
         }
     }
 }
 
-fn normalize_heading_buttons(root: &Handle) {
-    for heading in heading_elements(root) {
-        let buttons: Vec<Handle> = descendants(&heading)
-            .into_iter()
-            .filter(|node| is_element(node, "button"))
-            .collect();
-        for button in buttons {
-            dom::unwrap(&button);
-        }
+fn normalize_heading_buttons(root: NodeRef<'_>) {
+    for heading in dom::select(root, HEADINGS) {
+        heading.strip_elements(&["button"]);
     }
 }
 
-fn resolve_anchors(root: &Handle, base_url: &Url) {
-    for element in descendants(root) {
-        if (is_element(&element, "a") || is_element(&element, "area"))
-            && let Some(href) = get_attr(&element, "href")
-        {
-            let trimmed = href.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(joined) = base_url.join(trimmed) {
-                set_attr(&element, "href", joined.as_str());
-            }
+fn resolve_anchors(root: NodeRef<'_>, base_url: &Url) {
+    for element in dom::select(root, "a[href], area[href]") {
+        let Some(href) = element.attr("href") else {
+            continue;
+        };
+        let trimmed = href.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(joined) = base_url.join(trimmed) {
+            element.set_attr("href", joined.as_str());
         }
     }
 }
@@ -549,9 +473,9 @@ fn should_drop_readability_class_token(token: &str) -> bool {
     saw_marker
 }
 
-fn sanitize_readability_classes(root: &Handle) {
-    for element in descendants(root) {
-        let Some(class) = get_attr(&element, "class") else {
+fn sanitize_readability_classes(root: NodeRef<'_>) {
+    for element in dom::select(root, "[class]") {
+        let Some(class) = element.attr("class") else {
             continue;
         };
         let tokens: Vec<&str> = class.split_whitespace().collect();
@@ -564,9 +488,9 @@ fn sanitize_readability_classes(root: &Handle) {
             continue;
         }
         if kept.is_empty() {
-            dom::remove_attr(&element, "class");
+            element.remove_attr("class");
         } else {
-            set_attr(&element, "class", &kept.join(" "));
+            element.set_attr("class", &kept.join(" "));
         }
     }
 }
@@ -594,8 +518,8 @@ fn valid_language_hint(raw: &str) -> Option<String> {
     Some(lang)
 }
 
-fn class_language_hint(node: &Handle) -> Option<String> {
-    let class = get_attr(node, "class")?;
+fn class_language_hint(node: &NodeRef<'_>) -> Option<String> {
+    let class = node.attr("class")?;
     for token in class.split_whitespace() {
         let lower = token.to_ascii_lowercase();
         for prefix in ["language-", "lang-"] {
@@ -609,9 +533,9 @@ fn class_language_hint(node: &Handle) -> Option<String> {
     None
 }
 
-fn data_language_hint(node: &Handle) -> Option<String> {
+fn data_language_hint(node: &NodeRef<'_>) -> Option<String> {
     for name in ["data-lang", "data-language"] {
-        if let Some(value) = get_attr(node, name) {
+        if let Some(value) = node.attr(name) {
             let trimmed = value.trim();
             let raw = trimmed
                 .strip_prefix("language-")
@@ -623,6 +547,11 @@ fn data_language_hint(node: &Handle) -> Option<String> {
         }
     }
     None
+}
+
+fn class_attr_hint(node: &NodeRef<'_>) -> Option<String> {
+    node.attr("class")
+        .and_then(|class| class_attr_language_hint(&class))
 }
 
 fn class_attr_language_hint(class_attr: &str) -> Option<String> {
@@ -668,36 +597,26 @@ fn class_attr_language_hint(class_attr: &str) -> Option<String> {
 /// How many ancestors of a `pre` are searched for highlighter class hints.
 const LANGUAGE_HINT_ANCESTOR_LEVELS: usize = 2;
 
-fn detect_language_hint(pre: &Handle) -> Option<String> {
-    if let Some(lang) = data_language_hint(pre) {
+fn detect_language_hint(pre: &NodeRef<'_>) -> Option<String> {
+    if let Some(lang) = data_language_hint(pre).or_else(|| class_attr_hint(pre)) {
         return Some(lang);
     }
-    if let Some(class) = get_attr(pre, "class")
-        && let Some(lang) = class_attr_language_hint(&class)
-    {
-        return Some(lang);
-    }
-    for child in pre.children.borrow().iter() {
-        if is_element(child, "code") {
-            if let Some(lang) = data_language_hint(child) {
-                return Some(lang);
-            }
-            if let Some(class) = get_attr(child, "class")
-                && let Some(lang) = class_attr_language_hint(&class)
-            {
-                return Some(lang);
-            }
+    for code in pre.element_children() {
+        if code.has_name("code")
+            && let Some(lang) = data_language_hint(&code).or_else(|| class_attr_hint(&code))
+        {
+            return Some(lang);
         }
     }
     // Wrappers carry highlighter classes (`highlight-python3 > highlight > pre`), but
     // `data-lang` far up the tree is usually an i18n marker, so data attributes are only
     // read from the direct parent and classes from at most two ancestor levels.
-    let mut ancestor = dom::parent_of(pre);
+    let mut ancestor = pre.parent();
     for level in 0..LANGUAGE_HINT_ANCESTOR_LEVELS {
         let Some(node) = ancestor else {
             break;
         };
-        if is_element(&node, "body") || is_element(&node, "html") {
+        if node.has_name("body") || node.has_name("html") {
             break;
         }
         if level == 0
@@ -705,43 +624,36 @@ fn detect_language_hint(pre: &Handle) -> Option<String> {
         {
             return Some(lang);
         }
-        if let Some(class) = get_attr(&node, "class")
-            && let Some(lang) = class_attr_language_hint(&class)
-        {
+        if let Some(lang) = class_attr_hint(&node) {
             return Some(lang);
         }
-        ancestor = dom::parent_of(&node);
+        ancestor = node.parent();
     }
     None
 }
 
-fn annotate_code_languages(root: &Handle) {
-    let pres: Vec<Handle> = descendants(root)
-        .into_iter()
-        .filter(|node| is_element(node, "pre"))
-        .collect();
-    for pre in pres {
+fn annotate_code_languages(root: NodeRef<'_>) {
+    for pre in dom::select(root, "pre") {
         if class_language_hint(&pre).is_some() {
             continue;
         }
         let code_has_language = pre
-            .children
-            .borrow()
+            .element_children()
             .iter()
-            .any(|child| is_element(child, "code") && class_language_hint(child).is_some());
+            .any(|child| child.has_name("code") && class_language_hint(child).is_some());
         if code_has_language {
             continue;
         }
         let Some(lang) = detect_language_hint(&pre) else {
             continue;
         };
-        let class = match get_attr(&pre, "class") {
+        let class = match pre.attr("class") {
             Some(existing) if !existing.trim().is_empty() => {
                 format!("{} language-{lang}", existing.trim())
             }
             _ => format!("language-{lang}"),
         };
-        set_attr(&pre, "class", &class);
+        pre.set_attr("class", &class);
     }
 }
 
@@ -754,170 +666,120 @@ fn is_placeholder_var_text(text: &str) -> bool {
             .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || matches!(ch, '_' | '-'))
 }
 
-fn restore_code_placeholders(root: &Handle) {
-    let pres: Vec<Handle> = descendants(root)
-        .into_iter()
-        .filter(|node| is_element(node, "pre"))
-        .collect();
-    for pre in pres {
-        let vars: Vec<Handle> = descendants(&pre)
-            .into_iter()
-            .filter(|node| is_element(node, "var"))
-            .collect();
-        for var in vars {
-            let text = dom::text_collect(&var);
-            if !is_placeholder_var_text(&text) {
-                continue;
-            }
-            let replacement = format!("<{}>", text.trim());
-            let _ = dom::replace_with_text(&var, &replacement);
+fn restore_code_placeholders(root: NodeRef<'_>) {
+    for var in dom::select(root, "pre var") {
+        let text = var.text();
+        if !is_placeholder_var_text(&text) {
+            continue;
         }
+        let replacement = var.tree.new_text(format!("<{}>", text.trim()));
+        var.replace_with(&replacement);
     }
 }
 
-fn table_row_cells(row: &Handle) -> Vec<Handle> {
-    row.children
-        .borrow()
-        .iter()
-        .filter(|child| is_element(child, "td") || is_element(child, "th"))
-        .cloned()
+fn table_row_cells<'a>(row: &NodeRef<'a>) -> Vec<NodeRef<'a>> {
+    row.element_children()
+        .into_iter()
+        .filter(|child| child.has_name("td") || child.has_name("th"))
         .collect()
 }
 
-fn table_rows(table: &Handle) -> Vec<(Handle, bool)> {
+/// Rows of a table with whether each sits in its `<thead>`.
+fn table_rows<'a>(table: &NodeRef<'a>) -> Vec<(NodeRef<'a>, bool)> {
     let mut rows = Vec::new();
-    for child in table.children.borrow().iter() {
-        if is_element(child, "tr") {
-            rows.push((child.clone(), false));
-        } else if is_element(child, "thead") {
-            for row in child.children.borrow().iter() {
-                if is_element(row, "tr") {
-                    rows.push((row.clone(), true));
-                }
-            }
-        } else if is_element(child, "tbody") || is_element(child, "tfoot") {
-            for row in child.children.borrow().iter() {
-                if is_element(row, "tr") {
-                    rows.push((row.clone(), false));
-                }
-            }
+    for child in table.element_children() {
+        if child.has_name("tr") {
+            rows.push((child, false));
+        } else if child.has_name("thead") || child.has_name("tbody") || child.has_name("tfoot") {
+            let in_thead = child.has_name("thead");
+            rows.extend(
+                child
+                    .element_children()
+                    .into_iter()
+                    .filter(|row| row.has_name("tr"))
+                    .map(|row| (row, in_thead)),
+            );
         }
     }
     rows
 }
 
-fn normalize_tables(root: &Handle) {
-    let tables: Vec<Handle> = descendants(root)
-        .into_iter()
-        .filter(|node| is_element(node, "table"))
-        .collect();
-    for table in tables {
+fn normalize_tables(root: NodeRef<'_>) {
+    for table in dom::select(root, "table") {
         let has_thead = table
-            .children
-            .borrow()
+            .element_children()
             .iter()
-            .any(|child| is_element(child, "thead"));
+            .any(|child| child.has_name("thead"));
         let rows = table_rows(&table);
-        if rows.is_empty() {
+        let Some((first_row, _)) = rows.first() else {
             continue;
-        }
-        let preserve_first_header = if has_thead {
-            false
-        } else {
-            let first_cells = table_row_cells(&rows[0].0);
-            !first_cells.is_empty() && first_cells.iter().all(|cell| is_element(cell, "th"))
+        };
+        let preserve_first_header = !has_thead && {
+            let first_cells = table_row_cells(first_row);
+            !first_cells.is_empty() && first_cells.iter().all(|cell| cell.has_name("th"))
         };
         for (idx, (row, in_thead)) in rows.iter().enumerate() {
             for cell in table_row_cells(row) {
                 if *in_thead {
-                    if is_element(&cell, "td") {
-                        let _ = dom::rename_element(&cell, "th");
+                    if cell.has_name("td") {
+                        cell.rename("th");
                     }
-                } else if !(idx == 0 && preserve_first_header) && is_element(&cell, "th") {
-                    let _ = dom::rename_element(&cell, "td");
+                } else if !(idx == 0 && preserve_first_header) && cell.has_name("th") {
+                    cell.rename("td");
                 }
             }
         }
-        if !has_thead && !preserve_first_header {
-            let columns = rows
-                .iter()
-                .map(|(row, _)| table_row_cells(row).len())
-                .max()
-                .unwrap_or(0);
-            if columns == 0 {
-                continue;
-            }
-            let thead = dom::create_element("thead");
-            let header_row = dom::create_element("tr");
-            for _ in 0..columns {
-                let cell = dom::create_element("th");
-                dom::append_child(&header_row, cell);
-            }
-            dom::append_child(&thead, header_row);
-            let insert_at = table
-                .children
-                .borrow()
-                .iter()
-                .enumerate()
-                .filter(|(_, child)| is_element(child, "caption") || is_element(child, "colgroup"))
-                .map(|(idx, _)| idx + 1)
-                .max()
-                .unwrap_or(0);
-            dom::insert_child(&table, insert_at, thead);
+        if has_thead || preserve_first_header {
+            continue;
+        }
+        let columns = rows
+            .iter()
+            .map(|(row, _)| table_row_cells(row).len())
+            .max()
+            .unwrap_or(0);
+        if columns == 0 {
+            continue;
+        }
+        // GFM tables need a header row: add an empty one after any caption/colgroup.
+        let tree = table.tree;
+        let thead = tree.new_element("thead");
+        let header_row = tree.new_element("tr");
+        for _ in 0..columns {
+            header_row.append_child(&tree.new_element("th"));
+        }
+        thead.append_child(&header_row);
+        match table
+            .element_children()
+            .into_iter()
+            .rev()
+            .find(|child| child.has_name("caption") || child.has_name("colgroup"))
+        {
+            Some(preceding) => preceding.insert_after(&thead),
+            None => table.prepend_child(&thead),
         }
     }
 }
 
 fn clean_body(
-    body: &Handle,
-    base_url: &Url,
-    page_url: &Url,
-    should_remove: impl Fn(&Handle) -> bool,
+    body: NodeRef<'_>,
+    urls: &PageUrls<'_>,
+    should_remove: impl Fn(&NodeRef<'_>) -> bool,
 ) {
-    let targets: Vec<Handle> = descendants(body)
+    let targets: Vec<NodeRef<'_>> = dom::select(body, "*")
         .into_iter()
         .filter(|node| {
             should_remove(node)
                 || is_empty_anchor(node)
-                || is_decorative_fragment_anchor(node, base_url, page_url)
+                || is_decorative_fragment_anchor(node, urls)
         })
         .collect();
     for target in targets {
-        detach(&target);
+        target.remove_from_parent();
     }
     normalize_heading_buttons(body);
-    unwrap_heading_self_links(body, base_url, page_url);
+    unwrap_heading_self_links(body, urls);
     annotate_code_languages(body);
-    resolve_anchors(body, base_url);
-}
-
-/// Remove UI boilerplate from the original document body while keeping the head
-/// (title/meta/base) intact for Readability metadata and base-URL handling.
-fn preclean_main_document(html: &str, base_url: &Url, page_url: &Url) -> String {
-    let dom = dom::parse_document_html(html);
-    let body = dom::body_handle(&dom);
-    clean_body(&body, base_url, page_url, is_main_cleanup_target);
-    sanitize_readability_classes(&body);
-    serialize_children(&dom.document)
-}
-
-fn clean_html(html: &str, base_url: &Url, page_url: &Url, full: bool) -> String {
-    let dom = if full {
-        dom::parse_document_html(html)
-    } else {
-        dom::parse_fragment_html(html)
-    };
-    let body = dom::body_handle(&dom);
-    clean_body(&body, base_url, page_url, |node| {
-        if full {
-            is_full_cleanup_target(node)
-        } else {
-            is_main_cleanup_target(node)
-        }
-    });
-    restore_code_placeholders(&body);
-    normalize_tables(&body);
-    serialize_children(&body)
+    resolve_anchors(body, &urls.base);
 }
 
 /// Main-content text below this many non-whitespace characters counts as "too little"
@@ -928,13 +790,57 @@ const MIN_MAIN_TEXT_CHARS: usize = 200;
 /// too-short main extraction is replaced by whole-body conversion.
 const FALLBACK_FULL_TEXT_RATIO: usize = 5;
 
-/// Visible text size of cleaned HTML, counted in non-whitespace characters.
-fn text_chars(cleaned_html: &str) -> usize {
-    let dom = dom::parse_fragment_html(cleaned_html);
-    dom::text_collect(&dom::body_handle(&dom))
-        .chars()
-        .filter(|ch| !ch.is_whitespace())
-        .count()
+/// Cleaned, image-normalized content of one extraction attempt.
+struct Candidate {
+    content: ContentMarkdown,
+    /// Visible text size, counted in non-whitespace characters.
+    text_chars: usize,
+}
+
+/// Clean the content under `body` in place, normalize its images, and convert it to
+/// Markdown once.
+fn content_candidate(
+    body: NodeRef<'_>,
+    urls: &PageUrls<'_>,
+    should_remove: impl Fn(&NodeRef<'_>) -> bool,
+) -> Candidate {
+    clean_body(body, urls, should_remove);
+    restore_code_placeholders(body);
+    normalize_tables(body);
+    let text_chars = body.text().chars().filter(|ch| !ch.is_whitespace()).count();
+    Candidate {
+        content: ContentMarkdown::from_dom(body, &urls.base),
+        text_chars,
+    }
+}
+
+/// Readability main-content extraction. Boilerplate is removed from the body in place
+/// (the head stays intact for Readability metadata), and the article Readability finds
+/// is post-cleaned in its own document. `None` when Readability finds no article.
+fn main_extraction(doc: Document, urls: &PageUrls<'_>) -> Option<(PageMetadata, Candidate)> {
+    {
+        let body = doc.body().unwrap_or_else(|| doc.root());
+        clean_body(body, urls, is_main_cleanup_target);
+        sanitize_readability_classes(body);
+    }
+    let config = Config {
+        keep_classes: true,
+        ..Config::default()
+    };
+    let extracted = readability(doc, urls.page, config).extract().ok()?;
+    let metadata = metadata_from_meta(extracted.metadata);
+    let doc = extracted.document;
+    let root = doc.tree.get(&extracted.root)?;
+    let body = doc.body()?;
+    // Make the article root the only body child, as if its HTML had been parsed alone.
+    if root.id != body.id {
+        body.remove_children();
+        body.append_child(&root);
+    }
+    Some((
+        metadata,
+        content_candidate(body, urls, is_main_cleanup_target),
+    ))
 }
 
 fn extraction_fallback_warning() -> Warning {
@@ -944,105 +850,74 @@ fn extraction_fallback_warning() -> Warning {
     )
 }
 
+/// Whole-body conversion. Without `metadata` (full mode, or Readability found no
+/// article) it is read from the document first.
 fn full_body_extraction(
-    html: &str,
-    base_url: &Url,
-    page_url: &Url,
-    metadata: PageMetadata,
+    doc: Document,
+    urls: &PageUrls<'_>,
+    metadata: Option<PageMetadata>,
     mode: ExtractionMode,
-) -> ExtractedContent {
-    let cleaned_html = clean_html(html, base_url, page_url, true);
-    let markdown = markdown::html_to_markdown(&cleaned_html);
-    let usable = policy::has_usable_markdown(&markdown);
+) -> (ExtractedContent, usize) {
+    let (metadata, doc) = match metadata {
+        Some(metadata) => (metadata, doc),
+        None => document_metadata(doc, urls.page),
+    };
+    let body = doc.body().unwrap_or_else(|| doc.root());
+    let Candidate {
+        content,
+        text_chars,
+    } = content_candidate(body, urls, is_full_cleanup_target);
+    let usable = policy::has_usable_markdown(&content.markdown);
     let warnings = match mode {
         ExtractionMode::FallbackFull => vec![extraction_fallback_warning()],
         ExtractionMode::Main | ExtractionMode::Full => Vec::new(),
     };
-    ExtractedContent {
+    let extracted = ExtractedContent {
         mode,
-        cleaned_html,
-        base_url: base_url.clone(),
+        content,
         metadata,
         warnings,
         usable,
-    }
+    };
+    (extracted, text_chars)
 }
 
 /// Extract main content (or whole body) from decoded HTML.
 pub(crate) fn extract_content(html: &str, final_url: &Url, full: bool) -> ExtractedContent {
-    let base_url = document_base_url(html, final_url);
-
+    let doc = dom::parse_html(html);
+    let urls = PageUrls {
+        base: document_base_url(&doc, final_url),
+        page: final_url,
+    };
     if full {
-        return full_body_extraction(
-            html,
-            &base_url,
-            final_url,
-            metadata_only(html, final_url),
-            ExtractionMode::Full,
-        );
+        return full_body_extraction(doc, &urls, None, ExtractionMode::Full).0;
     }
 
-    let readability_config = Config {
-        keep_classes: true,
-        ..Config::default()
-    };
-    let precleaned = preclean_main_document(html, &base_url, final_url);
-    let readability = Readability::new(
-        precleaned.as_str(),
-        Some(final_url.as_str()),
-        Some(readability_config),
-    );
-    let main_attempt: Option<(PageMetadata, String)> = match readability {
-        Ok(mut readability) => match readability.parse() {
-            Ok(article) => {
-                let metadata = metadata_from_article(&article);
-                let content = article.content.to_string();
-                let cleaned = clean_html(&content, &base_url, final_url, false);
-                Some((metadata, cleaned))
-            }
-            Err(_) => None,
-        },
-        Err(_) => None,
-    };
-
-    let Some((metadata, cleaned)) = main_attempt else {
-        return full_body_extraction(
-            html,
-            &base_url,
-            final_url,
-            metadata_only(html, final_url),
-            ExtractionMode::FallbackFull,
-        );
-    };
-    let markdown = markdown::html_to_markdown(&cleaned);
-    if !policy::has_usable_markdown(&markdown) {
-        return full_body_extraction(
-            html,
-            &base_url,
-            final_url,
+    // The main attempt consumes the document, so a whole-body fallback parses again.
+    let fallback = |metadata| {
+        full_body_extraction(
+            dom::parse_html(html),
+            &urls,
             metadata,
             ExtractionMode::FallbackFull,
-        );
+        )
+    };
+    let Some((metadata, main)) = main_extraction(doc, &urls) else {
+        return fallback(None).0;
+    };
+    // Images never count toward usability, so the placeholder Markdown decides it.
+    if !policy::has_usable_markdown(&main.content.markdown) {
+        return fallback(Some(metadata)).0;
     }
-    let main_chars = text_chars(&cleaned);
-    if main_chars < MIN_MAIN_TEXT_CHARS {
-        let fallback = full_body_extraction(
-            html,
-            &base_url,
-            final_url,
-            metadata.clone(),
-            ExtractionMode::FallbackFull,
-        );
-        if fallback.usable
-            && text_chars(&fallback.cleaned_html) >= main_chars.max(1) * FALLBACK_FULL_TEXT_RATIO
-        {
-            return fallback;
+    if main.text_chars < MIN_MAIN_TEXT_CHARS {
+        let (full, full_chars) = fallback(Some(metadata.clone()));
+        if full.usable && full_chars >= main.text_chars.max(1) * FALLBACK_FULL_TEXT_RATIO {
+            return full;
         }
     }
     ExtractedContent {
         mode: ExtractionMode::Main,
-        cleaned_html: cleaned,
-        base_url,
+        content: main.content,
         metadata,
         warnings: Vec::new(),
         usable: true,
@@ -1079,7 +954,7 @@ mod tests {
         assert_eq!(result.mode, ExtractionMode::Full);
         assert!(result.usable);
         assert_eq!(result.metadata.title.as_deref(), Some("Full Page"));
-        let cleaned = &result.cleaned_html;
+        let cleaned = &result.content.markdown;
         assert!(cleaned.contains("Kept heading"));
         assert!(
             cleaned.contains("Navigation chrome"),
@@ -1108,13 +983,13 @@ mod tests {
         let html = r#"<html><head><base href="/base/"><title>Base</title></head>
             <body><article><p>Some readable content with a <a href="sub/page.html">link</a> and it keeps going with words.</p></article></body></html>"#;
         let result = extract_content(html, &url("https://example.com/original/page"), true);
-        assert_eq!(result.base_url.as_str(), "https://example.com/base/");
         assert!(
             result
-                .cleaned_html
-                .contains("https://example.com/base/sub/page.html"),
+                .content
+                .markdown
+                .contains("(https://example.com/base/sub/page.html)"),
             "{}",
-            result.cleaned_html
+            result.content.markdown
         );
     }
 
@@ -1146,7 +1021,7 @@ mod tests {
         );
         assert!(result.usable);
         assert!(result.warnings.is_empty());
-        let md = markdown::html_to_markdown(&result.cleaned_html);
+        let md = &result.content.markdown;
         assert!(md.contains("Code"), "{md}");
         assert!(md.contains("fn main()"), "{md}");
         assert_eq!(result.metadata.title.as_deref(), Some("Technical Guide"));
@@ -1167,10 +1042,11 @@ mod tests {
         assert_eq!(result.warnings[0].code, WarningCode::ExtractionFallback);
         assert!(
             result
-                .cleaned_html
+                .content
+                .markdown
                 .contains("Short note that readability discards as boilerplate")
         );
-        assert!(!result.cleaned_html.contains("Hidden boilerplate"));
+        assert!(!result.content.markdown.contains("Hidden boilerplate"));
         assert_eq!(result.metadata.title.as_deref(), Some("Thin"));
     }
 
@@ -1188,10 +1064,12 @@ mod tests {
     }
 
     fn cleanup_target_for_id(html: &str, id: &str) -> bool {
-        let dom = dom::parse_document_html(html);
-        let node = descendants(&dom.document)
-            .into_iter()
-            .find(|node| get_attr(node, "id").as_deref() == Some(id))
+        let doc = dom::parse_html(html);
+        let node = doc
+            .select(&format!("#{id}"))
+            .nodes()
+            .first()
+            .copied()
             .unwrap_or_else(|| panic!("missing element with id {id}"));
         is_main_cleanup_target(&node)
     }
@@ -1323,27 +1201,5 @@ mod tests {
                 "boilerplate region {id} must be removed"
             );
         }
-    }
-
-    #[test]
-    fn style_hidden_detection_cases() {
-        assert!(dom::style_declares_hidden("display: none"));
-        assert!(dom::style_declares_hidden(
-            "color:red; DISPLAY : NONE !important"
-        ));
-        assert!(dom::style_declares_hidden("display:none!important"));
-        assert!(dom::style_declares_hidden("visibility:hidden!important"));
-        assert!(dom::style_declares_hidden(
-            "color:red; DISPLAY:NONE ! important"
-        ));
-        assert!(dom::style_declares_hidden("visibility:hidden"));
-        assert!(!dom::style_declares_hidden(
-            "display: block; visibility: visible"
-        ));
-        assert!(!dom::style_declares_hidden("display: inline"));
-        assert!(!dom::style_declares_hidden("display:block!important"));
-        assert!(!dom::style_declares_hidden("visibility:visible!important"));
-        assert!(!dom::style_declares_hidden(""));
-        assert!(!dom::style_declares_hidden("aria-hidden: true"));
     }
 }

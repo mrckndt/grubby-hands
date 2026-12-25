@@ -291,13 +291,7 @@ async fn build_bundle(ctx: &RunContext, spec: BundleSpec<'_>) -> CaptureEntry {
         extra_warnings,
     } = spec;
 
-    let images = process_images(
-        &extracted.cleaned_html,
-        &extracted.base_url,
-        &ctx.http,
-        &ctx.scheduler,
-    )
-    .await;
+    let images = process_images(&extracted.content, &ctx.http, &ctx.scheduler).await;
 
     let mut warnings = extracted.warnings.clone();
     warnings.extend(extra_warnings);
