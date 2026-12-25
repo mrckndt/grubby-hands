@@ -176,11 +176,11 @@ pub(crate) fn parse_retry_after_at(value: &str, now: SystemTime) -> Option<Durat
 }
 
 /// Backoff before the first retry when the server sent no `Retry-After`.
-pub(crate) const BACKOFF_BASE: Duration = Duration::from_secs(1);
+const BACKOFF_BASE: Duration = Duration::from_secs(1);
 /// Upper bound for any jittered backoff delay.
-pub(crate) const BACKOFF_CAP: Duration = Duration::from_secs(10);
+const BACKOFF_CAP: Duration = Duration::from_secs(10);
 /// Jitter range applied to the exponential backoff, in percent of the base delay.
-pub(crate) const BACKOFF_JITTER_PERCENT: std::ops::RangeInclusive<u32> = 80..=120;
+const BACKOFF_JITTER_PERCENT: std::ops::RangeInclusive<u32> = 80..=120;
 
 /// Exponential backoff with jitter for a zero-based failed attempt index. Pages and
 /// assets share this policy.
@@ -278,7 +278,10 @@ impl PageFetchError {
             }
             Self::RetryAfterTooLong { status } => EntryError::with_status(
                 EntryErrorCode::RetryAfterTooLong,
-                "server requested a Retry-After delay longer than 60 seconds",
+                format!(
+                    "server requested a Retry-After delay longer than {} seconds",
+                    MAX_RETRY_AFTER.as_secs()
+                ),
                 *status,
             ),
             Self::BotChallenge { status } => EntryError::with_status(
@@ -288,7 +291,7 @@ impl PageFetchError {
             ),
             Self::TooManyRedirects => EntryError::new(
                 EntryErrorCode::TooManyRedirects,
-                "redirect chain exceeded 10 hops",
+                format!("redirect chain exceeded {MAX_REDIRECTS} hops"),
             ),
             Self::NonHttpUrl => EntryError::new(
                 EntryErrorCode::NonHttpUrl,
@@ -351,20 +354,23 @@ struct FetchRule<A> {
 type Fetched<A> = Result<(PageResponse, A), PageFetchFailure>;
 
 #[derive(Debug, Clone)]
-struct RetryableFailure {
-    status: Option<u16>,
-    reason: String,
-    retry_after: Option<Duration>,
-    final_url: Option<String>,
+enum RetryableFailure {
+    /// A retryable HTTP status at `final_url`.
+    Status {
+        status: u16,
+        reason: String,
+        retry_after: Option<Duration>,
+        final_url: String,
+    },
+    /// The request itself failed or timed out.
+    Request(String),
 }
 
 impl RetryableFailure {
-    fn request_failed(reason: String) -> Self {
-        Self {
-            status: None,
-            reason,
-            retry_after: None,
-            final_url: None,
+    fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Status { retry_after, .. } => *retry_after,
+            Self::Request(_) => None,
         }
     }
 }
@@ -464,18 +470,10 @@ impl HttpClient {
                 AttemptOutcome::Done(result) => return result,
                 AttemptOutcome::Retryable { failure, permit } => (failure, permit),
             };
-            let RetryableFailure {
-                status,
-                reason,
-                retry_after,
-                final_url,
-            } = failure;
-            let error = if attempt >= self.retries {
-                match status {
-                    Some(status) => PageFetchError::HttpStatus { status, reason },
-                    None => PageFetchError::RequestFailed(reason),
-                }
-            } else if let Some(delay) = next_retry_delay(attempt, retry_after) {
+            let retry_after = failure.retry_after();
+            if attempt < self.retries
+                && let Some(delay) = next_retry_delay(attempt, retry_after)
+            {
                 permit.set_cooldown(delay);
                 drop(permit);
                 // Wait out the retry delay before restarting from the original URL,
@@ -483,10 +481,25 @@ impl HttpClient {
                 tokio::time::sleep(delay).await;
                 attempt += 1;
                 continue;
-            } else {
-                PageFetchError::RetryAfterTooLong {
-                    status: status.unwrap_or(0),
-                }
+            }
+            // Out of retries, or (only possible with a status) Retry-After too long.
+            let (error, final_url) = match failure {
+                RetryableFailure::Request(reason) => (PageFetchError::RequestFailed(reason), None),
+                RetryableFailure::Status {
+                    status,
+                    reason,
+                    final_url,
+                    ..
+                } if attempt >= self.retries => (
+                    PageFetchError::HttpStatus { status, reason },
+                    Some(final_url),
+                ),
+                RetryableFailure::Status {
+                    status, final_url, ..
+                } => (
+                    PageFetchError::RetryAfterTooLong { status },
+                    Some(final_url),
+                ),
             };
             // Giving up: keep the host cooling down for the server's Retry-After
             // (capped) so later same-host requests do not fire at once.
@@ -580,11 +593,11 @@ impl HttpClient {
                 if is_retryable_status(status) {
                     let retry_after = header_str(&headers, "retry-after")
                         .and_then(|value| parse_retry_after_at(&value, SystemTime::now()));
-                    return Ok(Hop::Retryable(RetryableFailure {
-                        status: Some(status),
+                    return Ok(Hop::Retryable(RetryableFailure::Status {
+                        status,
                         reason,
                         retry_after,
-                        final_url: Some(current_final.clone()),
+                        final_url: current_final.clone(),
                     }));
                 }
                 return terminal(PageFetchError::HttpStatus { status, reason });
@@ -619,8 +632,8 @@ impl HttpClient {
         };
         match tokio::time::timeout(self.timeout, future).await {
             Ok(Ok(hop)) => hop,
-            Ok(Err(message)) => Hop::Retryable(RetryableFailure::request_failed(message)),
-            Err(_) => Hop::Retryable(RetryableFailure::request_failed(format!(
+            Ok(Err(message)) => Hop::Retryable(RetryableFailure::Request(message)),
+            Err(_) => Hop::Retryable(RetryableFailure::Request(format!(
                 "HTTP request timed out after {:?}",
                 self.timeout
             ))),

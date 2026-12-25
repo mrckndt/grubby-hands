@@ -159,13 +159,6 @@ fn invalid(message: impl Into<String>) -> ConfigError {
     ConfigError::new(ConfigErrorCode::InvalidInput, message)
 }
 
-fn unsupported_render_mode_error() -> ConfigError {
-    ConfigError::new(
-        ConfigErrorCode::UnsupportedRenderMode,
-        "forced browser rendering is unavailable in this HTTP-only build",
-    )
-}
-
 /// Validate configuration and inputs before any filesystem or network work, returning
 /// the deduplicated URLs in first-occurrence order.
 pub(crate) fn validate_config(
@@ -173,7 +166,10 @@ pub(crate) fn validate_config(
     config: &CaptureConfig,
 ) -> Result<Vec<ValidUrl>, ConfigError> {
     if config.render_mode == RenderMode::Always && !cfg!(feature = "browser") {
-        return Err(unsupported_render_mode_error());
+        return Err(ConfigError::new(
+            ConfigErrorCode::UnsupportedRenderMode,
+            "forced browser rendering is unavailable in this HTTP-only build",
+        ));
     }
     if urls.is_empty() {
         return Err(invalid("at least one URL is required"));

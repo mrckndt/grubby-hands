@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use pulldown_cmark::{
-    Alignment, Event, HeadingLevel, LinkType, MetadataBlockKind, Options, Parser, Tag, TagEnd,
+    Event, HeadingLevel, LinkType, MetadataBlockKind, Options, Parser, Tag, TagEnd,
 };
 
 /// The Markdown dialect read from pages and produced by conversion: CommonMark with
@@ -30,38 +30,24 @@ pub(crate) fn html_to_markdown(html: &str) -> String {
     }
 }
 
-/// Spaces and tabs around GFM table cell text; other whitespace is cell content.
-fn is_cell_padding(ch: char) -> bool {
-    matches!(ch, ' ' | '\t')
-}
-
-/// Rewrite every GFM table with one space of padding around each cell and `---`
-/// delimiters (alignment colons kept). Cell text and everything outside tables,
-/// including code blocks and container prefixes such as `> `, stay unchanged.
-pub(crate) fn compact_tables(markdown: &str) -> String {
+/// Compact the tables htmd writes with `pad_table_cells: false`: an empty cell
+/// (`|   |`) becomes `| |` and the minimal delimiter row (`| - | - |`) becomes
+/// `| --- | --- |`. htmd already writes every other cell as `| text |` and never
+/// writes alignments. Tables are found with the parser, so code blocks and container
+/// prefixes such as `> ` stay unchanged.
+fn compact_tables(markdown: &str) -> String {
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
-    let mut alignments: Vec<Alignment> = Vec::new();
+    let mut columns = 0;
     for (event, range) in Parser::new_ext(markdown, GFM).into_offset_iter() {
         match event {
-            Event::Start(Tag::Table(columns)) => alignments = columns,
-            // An empty span is a cell the row left out; it has no source to rewrite.
-            Event::End(TagEnd::TableCell) if !range.is_empty() => {
-                let text = markdown[range.clone()].trim_matches(is_cell_padding);
-                let after_pipe = markdown[..range.start].ends_with('|');
-                let before_pipe = markdown[range.end..].starts_with('|');
-                let cell = if text.is_empty() {
-                    if after_pipe || before_pipe { " " } else { "" }.to_string()
-                } else {
-                    format!(
-                        "{}{text}{}",
-                        if after_pipe { " " } else { "" },
-                        if before_pipe { " " } else { "" }
-                    )
-                };
-                edits.push((range, cell));
+            Event::Start(Tag::Table(alignments)) => columns = alignments.len(),
+            Event::End(TagEnd::TableCell)
+                if !range.is_empty() && markdown[range.clone()].trim_matches(' ').is_empty() =>
+            {
+                edits.push((range, " ".to_string()));
             }
             Event::End(TagEnd::TableHead) => {
-                if let Some(edit) = delimiter_row_edit(markdown, range.end, &alignments) {
+                if let Some(edit) = delimiter_row_edit(markdown, range.end, columns) {
                     edits.push(edit);
                 }
             }
@@ -79,37 +65,25 @@ pub(crate) fn compact_tables(markdown: &str) -> String {
     out
 }
 
-/// The compact rewrite of the delimiter row on the line starting at `line_start`
+/// The `| --- |` rewrite of the delimiter row on the line starting at `line_start`
 /// (right after a table's header row), past any container prefix.
 fn delimiter_row_edit(
     markdown: &str,
     line_start: usize,
-    alignments: &[Alignment],
+    columns: usize,
 ) -> Option<(Range<usize>, String)> {
     if line_start > 0 && !markdown[..line_start].ends_with('\n') {
         return None;
     }
     let rest = &markdown[line_start..];
     let line = &rest[..rest.find('\n').unwrap_or(rest.len())];
-    let start = line.find(['|', '-', ':'])?;
+    let start = line.find('|')?;
     let row = line[start..].trim_end();
-    let cells: Vec<&str> = alignments
-        .iter()
-        .map(|alignment| match alignment {
-            Alignment::None => "---",
-            Alignment::Left => ":---",
-            Alignment::Right => "---:",
-            Alignment::Center => ":---:",
-        })
-        .collect();
-    let compact = format!(
-        "{}{}{}",
-        if row.starts_with('|') { "| " } else { "" },
-        cells.join(" | "),
-        if row.ends_with('|') { " |" } else { "" }
-    );
     let begin = line_start + start;
-    Some((begin..begin + row.len(), compact))
+    Some((
+        begin..begin + row.len(),
+        format!("|{}", " --- |".repeat(columns)),
+    ))
 }
 
 /// A source Markdown document split at its leading YAML frontmatter block.
@@ -517,26 +491,27 @@ mod tests {
 
     #[test]
     fn tables_are_compacted_with_cell_text_unchanged() {
+        // htmd's `pad_table_cells: false` output shape.
         let padded = "Intro\n\n\
-| Name    | Note          |\n\
-| ------- | ------------- |\n\
-| `a\\|b` | x \\| y         |\n\
-|         |               |\n\
+| Name | Note |\n\
+| - | - |\n\
+| `a\\|b` | x \\| y |\n\
+|   |   |\n\
 \n\
 ```\n\
-| fenced  | table |\n\
-| ------- | ----- |\n\
+|   | table |\n\
+| - | - |\n\
 ```\n\
 \n\
-> | Quoted   | Right |\n\
-> |:-------- | ----: |\n\
-> | 1        | 2     |\n\
+> | Quoted | Right |\n\
+> | - | - |\n\
+> | 1 | 2 |\n\
 \n\
 - item\n\
 \n\
-\x20\x20| In list | :centered: |\n\
-\x20\x20| ------- | :--------: |\n\
-\x20\x20| v       | w          |\n";
+\x20\x20| In list |   |\n\
+\x20\x20| - | - |\n\
+\x20\x20| v | w |\n";
         let compact = "Intro\n\n\
 | Name | Note |\n\
 | --- | --- |\n\
@@ -544,18 +519,18 @@ mod tests {
 | | |\n\
 \n\
 ```\n\
-| fenced  | table |\n\
-| ------- | ----- |\n\
+|   | table |\n\
+| - | - |\n\
 ```\n\
 \n\
 > | Quoted | Right |\n\
-> | :--- | ---: |\n\
+> | --- | --- |\n\
 > | 1 | 2 |\n\
 \n\
 - item\n\
 \n\
-\x20\x20| In list | :centered: |\n\
-\x20\x20| --- | :---: |\n\
+\x20\x20| In list | |\n\
+\x20\x20| --- | --- |\n\
 \x20\x20| v | w |\n";
         assert_eq!(compact_tables(padded), compact);
         assert_eq!(compact_tables(compact), compact);
