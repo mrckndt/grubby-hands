@@ -2,7 +2,7 @@
 
 Capture public web pages as clean Markdown bundles for LLMs.
 
-It tries plain HTTP first and uses a headless browser only for JavaScript-rendered pages, or when you ask for it. Each page becomes a bundle with `index.md` (the file to give your model), `raw.html`, `metadata.json`, and any downloaded images. A manifest records the result for every URL.
+It tries plain HTTP first and uses a headless browser only for JavaScript-rendered pages, or when you ask for it. Each page becomes a bundle with `index.md` (the file to give your model), `raw.html`, `metadata.json`, and any downloaded images. Each run reports the result for every URL on stdout or as JSON with `--json`; each bundle's `metadata.json` is the persistent record for that URL.
 
 ## Install
 
@@ -55,13 +55,13 @@ grubby-hands install-browser [chromium|firefox|webkit]
 
 Durations accept `500ms`, `1s`, `2m`, and similar forms. `--render` and `--no-render` cannot be combined.
 
-Human output is one summary line per URL on stdout; progress and errors go to stderr. `--json` prints one object to stdout with the same shape as the manifest. Exit codes: `0` all URLs complete, `1` any URL partial or failed, `2` bad usage or configuration.
+Human output is one summary line per URL on stdout; progress and errors go to stderr. `--json` prints one run report object to stdout. Exit codes: `0` all URLs complete, `1` any URL partial or failed, `2` bad usage or configuration.
 
 ## Output
 
 ```text
 <destination>/
-  grubby-hands-manifest.json
+  .grubby-hands.lock
   <host>-<slug>-<hash8>/
     index.md
     metadata.json
@@ -71,6 +71,7 @@ Human output is one summary line per URL on stdout; progress and errors go to st
 
 - `index.md` is the file to give the model. It starts with small YAML frontmatter (title, source URL, final URL, fetch time, fetch mode), followed by the Markdown body.
 - `metadata.json` records status, fetch details, assets, and warnings. `raw.html` is the original HTML or rendered DOM. `assets/` holds images used by `index.md` and is omitted when empty.
+- There is no destination-level manifest. A run report is returned by the library, printed by `--json`, or printed as a summary on stdout, and is not persisted; failed and retained outcomes appear only in that run's report.
 - Reruns refetch and replace the previous bundle. If a rerun fails, the old bundle is kept and marked `retained: true`. Directories not created by the tool are never overwritten.
 - The destination also contains hidden `.grubby-hands.*` lock and temporary entries; leave those alone while a run is active.
 

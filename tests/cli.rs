@@ -5,7 +5,7 @@ use std::fs;
 use common::*;
 
 #[test]
-fn complete_http_capture_produces_bundle_manifest_and_json_report() {
+fn complete_http_capture_produces_bundle_and_json_report() {
     let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-content".to_vec();
     let svg_bytes = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect/></svg>".to_vec();
     let data_svg_bytes = b"<svg>data</svg>".to_vec();
@@ -112,9 +112,8 @@ fn complete_http_capture_produces_bundle_manifest_and_json_report() {
     );
     assert_eq!(bundle_name.rsplit('-').next().unwrap().len(), 8);
 
-    // Manifest equals the JSON report and lives at the destination root.
-    let manifest = read_json(&dest.join("grubby-hands-manifest.json"));
-    assert_eq!(manifest, report);
+    // The report is transient: no destination-root manifest file is written.
+    assert!(!dest.join("grubby-hands-manifest.json").exists());
 
     // Bundle layout.
     let bundle = dest.join(&bundle_name);
@@ -335,17 +334,17 @@ fn human_summary_shows_partial_and_retained_failure_markers() {
     );
     assert!(run.stdout.contains("partial"), "{}", run.stdout);
     assert!(run.stdout.contains("warnings: 1"), "{}", run.stdout);
-    assert!(run.stdout.contains("manifest:"), "{}", run.stdout);
+    assert!(!run.stdout.contains("manifest:"), "{}", run.stdout);
     assert!(
-        run.stdout.contains("grubby-hands-manifest.json"),
-        "{}",
-        run.stdout
+        !dest.join("grubby-hands-manifest.json").exists(),
+        "no destination-root manifest is written"
     );
-    let manifest = read_json(&dest.join("grubby-hands-manifest.json"));
-    let bundle = manifest["entries"][0]["bundle"]
-        .as_str()
+    let bundle = fs::read_dir(&dest)
         .unwrap()
-        .to_string();
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .find(|name| name.starts_with("127.0.0.1-"))
+        .expect("bundle directory");
     assert!(run.stdout.contains(&bundle), "{}", run.stdout);
 
     let run = run_cli(
@@ -373,11 +372,11 @@ fn human_summary_shows_partial_and_retained_failure_markers() {
     assert!(run.stdout.contains(&bundle), "{}", run.stdout);
     assert!(run.stdout.contains("http_status"), "{}", run.stdout);
     assert!(run.stdout.contains("warnings: 1"), "{}", run.stdout);
-    let manifest = read_json(&dest.join("grubby-hands-manifest.json"));
-    assert_eq!(manifest["entries"][0]["status"], "failed");
-    assert_eq!(manifest["entries"][0]["retained"], true);
-    assert_eq!(manifest["entries"][0]["bundle"], bundle);
-    assert_eq!(manifest["entries"][0]["warnings"], 1);
+    assert!(!run.stdout.contains("manifest:"), "{}", run.stdout);
+    assert!(!dest.join("grubby-hands-manifest.json").exists());
+    let metadata = read_json(&dest.join(&bundle).join("metadata.json"));
+    assert_eq!(metadata["status"], "partial");
+    assert_eq!(metadata["warnings"].as_array().unwrap().len(), 1);
 }
 
 fn server_port(url: &str) -> u16 {

@@ -1,16 +1,11 @@
-//! Run report types shared by the library and `--json`, and atomic manifest writing.
-
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
-use std::path::Path;
+//! Capture report types shared by the library and `--json`.
 
 use serde::{Deserialize, Serialize};
 
 use super::metadata::{SCHEMA_VERSION, tool_version};
 use crate::error::{EntryError, EntryErrorCode, EntryStatus, RunErrorCode, RunErrorInfo};
-use crate::naming::{MANIFEST_FILE, manifest_temp_name, nonce16};
 
-/// One URL's outcome in the run report and destination manifest.
+/// One URL's outcome in the run report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureEntry {
     /// URL string supplied by the caller.
@@ -98,7 +93,7 @@ impl CaptureEntry {
     }
 }
 
-/// Completed or partial run report matching `grubby-hands-manifest.json` and `--json` output.
+/// Completed or partial capture report matching `--json` output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureReport {
     /// Schema version (1).
@@ -135,93 +130,6 @@ impl CaptureReport {
             entries,
         }
     }
-}
-
-/// Serialize a report as pretty JSON with a trailing newline.
-pub(crate) fn report_json(report: &CaptureReport) -> Result<String, String> {
-    let mut text = serde_json::to_string_pretty(report)
-        .map_err(|err| format!("failed to serialize manifest: {err}"))?;
-    text.push('\n');
-    Ok(text)
-}
-
-/// Sync a directory where the platform supports it; unsupported errors are ignored.
-#[cfg(unix)]
-pub(crate) fn sync_dir(path: &Path) -> std::io::Result<()> {
-    match File::open(path).and_then(|dir| dir.sync_all()) {
-        Ok(()) => Ok(()),
-        Err(err)
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
-            ) =>
-        {
-            Ok(())
-        }
-        Err(err) => Err(err),
-    }
-}
-
-/// Sync a directory where the platform supports it.
-#[cfg(not(unix))]
-pub(crate) fn sync_dir(_path: &Path) -> std::io::Result<()> {
-    Ok(())
-}
-
-/// Atomically replace `<destination>/grubby-hands-manifest.json` via a temp file and rename.
-pub(crate) fn write_manifest_atomic(
-    destination: &Path,
-    report: &CaptureReport,
-) -> Result<(), String> {
-    let bytes = report_json(report)?;
-    let final_path = destination.join(MANIFEST_FILE);
-    let mut last_error = String::new();
-    let mut attempts = 0;
-    let (temp_path, mut file) = loop {
-        if attempts == 8 {
-            return Err(format!(
-                "failed to create a unique manifest temp file: {last_error}"
-            ));
-        }
-        attempts += 1;
-        let candidate = destination.join(manifest_temp_name(&nonce16()));
-        match OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&candidate)
-        {
-            Ok(file) => break (candidate, file),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                last_error = err.to_string();
-            }
-            Err(err) => {
-                return Err(format!(
-                    "failed to create manifest temp file in {}: {err}",
-                    destination.display()
-                ));
-            }
-        }
-    };
-    let write_result = (|| -> std::io::Result<()> {
-        file.write_all(bytes.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    drop(file);
-    if let Err(err) = write_result {
-        let _ = fs::remove_file(&temp_path);
-        return Err(format!("failed to write manifest temp file: {err}"));
-    }
-    if let Err(err) = fs::rename(&temp_path, &final_path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(format!("failed to replace manifest: {err}"));
-    }
-    if let Err(err) = sync_dir(destination) {
-        return Err(format!(
-            "failed to sync destination after manifest write: {err}"
-        ));
-    }
-    Ok(())
 }
 
 /// Construct a partial report carrying a run-level error.

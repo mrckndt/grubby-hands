@@ -4,8 +4,9 @@
 //! builds, captured in a real headless browser only when the page looks like a JavaScript
 //! shell or rendering is forced. Every captured page becomes a deterministic bundle
 //! directory containing `index.md` (the model input), `raw.html`, `metadata.json`, and an
-//! `assets/` directory when content images were saved. A destination-level manifest
-//! records every URL's outcome and retains the last good bundle when a rerun fails.
+//! `assets/` directory when content images were saved. A run returns a transient capture
+//! report with every URL's outcome; each bundle's `metadata.json` is the persistent
+//! per-URL record. A failed rerun retains the last good bundle.
 //!
 //! # Library usage
 //!
@@ -80,7 +81,7 @@ mod util;
 
 use std::future::Future;
 
-pub use bundle::manifest::{CaptureEntry, CaptureReport};
+pub use bundle::report::{CaptureEntry, CaptureReport};
 pub use config::{BrowserEngine, CaptureConfig, RenderMode};
 pub use error::{
     CaptureError, ConfigError, ConfigErrorCode, EntryError, EntryErrorCode, EntryStatus,
@@ -95,9 +96,8 @@ pub use error::{InstallError, InstallStage};
 /// Capture one or more explicit HTTP(S) URLs into bundles in the configured destination.
 ///
 /// Input and configuration are validated before any filesystem or network work. Per-URL
-/// failures are returned as entries in `Ok(report)` after the destination manifest is
-/// written. Run-level failures return [`CaptureError::Run`] with a partial report when any
-/// per-URL outcomes were finalized.
+/// failures are returned as entries in `Ok(report)`. Run-level failures return
+/// [`CaptureError::Run`] with a partial report when any per-URL outcomes were finalized.
 pub async fn capture(
     urls: &[String],
     config: &CaptureConfig,
@@ -105,8 +105,8 @@ pub async fn capture(
     pipeline::run_capture(urls, config).await
 }
 
-/// Convenience wrapper for a one-entry run. Writes and overwrites the destination manifest
-/// exactly like [`capture`].
+/// Convenience wrapper for a one-entry run. Equivalent to calling [`capture`] with a
+/// single URL.
 pub async fn capture_one(url: &str, config: &CaptureConfig) -> Result<CaptureReport, CaptureError> {
     let urls = [url.to_string()];
     capture(&urls, config).await

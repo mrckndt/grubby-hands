@@ -46,7 +46,7 @@ fn expect_run_error(
 }
 
 #[tokio::test]
-async fn async_capture_writes_bundle_manifest_and_report() {
+async fn async_capture_writes_bundle_and_returns_report() {
     let png = b"\x89PNG\r\n\x1a\nlibrary-png".to_vec();
     let png_for_handler = png.clone();
     let server = Server::new(move |req| match req.path.as_str() {
@@ -83,8 +83,10 @@ async fn async_capture_writes_bundle_manifest_and_report() {
     let bundle_name = entry.bundle.clone().unwrap();
     assert!(bundle_name.starts_with(&format!("127.0.0.1-{}-page-", server.port())));
 
-    let manifest = read_json(&dest.join("grubby-hands-manifest.json"));
-    assert_eq!(manifest, serde_json::to_value(&report).unwrap());
+    assert!(
+        !dest.join("grubby-hands-manifest.json").exists(),
+        "no destination-root manifest is written"
+    );
 
     let bundle = dest.join(&bundle_name);
     let raw = fs::read(bundle.join("raw.html")).unwrap();
@@ -127,11 +129,13 @@ async fn relative_destination_display_is_lexically_normalized() {
         .unwrap();
     let expected = dir.join("dest/sub");
     assert_eq!(report.destination, expected.to_str().unwrap());
-    assert!(expected.join("grubby-hands-manifest.json").is_file());
+    let bundle = expected.join(report.entries[0].bundle.as_ref().unwrap());
+    assert!(bundle.join("metadata.json").is_file());
+    assert!(!expected.join("grubby-hands-manifest.json").exists());
 }
 
 #[tokio::test]
-async fn capture_one_writes_single_entry_manifest_overwriting_prior_manifest() {
+async fn capture_one_returns_single_entry_report_without_writing_root_manifest() {
     let server = Server::new(|req| match req.path.as_str() {
         "/one" => Response::html(article_html("One")),
         "/two" => Response::html(article_html("Two")),
@@ -143,20 +147,22 @@ async fn capture_one_writes_single_entry_manifest_overwriting_prior_manifest() {
     let u1 = server.url("/one");
     let u2 = server.url("/two");
 
-    let report = grubby_hands::capture(&[u1.clone(), u2.clone()], &config)
+    let first = grubby_hands::capture(&[u1.clone(), u2.clone()], &config)
         .await
         .unwrap();
-    assert_eq!(report.entries.len(), 2);
-    let manifest = read_json(&dest.join("grubby-hands-manifest.json"));
-    assert_eq!(manifest["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(first.entries.len(), 2);
+    let u1_bundle = first.entries[0].bundle.clone().unwrap();
+    let u2_bundle = first.entries[1].bundle.clone().unwrap();
+    assert!(!dest.join("grubby-hands-manifest.json").exists());
 
     let report = grubby_hands::capture_one(&u2, &config).await.unwrap();
     assert_eq!(report.entries.len(), 1);
     assert_eq!(report.entries[0].source_url, u2);
     assert_eq!(report.entries[0].status, EntryStatus::Complete);
-    let manifest = read_json(&dest.join("grubby-hands-manifest.json"));
-    assert_eq!(manifest["entries"].as_array().unwrap().len(), 1);
-    assert_eq!(manifest, serde_json::to_value(&report).unwrap());
+    assert!(!dest.join("grubby-hands-manifest.json").exists());
+    let u1_metadata = read_json(&dest.join(&u1_bundle).join("metadata.json"));
+    assert_eq!(u1_metadata["source_url"], u1);
+    assert!(dest.join(&u2_bundle).join("metadata.json").is_file());
 }
 
 #[test]
@@ -169,8 +175,7 @@ fn blocking_facade_works_from_synchronous_code() {
     let report = grubby_hands::capture_one_blocking(&url, &config).unwrap();
     assert_eq!(report.entries.len(), 1);
     assert_eq!(report.entries[0].status, EntryStatus::Complete);
-    let manifest = read_json(&dest.join("grubby-hands-manifest.json"));
-    assert_eq!(manifest, serde_json::to_value(&report).unwrap());
+    assert!(!dest.join("grubby-hands-manifest.json").exists());
     let bundle = dest.join(report.entries[0].bundle.as_ref().unwrap());
     assert!(bundle.join("index.md").is_file());
     assert_eq!(
@@ -192,8 +197,7 @@ async fn blocking_facade_works_inside_active_tokio_runtime_without_panicking() {
     assert_eq!(report.entries[0].status, EntryStatus::Complete);
     let report = grubby_hands::capture_one_blocking(&url, &config).unwrap();
     assert_eq!(report.entries.len(), 1);
-    let manifest = read_json(&dest.join("grubby-hands-manifest.json"));
-    assert_eq!(manifest, serde_json::to_value(&report).unwrap());
+    assert!(!dest.join("grubby-hands-manifest.json").exists());
 }
 
 #[tokio::test]
@@ -274,7 +278,7 @@ async fn per_url_failures_are_entries_and_run_level_errors_carry_partial_reports
     let u_good = server.url("/good");
     let u_missing = server.url("/missing");
 
-    // Per-URL failures are entries in Ok(report) and the manifest is written.
+    // Per-URL failures are entries in Ok(report).
     let dest = dir.join("mixed");
     let config = quiet_config(&dest);
     let report = grubby_hands::capture(&[u_good.clone(), u_missing.clone()], &config)
@@ -290,8 +294,7 @@ async fn per_url_failures_are_entries_and_run_level_errors_carry_partial_reports
     let err = report.entries[1].error.as_ref().unwrap();
     assert_eq!(err.code, EntryErrorCode::HttpStatus);
     assert_eq!(err.http_status, Some(404));
-    let manifest = read_json(&dest.join("grubby-hands-manifest.json"));
-    assert_eq!(manifest, serde_json::to_value(&report).unwrap());
+    assert!(!dest.join("grubby-hands-manifest.json").exists());
 
     // destination_unusable -> Run error without entries.
     let file_dest = dir.join("a-file");
@@ -311,45 +314,6 @@ async fn per_url_failures_are_entries_and_run_level_errors_carry_partial_reports
     );
     assert_eq!(code, RunErrorCode::DestinationLockFailed);
     assert!(partial.is_none());
-
-    // manifest_write_failed -> Run error carrying finalized entries in order.
-    let manifest_dest = dir.join("manifest-blocked");
-    fs::create_dir_all(manifest_dest.join("grubby-hands-manifest.json")).unwrap();
-    fs::write(
-        manifest_dest
-            .join("grubby-hands-manifest.json")
-            .join("sentinel"),
-        b"x",
-    )
-    .unwrap();
-    let (code, message, partial) = expect_run_error(
-        grubby_hands::capture(
-            &[u_good.clone(), u_missing.clone()],
-            &quiet_config(&manifest_dest),
-        )
-        .await,
-    );
-    assert_eq!(code, RunErrorCode::ManifestWriteFailed);
-    assert!(!message.is_empty());
-    let partial = partial.expect("manifest failure carries a partial report");
-    assert_eq!(
-        partial.error.as_ref().unwrap().code,
-        RunErrorCode::ManifestWriteFailed
-    );
-    assert_eq!(partial.entries.len(), 2);
-    assert_eq!(partial.entries[0].source_url, u_good);
-    assert_eq!(partial.entries[0].status, EntryStatus::Complete);
-    assert_eq!(partial.entries[1].source_url, u_missing);
-    assert_eq!(partial.entries[1].status, EntryStatus::Failed);
-    // The bundle from the completed URL exists, while the manifest placeholder is untouched.
-    let bundle = manifest_dest.join(partial.entries[0].bundle.as_ref().unwrap());
-    assert!(bundle.join("index.md").is_file());
-    assert!(
-        manifest_dest
-            .join("grubby-hands-manifest.json")
-            .join("sentinel")
-            .is_file()
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -383,8 +347,7 @@ async fn runs_sharing_destination_serialize_and_different_destinations_run_concu
         1,
         "same-destination runs must serialize"
     );
-    let manifest = read_json(&shared_dest.join("grubby-hands-manifest.json"));
-    assert_eq!(manifest["entries"].as_array().unwrap().len(), 1);
+    assert!(!shared_dest.join("grubby-hands-manifest.json").exists());
     let shared_bundles: Vec<_> = fs::read_dir(&shared_dest)
         .unwrap()
         .filter_map(Result::ok)
@@ -481,7 +444,6 @@ fn public_error_status_and_report_types_serialize_as_specified() {
             RunErrorCode::DestinationLockFailed,
             "destination_lock_failed",
         ),
-        (RunErrorCode::ManifestWriteFailed, "manifest_write_failed"),
         (RunErrorCode::InternalError, "internal_error"),
     ];
     for (code, wire) in run_errors {

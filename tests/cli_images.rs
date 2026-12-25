@@ -551,9 +551,8 @@ fn data_uris_blob_and_credentialed_sources_are_bounded_and_classified() {
     assert!(body.contains(assets[2]["path"].as_str().unwrap()), "{body}");
     assert!(body.len() < 5000, "failed markers keep Markdown bounded");
 
-    // Full data payloads never appear in index.md, metadata.json, or the manifest.
+    // Full data payloads never appear in index.md or metadata.json.
     let metadata_text = fs::read_to_string(bundle.join("metadata.json")).unwrap();
-    let manifest_text = fs::read_to_string(dest.join("grubby-hands-manifest.json")).unwrap();
     for forbidden in [
         png_uri.as_str(),
         plain_payload.as_str(),
@@ -569,15 +568,11 @@ fn data_uris_blob_and_credentialed_sources_are_bounded_and_classified() {
             !metadata_text.contains(forbidden),
             "data payload leaked to metadata: {forbidden}"
         );
-        assert!(
-            !manifest_text.contains(forbidden),
-            "data payload leaked to manifest: {forbidden}"
-        );
     }
     let plain_fragment = b64(b"secret plain data payload");
     assert!(!index_text.contains(&plain_fragment));
     assert!(!metadata_text.contains(&plain_fragment));
-    assert!(!manifest_text.contains(&plain_fragment));
+    assert!(!dest.join("grubby-hands-manifest.json").exists());
 }
 
 #[test]
@@ -818,9 +813,8 @@ fn oversized_data_image_is_bounded_in_outputs() {
         "index output stays bounded by the marker"
     );
     let metadata_text = fs::read_to_string(bundle.join("metadata.json")).unwrap();
-    let manifest_text = fs::read_to_string(dest.join("grubby-hands-manifest.json")).unwrap();
     assert!(!index_text.contains(&uri));
     assert!(!metadata_text.contains(&uri));
-    assert!(!manifest_text.contains(&uri));
+    assert!(!dest.join("grubby-hands-manifest.json").exists());
     assert!(!index_text.contains(&b64(&big[..128])));
 }

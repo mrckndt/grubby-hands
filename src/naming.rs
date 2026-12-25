@@ -14,16 +14,10 @@ use crate::util::media_type_essence;
 
 /// Persistent destination lock file name.
 pub(crate) const LOCK_FILE: &str = ".grubby-hands.lock";
-/// Destination-level manifest file name.
-pub(crate) const MANIFEST_FILE: &str = "grubby-hands-manifest.json";
 /// Staging directory prefix.
 pub(crate) const STAGING_PREFIX: &str = ".grubby-hands.staging.";
 /// Trash directory prefix.
 pub(crate) const TRASH_PREFIX: &str = ".grubby-hands.trash.";
-/// Manifest temp file prefix.
-pub(crate) const MANIFEST_TEMP_PREFIX: &str = ".grubby-hands.manifest.";
-/// Manifest temp file suffix.
-pub(crate) const MANIFEST_TEMP_SUFFIX: &str = ".tmp";
 /// Why a URL was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UrlReject {
@@ -208,17 +202,6 @@ pub(crate) fn parse_trash_name(name: &str) -> Option<&str> {
     parse_reserved_bundle_name(name, TRASH_PREFIX)
 }
 
-/// Whether a name is an exact manifest temp file name.
-pub(crate) fn is_manifest_temp_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix(MANIFEST_TEMP_PREFIX) else {
-        return false;
-    };
-    let Some(nonce) = rest.strip_suffix(MANIFEST_TEMP_SUFFIX) else {
-        return false;
-    };
-    is_nonce16(nonce)
-}
-
 /// Format a staging directory name for a bundle.
 pub(crate) fn staging_name(bundle: &str, nonce: &str) -> String {
     format!("{STAGING_PREFIX}{bundle}.{nonce}")
@@ -227,11 +210,6 @@ pub(crate) fn staging_name(bundle: &str, nonce: &str) -> String {
 /// Format a trash directory name for a bundle.
 pub(crate) fn trash_name(bundle: &str, nonce: &str) -> String {
     format!("{TRASH_PREFIX}{bundle}.{nonce}")
-}
-
-/// Format a manifest temp file name.
-pub(crate) fn manifest_temp_name(nonce: &str) -> String {
-    format!("{MANIFEST_TEMP_PREFIX}{nonce}{MANIFEST_TEMP_SUFFIX}")
 }
 
 /// Lexically normalize a destination path for display: forward slashes, `.` and `..`
@@ -506,7 +484,6 @@ mod tests {
             Some(bundle)
         );
         assert_eq!(parse_trash_name(&trash_name(bundle, nonce)), Some(bundle));
-        assert!(is_manifest_temp_name(&manifest_temp_name(nonce)));
         assert!(
             parse_staging_name(&format!(".grubby-hands.staging.{bundle}.0123456789ABCDEF"))
                 .is_none()
@@ -516,16 +493,13 @@ mod tests {
         assert!(
             parse_staging_name(&format!(".grubby-hands.staging.{bundle}.{nonce}.extra")).is_none()
         );
-        assert!(!is_manifest_temp_name(&format!(
-            ".grubby-hands.manifest.{nonce}.tmp.x"
-        )));
-        assert!(!is_manifest_temp_name(&format!(
-            ".grubby-hands.manifest.{}.tmp",
-            "0".repeat(17)
-        )));
         assert!(parse_trash_name(".grubby-hands.trash.-bad.0123456789abcdef").is_some());
         assert!(parse_trash_name(".grubby-hands.trash.Bad.0123456789abcdef").is_none());
         assert!(parse_trash_name(".grubby-hands.lock").is_none());
+        assert!(
+            parse_trash_name(".grubby-hands.manifest.0123456789abcdef.tmp").is_none(),
+            "legacy manifest temp names are ordinary unknown entries"
+        );
     }
 
     #[test]

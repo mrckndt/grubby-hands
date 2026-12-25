@@ -21,7 +21,7 @@ use crate::http::{HttpClient, ImageFetchError, MAX_IMAGE_BYTES, Scheduler};
 use crate::markdown;
 use crate::naming;
 
-/// Asset metadata recorded in `metadata.json` and the manifest-adjacent bundle contract.
+/// Asset metadata recorded in `metadata.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AssetMetadata {
     pub url: String,

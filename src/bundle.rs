@@ -1,8 +1,8 @@
 //! Destination locking, exact-name orphan recovery, ownership checks, crash-safe
 //! staging/trash replacement, and bundle file writing.
 
-pub(crate) mod manifest;
 pub(crate) mod metadata;
+pub(crate) mod report;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -10,7 +10,6 @@ use std::path::{Component, Path, PathBuf};
 
 use fs2::FileExt;
 
-use self::manifest::sync_dir;
 use crate::assets::AssetFile;
 use crate::error::RunErrorCode;
 use crate::naming::{self, LOCK_FILE, destination_display, parse_staging_name, parse_trash_name};
@@ -186,14 +185,6 @@ pub(crate) fn recover_orphans(destination: &Path) -> Result<(), String> {
             }
             continue;
         }
-        if naming::is_manifest_temp_name(name) {
-            if file_type.is_file() {
-                fs::remove_file(&path).map_err(|err| {
-                    format!("failed to remove manifest temp {}: {err}", path.display())
-                })?;
-            }
-            continue;
-        }
         // Everything else (including .grubby-hands.lock and non-matching .grubby-hands.*) is left untouched.
     }
     Ok(())
@@ -319,6 +310,29 @@ pub(crate) fn create_staging(destination: &Path, bundle_name: &str) -> Result<Pa
         }
     }
     Err("failed to create a unique staging directory".to_string())
+}
+
+/// Sync a directory where the platform supports it; unsupported errors are ignored.
+#[cfg(unix)]
+fn sync_dir(path: &Path) -> std::io::Result<()> {
+    match File::open(path).and_then(|dir| dir.sync_all()) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Sync a directory where the platform supports it.
+#[cfg(not(unix))]
+fn sync_dir(_path: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn write_synced_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -536,7 +550,7 @@ mod tests {
     }
 
     #[test]
-    fn orphan_recovery_removes_restores_and_ignores_exact_patterns() {
+    fn orphan_recovery_removes_restores_and_leaves_other_entries_untouched() {
         let dir = TestDir::new("orphans");
         let dest = &dir.0;
         let bundle = "example.com-page-1a2b3c4d";
@@ -560,8 +574,10 @@ mod tests {
         let trash_existing = dest.join(naming::trash_name(existing_name, nonce));
         fs::create_dir(&trash_existing).unwrap();
 
-        // Manifest temp regular file -> removed.
-        let manifest_tmp = dest.join(naming::manifest_temp_name(nonce));
+        // Legacy root manifest and manifest temp files are ordinary untouched entries.
+        let legacy_manifest = dest.join("grubby-hands-manifest.json");
+        fs::write(&legacy_manifest, b"{\"legacy\":true}\n").unwrap();
+        let manifest_tmp = dest.join(".grubby-hands.manifest.0123456789abcdef.tmp");
         fs::write(&manifest_tmp, b"{}").unwrap();
 
         // Lock file preserved; unrelated reserved and non-reserved entries untouched.
@@ -590,7 +606,10 @@ mod tests {
         assert!(dest.join(restored_name).join("index.md").exists());
         assert!(!trash_existing.exists());
         assert!(target.is_dir());
-        assert!(!manifest_tmp.exists());
+        assert!(legacy_manifest.is_file());
+        assert_eq!(fs::read(&legacy_manifest).unwrap(), b"{\"legacy\":true}\n");
+        assert!(manifest_tmp.is_file());
+        assert_eq!(fs::read(&manifest_tmp).unwrap(), b"{}");
         assert!(lock.exists());
         assert!(other_reserved.exists());
         assert!(non_matching_staging.is_dir());

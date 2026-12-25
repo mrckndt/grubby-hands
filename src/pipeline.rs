@@ -1,5 +1,5 @@
 //! Run orchestration: per-URL policy dispatch, extraction, images, bundle assembly,
-//! retention, and manifest writing.
+//! retention, and the transient run report.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,8 +11,8 @@ use tokio::task::JoinSet;
 use url::Url;
 
 use crate::assets::process_images;
-use crate::bundle::manifest::{CaptureEntry, CaptureReport, partial_report, write_manifest_atomic};
 use crate::bundle::metadata::{BundleMetadata, ExtractionInfo, FetchInfo};
+use crate::bundle::report::{CaptureEntry, CaptureReport, partial_report};
 use crate::bundle::{
     ReplaceOutcome, TargetState, create_staging, inspect_target, lock_destination_blocking,
     replace_staged_bundle, write_staging_bundle,
@@ -203,35 +203,8 @@ pub(crate) async fn run_capture(
         ));
     }
 
-    let finished_at = now_rfc3339();
-    let report = CaptureReport::new(
-        display.clone(),
-        started_at.clone(),
-        finished_at,
-        None,
-        finalized,
-    );
-
-    let write_dest = destination.clone();
-    let report_for_write = report.clone();
-    let write_result =
-        tokio::task::spawn_blocking(move || write_manifest_atomic(&write_dest, &report_for_write))
-            .await;
-    let (code, message) = match write_result {
-        Ok(Ok(())) => return Ok(report),
-        Ok(Err(message)) => (RunErrorCode::ManifestWriteFailed, message),
-        Err(join_err) => (
-            RunErrorCode::InternalError,
-            format!("manifest write task failed: {join_err}"),
-        ),
-    };
-    Err(run_failure_with_finalized(
-        &display,
-        &started_at,
-        code,
-        message,
-        report.entries.clone(),
-    ))
+    let report = CaptureReport::new(display, started_at, now_rfc3339(), None, finalized);
+    Ok(report)
 }
 
 async fn drain_completed_outcomes(
@@ -765,7 +738,7 @@ async fn process_forced(ctx: &RunContext, url: &ValidUrl, bundle_name: &str) -> 
 #[cfg(test)]
 mod outcome_tests {
     use super::*;
-    use crate::bundle::manifest::CaptureEntry;
+    use crate::bundle::report::CaptureEntry;
     use crate::error::EntryErrorCode;
 
     #[tokio::test]

@@ -71,9 +71,7 @@ fn hidden_reserved_entries(dest: &Path) -> Vec<String> {
         .filter_map(Result::ok)
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|name| {
-            name.starts_with(".grubby-hands.staging.")
-                || name.starts_with(".grubby-hands.trash.")
-                || (name.starts_with(".grubby-hands.manifest.") && name.ends_with(".tmp"))
+            name.starts_with(".grubby-hands.staging.") || name.starts_with(".grubby-hands.trash.")
         })
         .collect()
 }
@@ -387,7 +385,7 @@ fn revalidation_collision_when_target_changes_mid_run() {
 }
 
 #[test]
-fn orphan_recovery_restores_removes_and_ignores_exact_reserved_names() {
+fn orphan_recovery_restores_removes_and_leaves_other_entries_untouched() {
     let server = Server::new(|_| Response::html(article_html()));
     let dir = TestDir::new("orphans-cli");
     let dest = dir.join("dest");
@@ -414,6 +412,8 @@ fn orphan_recovery_restores_removes_and_ignores_exact_reserved_names() {
     fs::create_dir_all(&trash_existing).unwrap();
     fs::write(trash_existing.join("junk"), b"junk").unwrap();
 
+    let legacy_manifest = dest.join("grubby-hands-manifest.json");
+    fs::write(&legacy_manifest, b"{\"legacy\":true}\n").unwrap();
     let manifest_tmp = dest.join(".grubby-hands.manifest.0123456789abcdef.tmp");
     fs::write(&manifest_tmp, b"{}").unwrap();
     let lock_marker = dest.join(".grubby-hands.lock");
@@ -472,7 +472,10 @@ fn orphan_recovery_restores_removes_and_ignores_exact_reserved_names() {
         fs::read(existing_target.join("marker")).unwrap(),
         b"existing"
     );
-    assert!(!manifest_tmp.exists());
+    assert!(legacy_manifest.is_file());
+    assert_eq!(fs::read(&legacy_manifest).unwrap(), b"{\"legacy\":true}\n");
+    assert!(manifest_tmp.is_file());
+    assert_eq!(fs::read(&manifest_tmp).unwrap(), b"{}");
     assert!(lock_marker.is_file());
     assert_eq!(fs::read(&lock_marker).unwrap(), b"lock-marker");
     assert!(unrelated_reserved.is_file());
@@ -565,9 +568,9 @@ fn destination_lock_contention_waits_then_succeeds() {
 }
 
 #[test]
-fn manifest_write_failure_emits_partial_json_and_keeps_on_disk_state() {
+fn root_manifest_named_directory_is_untouched_and_run_succeeds() {
     let server = Server::new(|_| Response::html(article_html()));
-    let dir = TestDir::new("manifest-write");
+    let dir = TestDir::new("manifest-named-dir");
     let dest = dir.join("dest");
     fs::create_dir_all(&dest).unwrap();
     let manifest_dir = dest.join("grubby-hands-manifest.json");
@@ -589,36 +592,30 @@ fn manifest_write_failure_emits_partial_json_and_keeps_on_disk_state() {
     );
     assert_eq!(
         run.code(),
-        1,
+        0,
         "stdout:\n{}\nstderr:\n{}",
         run.stdout,
         run.stderr
     );
     let report = run.json();
-    assert_eq!(report["error"]["code"], "manifest_write_failed");
+    assert!(report["error"].is_null());
     let entries = report["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["status"], "complete");
     let bundle = dest.join(entries[0]["bundle"].as_str().unwrap());
-    assert!(
-        bundle.join("index.md").is_file(),
-        "bundle commit precedes manifest write"
-    );
+    assert!(bundle.join("index.md").is_file());
     assert!(manifest_dir.join("sentinel").is_file());
     assert_eq!(
         fs::read(manifest_dir.join("sentinel")).unwrap(),
         b"do not replace"
     );
-    assert!(
-        hidden_reserved_entries(&dest).is_empty(),
-        "manifest temp must be cleaned"
-    );
+    assert!(hidden_reserved_entries(&dest).is_empty());
     assert_eq!(server.logs().len(), 1);
 }
 
 #[cfg(unix)]
 #[test]
-fn bundle_and_manifest_failures_on_read_only_destination_preserve_prior_manifest() {
+fn bundle_failures_on_read_only_destination_preserve_legacy_manifest_file() {
     use std::os::unix::fs::PermissionsExt;
     let server = Server::new(|_| Response::html(article_html()));
     let dir = TestDir::new("readonly-dest");
@@ -652,13 +649,9 @@ fn bundle_and_manifest_failures_on_read_only_destination_preserve_prior_manifest
         run.stderr
     );
     let report = run.json();
-    assert_eq!(report["error"]["code"], "manifest_write_failed");
+    assert!(report["error"].is_null());
     let entries = report["entries"].as_array().unwrap();
-    assert_eq!(
-        entries.len(),
-        1,
-        "finalized per-URL outcome retained: {entries:?}"
-    );
+    assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["status"], "failed");
     assert_eq!(entries[0]["error"]["code"], "bundle_assembly_failed");
     assert_eq!(entries[0]["bundle"], serde_json::Value::Null);
@@ -666,7 +659,7 @@ fn bundle_and_manifest_failures_on_read_only_destination_preserve_prior_manifest
     assert_eq!(
         fs::read(dest.join("grubby-hands-manifest.json")).unwrap(),
         b"{\"old\":true}\n",
-        "old on-disk manifest must not be replaced by a partial report"
+        "legacy manifest file is an ordinary untouched file"
     );
     assert_eq!(server.logs().len(), 1);
 }

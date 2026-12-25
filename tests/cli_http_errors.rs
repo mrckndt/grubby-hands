@@ -422,8 +422,9 @@ fn default_destination_is_cwd_and_human_summary_goes_to_stdout() {
         run.stderr
     );
     assert!(run.stdout.contains("complete"), "{}", run.stdout);
+    assert!(!run.stdout.contains("manifest:"), "{}", run.stdout);
     assert!(
-        run.stdout.contains("grubby-hands-manifest.json"),
+        !run.stdout.contains("grubby-hands-manifest.json"),
         "{}",
         run.stdout
     );
@@ -431,9 +432,18 @@ fn default_destination_is_cwd_and_human_summary_goes_to_stdout() {
         !run.stdout.contains("\"schema_version\""),
         "human output must not be JSON"
     );
-    let manifest = read_json(&dir.join("grubby-hands-manifest.json"));
-    assert_eq!(manifest["destination"], ".");
-    let bundle = manifest["entries"][0]["bundle"].as_str().unwrap();
+    assert!(
+        !dir.join("grubby-hands-manifest.json").exists(),
+        "no destination-root manifest is written"
+    );
+    let bundles: Vec<String> = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("127.0.0.1-"))
+        .collect();
+    assert_eq!(bundles.len(), 1);
+    let bundle = &bundles[0];
     assert!(run.stdout.contains(bundle), "{}", run.stdout);
     assert!(dir.join(bundle).join("index.md").is_file());
     assert!(dir.join(".grubby-hands.lock").is_file());
@@ -535,9 +545,8 @@ fn dedupe_normalized_urls_and_deterministic_bundle_names() {
     assert_eq!(server.count("/a/page"), 2);
     let metadata = read_json(&dest.join(&expected_plain).join("metadata.json"));
     assert_eq!(metadata["source_url"], u2);
-    // Manifest was overwritten with only this run's entry.
-    let manifest = read_json(&dest.join("grubby-hands-manifest.json"));
-    assert_eq!(manifest["entries"].as_array().unwrap().len(), 1);
+    // No destination-level manifest exists; per-bundle metadata was updated in place.
+    assert!(!dest.join("grubby-hands-manifest.json").exists());
 }
 
 fn charset_server() -> Server {

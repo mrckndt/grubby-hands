@@ -3,9 +3,9 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-use crate::bundle::manifest::CaptureReport;
+use crate::bundle::report::CaptureReport;
 
-/// Stable per-URL error codes recorded in manifest entries.
+/// Stable per-URL error codes recorded in capture report entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryErrorCode {
@@ -53,7 +53,7 @@ impl fmt::Display for EntryErrorCode {
     }
 }
 
-/// A structured per-URL failure in the manifest or report.
+/// A structured per-URL failure in a capture report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryError {
     /// Stable error code.
@@ -100,7 +100,6 @@ impl fmt::Display for EntryError {
 pub enum RunErrorCode {
     DestinationUnusable,
     DestinationLockFailed,
-    ManifestWriteFailed,
     InternalError,
 }
 
@@ -110,7 +109,6 @@ impl RunErrorCode {
         match self {
             Self::DestinationUnusable => "destination_unusable",
             Self::DestinationLockFailed => "destination_lock_failed",
-            Self::ManifestWriteFailed => "manifest_write_failed",
             Self::InternalError => "internal_error",
         }
     }

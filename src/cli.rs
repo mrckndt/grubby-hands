@@ -193,7 +193,7 @@ fn run_capture(args: CaptureArgs) -> i32 {
             if args.json {
                 emit_json(&report);
             } else {
-                print_human_report(&report);
+                print_entries(&report);
             }
             let all_complete = report
                 .entries
@@ -253,17 +253,6 @@ fn join_display(destination: &str, relative: &str) -> String {
     } else {
         format!("{destination}/{relative}")
     }
-}
-
-fn print_human_report(report: &CaptureReport) {
-    if let Some(error) = &report.error {
-        eprintln!("error: {error}");
-    }
-    print_entries(report);
-    println!(
-        "manifest: {}",
-        join_display(&report.destination, "grubby-hands-manifest.json")
-    );
 }
 
 fn print_entries(report: &CaptureReport) {

@@ -5,10 +5,10 @@ use serde::{Deserialize, Serialize};
 use crate::assets::AssetMetadata;
 use crate::error::{EntryStatus, Warning};
 
-/// Current metadata and manifest schema version.
+/// Current metadata and capture report schema version.
 pub(crate) const SCHEMA_VERSION: u32 = 1;
 
-/// Tool version recorded in metadata and manifests.
+/// Tool version recorded in metadata and capture reports.
 pub(crate) fn tool_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }

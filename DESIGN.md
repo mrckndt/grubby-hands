@@ -25,7 +25,7 @@ Both come from a single Rust 2024 package named `grubby-hands`.
 - Produce one clean Markdown document with technical-doc fidelity: headings, paragraphs, nested lists, GFM tables, fenced code blocks with language tags when detectable, content images, and links.
 - Keep raw HTML and structured metadata.
 - Download images referenced by the final content and rewrite those references to local paths.
-- Process multiple URLs best-effort with per-URL status and a destination-level manifest.
+- Process multiple URLs best-effort with per-URL status in a transient capture report.
 - Preserve the last good bundle when a rerun fails.
 - Be honest and polite: honest user agent, per-host throttling, bounded concurrency, backoff, no access-control bypass.
 
@@ -60,7 +60,7 @@ Both come from a single Rust 2024 package named `grubby-hands`.
 | HTML to Markdown | `htmd 0.8.x` | GFM tables, nested lists, fenced code blocks with language hints. |
 | Browser fallback | `playwright-rs 0.22.x`, optional | Chromium default; Firefox and WebKit selectable. |
 | Async runtime | Tokio | Shared by HTTP and browser paths. |
-| Serialization | `serde` / `serde_json` | Metadata and manifest. |
+| Serialization | `serde` / `serde_json` | Bundle metadata and capture reports. |
 | CLI | `clap` | Argument parsing and help. |
 | Hashing | `sha2` | Bundle and asset naming, asset checksums. |
 
@@ -201,7 +201,7 @@ Image processing is tied to what the Markdown conversion actually emits:
 6. Save original image bytes without resizing or re-encoding. SVG is stored as bytes and never rendered or executed by the tool. Decoded data-image bytes are treated identically.
 7. Asset file naming: stem from the percent-decoded last path segment without its extension, sanitized to ASCII letters, digits, and hyphens, truncated to 48 characters, with fallback `image`; for `data:` images the stem is `image`. The hash suffix is the first 8 lowercase hex characters of SHA-256 over the full resolved source URI string; extend the suffix to 12, 16, and so on if two distinct source URIs in one bundle would otherwise collide. Extension comes from the recognized response media type (or data-URI media type) first, otherwise a recognized image extension from the URL path, otherwise `.img`. Common image media types map to `png`, `jpg`, `gif`, `webp`, `svg`, `avif`, `bmp`, `ico`, and `tiff`.
 8. Repeated resolved source URIs share one asset. Assets are listed in order of first appearance in the final Markdown body.
-9. The full `data:` payload is never copied into `index.md`, metadata, warnings, or manifest. For metadata and warnings, a data image source is represented by the bounded identifier `data:<normalized-media-type>;sha256:<16hex>`, where `<normalized-media-type>` is lowercase type/subtype with parameters stripped (sanitized to `[a-z0-9.+-/]`, capped at 64 characters, fallback `application/octet-stream`) and `<16hex>` is the first 16 lowercase hex characters of SHA-256 over the full resolved data URI. Successful data assets use that identifier as `assets[].url`; failed data images use it as the warning `url`. Warning messages for data images never include the payload.
+9. The full `data:` payload is never copied into `index.md`, metadata, or warnings. For metadata and warnings, a data image source is represented by the bounded identifier `data:<normalized-media-type>;sha256:<16hex>`, where `<normalized-media-type>` is lowercase type/subtype with parameters stripped (sanitized to `[a-z0-9.+-/]`, capped at 64 characters, fallback `application/octet-stream`) and `<16hex>` is the first 16 lowercase hex characters of SHA-256 over the full resolved data URI. Successful data assets use that identifier as `assets[].url`; failed data images use it as the warning `url`. Warning messages for data images never include the payload.
 10. On success, replace the placeholder with the relative `assets/...` path. On failure, replace the placeholder with the short marker `[image omitted: data:<normalized-media-type>; sha256:<16hex>]` for `data:` sources, or with the original resolved source URI for HTTP(S) and `blob:`/other scheme sources. Add the structured warning (`image_download_failed`, `image_too_large`, or `image_unsupported_source`) and mark the bundle `partial`. Output size for failed data images stays bounded by the marker.
 
 ### 4.8 URL identity, naming, bundle storage, and retention
@@ -222,13 +222,12 @@ Image processing is tied to what the Markdown conversion actually emits:
   - `.grubby-hands.lock`: persistent lock file. Never unlink it during normal operation; waiting processes may hold it open.
   - `.grubby-hands.staging.<bundle-name>.<nonce>`: staging directory, where `<nonce>` is exactly 16 lowercase hex characters and `<bundle-name>` matches the generated bundle-name character set.
   - `.grubby-hands.trash.<bundle-name>.<nonce>`: trash directory from an interrupted or active swap.
-  - `.grubby-hands.manifest.<nonce>.tmp`: manifest temp file.
-- A run acquires an exclusive advisory lock on `.grubby-hands.lock` before orphan recovery, ownership checks, replacement, and manifest writing, and holds it for the whole run. Runs sharing a destination serialize; runs in different destinations may proceed in parallel.
+- A run acquires an exclusive advisory lock on `.grubby-hands.lock` before orphan recovery, ownership checks, and replacement, and holds it for the whole run. Runs sharing a destination serialize; runs in different destinations may proceed in parallel.
 - Error precedence: `destination_unusable` means the destination does not exist and cannot be created, or exists but is not a directory/ cannot be accessed as one. If the destination is a usable directory but `.grubby-hands.lock` cannot be created, opened, or locked (including a read-only directory or a directory occupying that path), the error is `destination_lock_failed`. Waiting for another run's lock is not an error.
 - Orphan recovery at run start, under the lock:
   - Remove regular-directory entries matching the exact staging pattern. Symlinks and non-directories are never followed or removed, even if their names match.
   - For regular-directory entries matching the exact trash pattern: derive the target bundle name from the name, restore the trash to the target if the target does not exist, otherwise remove the trash directory. Symlinks and non-directories are ignored. If the target path exists as any entry, the trash is removed, not restored.
-  - Remove regular files matching the manifest-temp pattern. Leave `.grubby-hands.lock` and any `.grubby-hands.*` entry that does not match an exact pattern untouched.
+  - Leave `.grubby-hands.lock` and any other entry (including legacy root manifests and manifest temp files) untouched.
   - Because tool-created staging/trash names are deterministic in structure, tests and recovery can seed or inspect crashed states.
 
 **Bundle ownership and collision timing**
@@ -252,14 +251,13 @@ Collision handling happens at two points:
 3. If the target is owned, rename target to a hidden trash directory, rename staging to target, sync the destination directory, then delete trash. If the second rename fails, attempt to rename trash back to target and remove staging; the old bundle is then retained.
 4. If the target is foreign, fail the URL as `collision` and remove staging. The foreign directory is untouched.
 5. Once the rename of staging to target and the directory sync succeed, the new bundle is committed and the URL's complete/partial result is final. Failure to delete the old trash afterward is not a per-URL failure; it leaves the trash for next-run orphan recovery and may be logged.
-6. Manifest writes go through a temp file in the destination, then an atomic file replacement and directory sync where supported.
 
 If rollback cannot restore after a swap error, the run reports failure and the next run's orphan recovery restores from trash if the target is absent. Interrupted replacements therefore leave or restore a complete bundle, never a partially written bundle. Strictly this is crash-safe serialized replacement, not a single-syscall directory exchange; readers must tolerate a brief target-absent window during a swap.
 
 **Retention on failure (keep last-good)**
 
 - Each URL starts in a new staging directory. If the new capture fails before a usable replacement bundle is ready, any previously owned bundle for that normalized source URL is left untouched and reported as the retained last-good bundle.
-- Manifest entry for a failed URL:
+- Capture Report entry for a failed URL:
   - If an owned bundle remains after the run: `status: failed`, `bundle` is that bundle's destination-relative directory, `retained: true`, `warnings` is the count from that bundle's metadata, and `error` describes this run's failure.
   - If no owned bundle exists (fresh capture failed, preflight collision, or foreign collision at revalidation): `bundle: null`, `retained: false`, `warnings: 0`, and `error` is set.
 - A newly produced usable bundle replaces the previous owned bundle even when the new bundle is `partial` (for example, one image failed); `retained` is then `false`.
@@ -271,7 +269,6 @@ If rollback cannot restore after a swap error, the run reports failure and the n
 
 ```text
 <destination>/
-  grubby-hands-manifest.json
   .grubby-hands.lock                         # persistent, tool-owned
   <host>-<slug>-<hash8>/
     index.md
@@ -281,7 +278,7 @@ If rollback cannot restore after a swap error, the run reports failure and the n
       <stem>-<hash8>.<ext>
 ```
 
-Hidden `.grubby-hands.staging.*`, `.grubby-hands.trash.*`, and `.grubby-hands.manifest.*.tmp` entries are transient tool-owned state; only exact reserved patterns from section 4.8 are touched. A failed URL has either a retained previous bundle or no bundle directory; it never has a new partial directory.
+Hidden `.grubby-hands.staging.*` and `.grubby-hands.trash.*` entries are transient tool-owned state; only exact reserved patterns from section 4.8 are touched. A failed URL has either a retained previous bundle or no bundle directory; it never has a new partial directory.
 
 ### 5.2 `index.md`
 
@@ -308,7 +305,7 @@ There is no separate initial-HTTP-response artifact. If browser rendering replac
 
 ### 5.4 `metadata.json`
 
-Only `complete` and `partial` bundles have a `metadata.json`; failed URLs exist only in the manifest. Shape:
+Only `complete` and `partial` bundles have a `metadata.json`; failed URLs exist only in the run's capture report. Shape:
 
 ```json
 {
@@ -361,9 +358,9 @@ Field rules:
 - `warnings`: ordered objects with `code`, `message`, and optional `url`. Image warnings carry `url`; for data images that `url` is the bounded identifier from section 4.7, never the payload. See section 5.6 for stable codes.
 - No cookies, authorization headers, arbitrary request headers, full data payloads, or other secrets are stored.
 
-### 5.5 `grubby-hands-manifest.json` and `--json` report
+### 5.5 Capture Report and `--json` output
 
-Written to the destination root at the end of a completed run, overwritten on every run, and shared as the model for `--json` output:
+Returned by the library and printed as one JSON object by `--json`; transient and never persisted by the tool:
 
 ```json
 {
@@ -418,8 +415,8 @@ Field rules:
 - `schema_version`: 1. Schema changes require incrementing it.
 - `destination`: `.` for the default destination; otherwise the lexically normalized supplied path, preserving relative or absolute form, with forward slashes in JSON and no symlink resolution.
 - `started_at` and `finished_at`: UTC RFC 3339.
-- `error`: null in a completed run manifest. It is set to `{code, message}` in the `--json` report (and library run error) when a run-level failure prevents a normal completed run. On-disk manifests are written last and are only replaced when a completed run reaches the manifest step.
-- `entries` for a completed run: one per unique requested URL, in first-occurrence request order. Entries for a `--json` report or library run error during a run-level failure are an explicit exception: they contain only per-URL outcomes finalized before the failure, in first-occurrence request order; unfinished or omitted URLs have no invented status or placeholder entry. The manifest on disk is not replaced by such a partial report.
+- `error`: null in a completed run report. It is set to `{code, message}` in the `--json` report (and library run error) when a run-level failure prevents a normal completed run.
+- `entries` for a completed run: one per unique requested URL, in first-occurrence request order. Entries for a `--json` report or library run error during a run-level failure are an explicit exception: they contain only per-URL outcomes finalized before the failure, in first-occurrence request order; unfinished or omitted URLs have no invented status or placeholder entry. Partial reports are transient and never persisted.
   - `source_url`: URL string supplied by the caller.
   - `final_url`: absolute final URL when known, otherwise null.
   - `status`: `complete`, `partial`, or `failed`.
@@ -431,7 +428,7 @@ Field rules:
 
 ### 5.6 Stable error and warning codes
 
-Per-URL error codes in `manifest.entry.error`:
+Per-URL error codes in a Capture Entry's `error`:
 
 | Code | Condition | `http_status` |
 | --- | --- | --- |
@@ -458,7 +455,6 @@ Run-level error codes in the top-level report `error` (and library run errors):
 | --- | --- |
 | `destination_unusable` | Destination path does not exist and cannot be created, or exists but is not a directory usable as one |
 | `destination_lock_failed` | Destination is a usable directory, but `.grubby-hands.lock` cannot be created, opened, or locked; waiting for another run's lock is not an error |
-| `manifest_write_failed` | Manifest temporary write, replace, or sync fails |
 | `internal_error` | Unexpected internal failure not covered by a more specific code |
 
 Warning codes in `metadata.warnings`:
@@ -560,8 +556,8 @@ Durations accept human-readable forms such as `500ms`, `1s`, and `2m`. Invalid d
 
 ### Output and exit codes
 
-- Default output: a concise per-URL summary on stdout, including status, bundle path or error, retained marker when applicable, and the destination manifest path. Progress and logs go to stderr.
-- `--json`: for every post-preflight run, stdout contains exactly one JSON object with the manifest/report shape. For normal completed runs it equals the manifest. For run-level failures it carries the top-level `error` and only per-URL outcomes finalized before the failure; unfinished URLs are omitted. Logs remain on stderr. Preflight exit-2 failures emit no JSON report.
+- Default output: a concise per-URL summary on stdout, including status, bundle path or error, and retained marker when applicable. Progress and logs go to stderr.
+- `--json`: for every post-preflight run, stdout contains exactly one JSON object with the Capture Report shape. For normal completed runs `error` is null. For run-level failures it carries the top-level `error` and only per-URL outcomes finalized before the failure; unfinished URLs are omitted. Logs remain on stderr. Preflight exit-2 failures emit no JSON report.
 - Exit 0: every requested URL is `complete`.
 - Exit 1: at least one URL is `partial` or `failed`, or a run-level error occurred.
 - Exit 2: invalid arguments, unsupported feature/mode combination, or configuration error; no capture starts. This includes `--render` in a browser-disabled CLI build.
@@ -586,10 +582,10 @@ One package, `grubby-hands`, with `src/lib.rs` and `src/main.rs`. Library name: 
 | `CaptureConfig::new(destination: impl Into<PathBuf>) -> Self` | Destination is required; the library never defaults to the process cwd. Builder methods `with_full(bool)`, `with_render_mode(RenderMode)`, `with_browser(BrowserEngine)`, `with_delay(Duration)`, `with_concurrency(usize)`, `with_timeout(Duration)`, `with_retries(u32)`, `with_user_agent(impl Into<String>)` mirror CLI flags. Defaults match CLI except destination. |
 | `RenderMode` | `Auto` default, `Always` (`--render`), `Never` (`--no-render`). Available in every feature build; `Always` in an HTTP-only build fails with `ConfigErrorCode::UnsupportedRenderMode`. |
 | `BrowserEngine` | `Chromium` default, `Firefox`, `WebKit`. Feature-independent type; accepted and inert when no browser capture can occur. |
-| `capture(urls: &[String], config: &CaptureConfig) -> Result<CaptureReport, CaptureError>` | Async Tokio entry point. A run validates input/config first, processes every URL, writes bundles and the destination manifest, and returns the report. |
-| `capture_one(url: &str, config: &CaptureConfig) -> Result<CaptureReport, CaptureError>` | Async convenience for a one-entry run. It writes and overwrites the destination manifest exactly like `capture`. |
+| `capture(urls: &[String], config: &CaptureConfig) -> Result<CaptureReport, CaptureError>` | Async Tokio entry point. A run validates input/config first, processes every URL, writes bundles, and returns the report. |
+| `capture_one(url: &str, config: &CaptureConfig) -> Result<CaptureReport, CaptureError>` | Async convenience for a one-entry run; equivalent to `capture` with a single URL. |
 | `capture_blocking(urls: &[String], config: &CaptureConfig) -> Result<CaptureReport, CaptureError>` and `capture_one_blocking(url: &str, config: &CaptureConfig)` | Blocking facade. Runs the async operation on a dedicated helper thread with its own Tokio runtime and joins it, so it is safe to call from sync code and from inside another Tokio runtime; it blocks the calling thread. |
-| `CaptureReport` | Serializable fields matching the manifest: `schema_version`, `tool_version`, `destination`, `started_at`, `finished_at`, `error: Option<RunErrorInfo>`, `entries: Vec<CaptureEntry>`. |
+| `CaptureReport` | Serializable Capture Report fields: `schema_version`, `tool_version`, `destination`, `started_at`, `finished_at`, `error: Option<RunErrorInfo>`, `entries: Vec<CaptureEntry>`. |
 | `CaptureEntry` | Serializable fields: `source_url`, `final_url: Option<String>`, `status: EntryStatus` (`Complete`, `Partial`, `Failed`), `bundle: Option<String>`, `retained: bool`, `warnings: u32`, `error: Option<EntryError>`. |
 | `EntryError` / `EntryErrorCode` | `{ code: EntryErrorCode, message: String, http_status: Option<u16> }`; enum serializes to the snake_case per-URL codes in section 5.6. |
 | `RunErrorInfo` / `RunErrorCode` | `{ code: RunErrorCode, message: String }`; enum serializes to run-level codes in section 5.6. |
@@ -599,10 +595,10 @@ One package, `grubby-hands`, with `src/lib.rs` and `src/main.rs`. Library name: 
 ### Outcome and feature semantics
 
 - Configuration/input errors (empty URL slice, malformed/non-HTTP(S)/credentialed URL, invalid numeric option, conflicting mode impossible via enum, `RenderMode::Always` in HTTP-only build) return `CaptureError::Config` before any network work or filesystem side effects.
-- A started run processes every URL and returns `Ok(report)` with finalized `complete`/`partial`/`failed` entries and the manifest written. Per-URL failures are entries, not `Err`.
-- Run-level errors (`destination_unusable`, `destination_lock_failed`, `manifest_write_failed`, `internal_error`) return `CaptureError::Run` carrying code, message, and `partial_report` when any per-URL outcomes were finalized. `partial_report.entries` contains only finalized entries in first-occurrence order; unfinished URLs are omitted. When the manifest was written for a completed run, `partial_report` is not used because the call returned `Ok`.
+- A started run processes every URL and returns `Ok(report)` with finalized `complete`/`partial`/`failed` entries. Per-URL failures are entries, not `Err`.
+- Run-level errors (`destination_unusable`, `destination_lock_failed`, `internal_error`) return `CaptureError::Run` carrying code, message, and `partial_report` when any per-URL outcomes were finalized. `partial_report.entries` contains only finalized entries in first-occurrence order; unfinished URLs are omitted.
 - Runs sharing a destination serialize on the destination lock; runs in different destinations may proceed in parallel.
-- Capture and reporting APIs never print, read process arguments, or call process exit. The library run API writes bundles and the manifest itself; the CLI alone maps results to stdout/stderr and exit codes.
+- Capture and reporting APIs never print, read process arguments, or call process exit. The library run API writes bundles itself; the CLI alone maps results to stdout/stderr and exit codes.
 - Browser support is default-on `browser`. With `default-features = false`, the crate compiles HTTP-only with no Playwright dependency or driver download. Auto behaves as HTTP-only mode; `RenderMode::Always` returns `CaptureError::Config(UnsupportedRenderMode)` before network work. `BrowserEngine` selection is inert when no browser capture can occur.
 - `install_browser` is the one library API allowed to write to process streams, because Playwright streams installer output to stdout/stderr. The CLI wraps it. Callers needing silence must redirect process streams. Installer failures return typed errors.
 - Public configuration mirrors CLI knobs except destination is required as above. Internal thresholds stay private.
@@ -620,7 +616,7 @@ Expected modules; names may adjust during implementation, responsibilities shoul
 - `assets`: image normalization, source selection, placeholders, HTTP and data-URI resolution, bounded data identifiers, hashing, local rewriting.
 - `markdown`: HTML-to-Markdown conversion, placeholder handling, safe frontmatter rendering.
 - `bundle`: destination lock, exact-name orphan recovery, ownership timing, staging/trash replacement, retention, metadata serialization.
-- `manifest`: run aggregation, atomic manifest write, completed report vs partial run-level report, types shared with library and `--json`.
+- `report`: run aggregation, completed report vs partial run-level report, types shared with library and `--json`.
 - `error`: stable per-URL errors, warnings, run-level errors, exit-code mapping inputs.
 - `cli`: clap definitions, human output, JSON stdout, exit-code mapping, `install-browser` subcommand.
 
@@ -645,7 +641,7 @@ Two categories are explicit and must not be conflated:
 - Image source selection (`srcset`, `<picture>`, lazy attribute order), placeholder emission, failed-image warnings, data-URI classification, asset ordering.
 - Frontmatter safety: titles with colons, `#`, quotes, newlines, leading `-`/`[`, `true`, `null`, Unicode parse back to original strings.
 - Metadata serialization, fetch-field invariants, warning codes, bounded data identifiers.
-- Status classification, retained-bundle manifest states, completed vs partial run-level report entry rules.
+- Status classification, retained-bundle report states, completed vs partial run-level report entry rules.
 - Retry decisions, `Retry-After` seconds/HTTP-date parsing, 60-second cutoff, precedence when no retry remains.
 - Browser adapter error mapping: not-installed vs launch failure vs timeout; `credentials_in_url` classification.
 - Ownership recognition (normalized URL variants, directory name, symlink, malformed metadata, unsupported schema, missing assets) and orphan-recovery transitions using exact reserved names.
@@ -654,7 +650,7 @@ Two categories are explicit and must not be conflated:
 
 A local loopback HTTP fixture server supplies HTML pages, redirects, error responses, images, and request logs. Tests run the binary in temporary destinations and never contact external hosts.
 
-- Complete HTTP capture of a static technical doc: `index.md` frontmatter (including tricky titles parsed back safely) and technical Markdown body, exact `raw.html` bytes, metadata fields/invariants, asset bytes with SHA-256, manifest, summary, and exit 0. Because timestamps are live, byte-for-byte comparison applies to `raw.html`, assets, and the Markdown body; frontmatter/metadata/manifest are parsed, schema-validated, and compared structurally with timestamp fields format- and order-checked.
+- Complete HTTP capture of a static technical doc: `index.md` frontmatter (including tricky titles parsed back safely) and technical Markdown body, exact `raw.html` bytes, metadata fields/invariants, asset bytes with SHA-256, summary, and exit 0. Because timestamps are live, byte-for-byte comparison applies to `raw.html`, assets, and the Markdown body; frontmatter and metadata are parsed, schema-validated, and compared structurally with timestamp fields format- and order-checked.
 - Destination behavior: default cwd, `--dir` relative/absolute path creation and normalized `destination` field; destination path that is a regular file exits 1 `destination_unusable`; destination where `.grubby-hands.lock` is blocked by a directory exits 1 `destination_lock_failed`; duplicate URLs produce one fetch/one entry; invalid URLs, credentialed URLs, conflicting flags, and bad durations exit 2 with zero requests and no JSON report.
 - URL normalization/naming through outputs: fragment and case/default-port variants dedupe and overwrite same bundle; query differences produce different bundles; golden examples appear in bundle names and hashes.
 - Charset and raw bytes: `windows-1252`, Shift_JIS, UTF-16 BOM, conflicting HTTP/meta declarations, missing charset; decoded Markdown text is correct and `raw.html` bytes are exact.
@@ -664,9 +660,9 @@ A local loopback HTTP fixture server supplies HTML pages, redirects, error respo
 - Extraction: boilerplate dropped; `--full` keeps body while stripping non-content/markup-hidden UI and leaving external-CSS-hidden content alone; thin-content fixture records `extraction_fallback`, `fallback_full`, complete, exit 0; unusable fixture `no_usable_content`.
 - Images: `src`, `srcset` largest-width/highest-density tie rules, `<picture>`, lazy sources; data URI success, invalid, non-image type, and oversized cases; verify bounded metadata/warning URLs and Markdown marker for failed data images, with no payload copied into outputs; non-image 200 response fails `image_download_failed`; blob and credential-bearing HTTP(S) source are `image_unsupported_source`; asset redirect to disallowed URL is `image_download_failed`; failed HTTP images keep resolved source URI; invariant that `assets/`, metadata assets, and image references in `index.md` exactly match with no orphans.
 - Bundle safety and collisions: foreign directory at run start fails `collision` with `final_url: null`, `bundle: null`, `retained: false`, no fixture request for that URL, and directory untouched; symlink target treated as foreign; malformed metadata/unsupported schema/wrong normalized URL/dir-name mismatch treated as foreign; ownership changed mid-run (fixture server/tampering) is detected at replacement and reported `collision` with target untouched and staging removed.
-- Locking and recovery: destination lock contention tested by holding `.grubby-hands.lock` and confirming a second run waits, then succeeds after release; seeded exact `.grubby-hands.staging.<bundle>.<nonce>` removed; `.grubby-hands.trash.<bundle>.<nonce>` restored when target missing and removed when target exists; orphan `.grubby-hands.manifest.<nonce>.tmp` files removed; `.grubby-hands.lock` preserved; symlinks or non-matching `.grubby-hands.*` entries left untouched.
+- Locking and recovery: destination lock contention tested by holding `.grubby-hands.lock` and confirming a second run waits, then succeeds after release; seeded exact `.grubby-hands.staging.<bundle>.<nonce>` removed; `.grubby-hands.trash.<bundle>.<nonce>` restored when target missing and removed when target exists; legacy root manifest and manifest temp files left untouched; `.grubby-hands.lock` preserved; symlinks or non-matching `.grubby-hands.*` entries left untouched.
 - Retention: prior complete bundle then HTTP 503, forced-render failure, or unusable content leaves the prior bundle byte-for-byte untouched and reports `failed`, `bundle` path, `retained: true`, prior warning count, this run's error, exit 1; complete then image failure swaps in a new `partial` bundle with `retained: false`; fresh failures leave no bundle directory; collision at preflight/revalidation reports no bundle path.
-- Manifest/report output: human summary stdout with logs stderr; `--json` one valid object on stdout equal to manifest for completed runs, and matching shape with top-level `error` + only finalized entries for run-level failures including a manifest-write failure; preflight errors produce no JSON; exit-code mapping.
+- Report output: human summary stdout with logs stderr; no destination-root manifest is written; `--json` one valid object on stdout for completed runs, and matching shape with top-level `error` + only finalized entries for run-level failures; preflight errors produce no JSON; exit-code mapping.
 - Browser-disabled/unavailable paths in the default suite: Auto does not attempt browser; shell with usable HTTP HTML gives `render_skipped`/complete; shell with unusable HTML gives `render_required`; non-shell unusable gives `no_usable_content`; missing-engine error names install command and is tested with Playwright's browser cache path pointed at an empty temp directory so host-installed browsers cannot mask it; browser-disabled CLI `--render` exits 2 pre-network; `install-browser` unavailable there.
 
 ### Opt-in browser acceptance tests through the CLI seam
@@ -684,10 +680,10 @@ Real-browser tests require installed Playwright browser(s) and are marked ignore
 ### Acceptance tests through the library public API seam
 
 - Public API surface compiles as specified: `CaptureConfig::new(required_destination)` and builder methods, `capture`/`capture_one`, blocking variants, report/entry types, error enums, feature-gated installer function. The library never defaults the destination to cwd.
-- Async API captures fixture URLs and verifies bundle layout, manifest, metadata, statuses, and exact parity with CLI outputs.
+- Async API captures fixture URLs and verifies bundle layout, metadata, statuses, and exact parity with CLI outputs.
 - Blocking facade produces identical outputs and is called successfully from synchronous code and from inside an active Tokio runtime test (helper-thread runtime; no panic).
 - Outcome model: invalid input, empty URL list, invalid options, and `RenderMode::Always` in HTTP-only build return `CaptureError::Config` with zero fixture requests and no destination side effects; per-URL failures return `Ok(report)` entries; run-level failures return `CaptureError::Run` with `partial_report` containing only finalized entries in order.
-- Single-URL call writes a one-entry manifest overwriting the prior manifest.
+- Single-URL call returns a one-entry Capture Report and leaves prior bundle metadata intact.
 - Both feature configurations compile and test: default features (browser enabled) and `--no-default-features` (HTTP-only, no Playwright dependency/driver download). In HTTP-only builds Auto behaves as HTTP-only; `RenderMode::Always` errors pre-network; browser selection is inert; installer function is absent.
 - Runs sharing a destination serialize on `.grubby-hands.lock`; runs in different destinations proceed concurrently. Orphan recovery/retention verified through library or CLI seam.
 - Installer API behind `browser` returns typed `InstallError` with stage for install/smoke failures; actual installation is not in the default suite.
@@ -705,9 +701,9 @@ Quality gates follow root `AGENTS.md`: `cargo fmt --all`, `cargo clippy --all-ta
 Not started yet. Planned vertical slices:
 
 1. **Contracts, preflight, and core policy:** package setup, config/preflight validation, pinned URL normalization/naming/reserved names, error/warning code types, fetch-mode matrix, JS-shell marker detection, and usable-Markdown predicate, all feature-independent. Unit-level tests cover golden vectors, mode policy, and code serialization.
-2. **HTTP capture and storage slice:** shared scheduler with manual redirects, retries, streamed size bounds and charset decoding, extraction/Markdown, image normalization/placeholders/data handling, destination lock, exact-name orphan recovery, preflight/revalidation ownership, crash-safe replacement, retention, manifest, and CLI human/JSON output. Acceptance tests through the CLI seam.
+2. **HTTP capture and storage slice:** shared scheduler with manual redirects, retries, streamed size bounds and charset decoding, extraction/Markdown, image normalization/placeholders/data handling, destination lock, exact-name orphan recovery, preflight/revalidation ownership, crash-safe replacement, retention, Capture Report, and CLI human/JSON output. Acceptance tests through the CLI seam.
 3. **Politeness and failure hardening:** rich scheduler tests, `Retry-After` precedence, batch continuation, run-level error reporting and `--json` partial entries, lock contention/failure tests, and feature-independent shell fallback policy with a fake browser adapter.
-4. **Library facade:** public API surface and blocking helper-thread facade, required destination, outcome model, single-URL manifest, and destination-lock serialization. Test through the library seam in default and HTTP-only builds (browser wiring may still be stubbed until the next slice).
+4. **Library facade:** public API surface and blocking helper-thread facade, required destination, outcome model, single-URL Capture Report, and destination-lock serialization. Test through the library seam in default and HTTP-only builds (browser wiring may still be stubbed until the next slice).
 5. **Browser feature:** optional Playwright dependency and default feature, browser adapter and lifecycle, browser outcome table, error classification, installer API/subcommand with launch smoke test, real-browser opt-in tests, and browser-disabled CLI behavior.
 6. **Finish:** README and rustdoc examples, license/deny checks, browser setup and CI notes, and all format/lint/test/clippy/doc quality gates across feature configurations.
 
