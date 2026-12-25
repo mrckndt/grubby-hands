@@ -90,6 +90,7 @@ curl -fsSL https://raw.githubusercontent.com/mrckndt/grubby-hands/main/skills/gr
 
 - Defaults to the latest GitHub release; `--version` pins a non-empty version. `GRUBBY_HANDS_RELEASE_BASE` or `--release-base` overrides the release host for mirrors and tests.
 - Downloads the matching GitHub release archive, verifies it against the release's `SHA256SUMS`, stages the binary in `~/.local/bin`, verifies the staged binary runs, then replaces `~/.local/bin/grubby-hands`. A failed verification leaves an existing binary untouched. Prints PATH guidance without editing shell profiles.
+- Requires `curl` for release downloads. On a platform without a release build, goes straight to cargo.
 - If the GitHub release download fails or cannot be verified, falls back to `cargo install --force --git https://github.com/mrckndt/grubby-hands` (using the resolved release tag when known) into cargo's own binary directory. Cargo is only the backup; Forgejo release binaries are not used yet.
 - Captures never install browsers. If a capture needs JavaScript rendering, ask the user before running `grubby-hands install-browser chromium` (or the requested engine).
 

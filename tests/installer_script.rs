@@ -139,6 +139,9 @@ fn run_script(dir: &TestDir, home: &Path, args: &[&str], envs: &[(&str, &str)]) 
         .current_dir(dir.path())
         .env("HOME", home)
         .env("TMPDIR", &tmp)
+        // The caller's cargo layout must not leak into the script under test.
+        .env_remove("CARGO_HOME")
+        .env_remove("CARGO_INSTALL_ROOT")
         .env_remove("GRUBBY_HANDS_RELEASE_BASE");
     for (key, value) in envs {
         command.env(key, value);
@@ -634,4 +637,87 @@ fn installer_carries_latest_resolved_tag_into_cargo_fallback() {
                 == &format!("/releases/download/v0.4.0/grubby-hands-0.4.0-{target}.tar.gz")),
         "{paths:?}"
     );
+}
+
+fn write_stub(stub_bin: &Path, name: &str, body: &str) {
+    fs::create_dir_all(stub_bin).unwrap();
+    let path = stub_bin.join(name);
+    fs::write(&path, body).unwrap();
+    let mut permissions = fs::metadata(&path).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&path, permissions).unwrap();
+}
+
+#[test]
+fn installer_falls_back_to_cargo_on_platform_without_release_asset() {
+    let dir = TestDir::new("installer-unsupported-platform");
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let stub_bin = dir.join("stub-bin");
+    write_recording_cargo(&stub_bin);
+    write_stub(
+        &stub_bin,
+        "uname",
+        "#!/bin/sh\ncase \"${1:-}\" in\n  -s) printf 'FreeBSD\\n' ;;\n  -m) printf 'amd64\\n' ;;\n  *) printf 'FreeBSD\\n' ;;\nesac\n",
+    );
+    let path_env = path_with(&stub_bin);
+    let fixture = ReleaseFixture::new(dir.path(), "0.7.0", "x86_64-unknown-freebsd", false, false);
+    let base = fixture.server.base();
+
+    let output = run_script(
+        &dir,
+        &home,
+        &["--version", "0.7.0"],
+        &[("GRUBBY_HANDS_RELEASE_BASE", &base), ("PATH", &path_env)],
+    );
+    assert_ok(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stdout.contains("via cargo"), "{stdout}");
+    assert!(stderr.contains("no release build"), "{stderr}");
+    let cargo_args = fs::read_to_string(home.join("cargo-args")).unwrap();
+    assert!(
+        cargo_args
+            .contains("install --force --git https://github.com/mrckndt/grubby-hands --tag v0.7.0"),
+        "{cargo_args}"
+    );
+    assert!(
+        fixture.server.paths().is_empty(),
+        "no release download may be attempted without a release asset: {:?}",
+        fixture.server.paths()
+    );
+}
+
+#[test]
+fn installer_explains_missing_curl() {
+    let Some(_target) = host_target() else {
+        return;
+    };
+    let dir = TestDir::new("installer-missing-curl");
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    // A PATH holding only the shell and uname, so curl cannot be found.
+    let stub_bin = dir.join("stub-bin");
+    fs::create_dir_all(&stub_bin).unwrap();
+    for tool in ["sh", "uname"] {
+        let real = ["/bin", "/usr/bin"]
+            .iter()
+            .map(|dir| Path::new(dir).join(tool))
+            .find(|path| path.is_file())
+            .expect("host provides sh and uname");
+        std::os::unix::fs::symlink(real, stub_bin.join(tool)).unwrap();
+    }
+    let path_env = stub_bin.display().to_string();
+
+    let output = run_script(&dir, &home, &[], &[("PATH", &path_env)]);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("curl is required"), "{stderr}");
+    assert!(!home.join(".local/bin/grubby-hands").exists());
 }

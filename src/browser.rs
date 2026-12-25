@@ -1,6 +1,7 @@
 //! Playwright browser adapter and installer (browser feature only).
 
 mod api;
+mod driver;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -62,9 +63,7 @@ impl PlaywrightBackend {
             match Playwright::launch().await {
                 Ok(playwright) => state.playwright = Some(playwright),
                 Err(err) => {
-                    let error = BrowserError::CaptureFailed(format!(
-                        "failed to start the Playwright driver: {err}"
-                    ));
+                    let error = classify_driver_start_error(err);
                     state.launch_error = Some(error.clone());
                     return Err(error);
                 }
@@ -153,6 +152,17 @@ fn classify_launch_error(engine: BrowserEngine, err: PlaywrightError) -> Browser
         other => BrowserError::CaptureFailed(format!(
             "failed to launch browser engine '{engine}': {other}"
         )),
+    }
+}
+
+/// No driver means nothing managed by `install-browser` is installed yet, which
+/// `install-browser` fixes; any other driver start failure is a capture failure.
+fn classify_driver_start_error(err: PlaywrightError) -> BrowserError {
+    match err {
+        PlaywrightError::ServerNotFound => BrowserError::Missing,
+        other => {
+            BrowserError::CaptureFailed(format!("failed to start the Playwright driver: {other}"))
+        }
     }
 }
 
@@ -391,13 +401,22 @@ impl Default for PlaywrightBackend {
 /// # }
 /// ```
 pub async fn install_browser(engine: BrowserEngine) -> Result<(), InstallError> {
-    let name = engine.as_str();
-    playwright_rs::install_browsers(Some(&[name]))
-        .await
-        .map_err(|err| InstallError {
-            stage: InstallStage::Install,
-            message: format!("failed to install browser engine '{engine}': {err}"),
-        })?;
+    let names = [engine.as_str()];
+    let installed = match playwright_rs::install_browsers(Some(&names)).await {
+        // Release binaries carry no driver; fetch it into the user cache once.
+        Err(PlaywrightError::ServerNotFound) => {
+            driver::install().await.map_err(|message| InstallError {
+                stage: InstallStage::Install,
+                message: format!("failed to install the Playwright driver: {message}"),
+            })?;
+            playwright_rs::install_browsers(Some(&names)).await
+        }
+        other => other,
+    };
+    installed.map_err(|err| InstallError {
+        stage: InstallStage::Install,
+        message: format!("failed to install browser engine '{engine}': {err}"),
+    })?;
     let playwright = Playwright::launch().await.map_err(|err| InstallError {
         stage: InstallStage::SmokeTest,
         message: format!(
@@ -448,6 +467,24 @@ mod tests {
             }
             BrowserError::Missing => {
                 panic!("an engine-present launch failure must not be classified as missing")
+            }
+        }
+    }
+
+    #[test]
+    fn driver_start_classification_treats_missing_driver_as_missing_engine() {
+        assert!(matches!(
+            classify_driver_start_error(PlaywrightError::ServerNotFound),
+            BrowserError::Missing
+        ));
+        match classify_driver_start_error(PlaywrightError::LaunchFailed("spawn failed".to_string()))
+        {
+            BrowserError::CaptureFailed(message) => {
+                assert!(message.contains("failed to start the Playwright driver"));
+                assert!(message.contains("spawn failed"));
+            }
+            BrowserError::Missing => {
+                panic!("a driver that exists but fails to start is a capture failure")
             }
         }
     }

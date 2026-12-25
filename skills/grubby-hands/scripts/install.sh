@@ -87,9 +87,17 @@ detect_target() {
   esac
 }
 
-target=$(detect_target) || die "unsupported platform; supported targets: aarch64-apple-darwin, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu"
+target=""
+if ! target=$(detect_target); then
+  target=""
+  printf 'note: no release build for %s %s; installing with cargo instead\n' "$(uname -s)" "$(uname -m)" >&2
+elif ! command -v curl >/dev/null 2>&1; then
+  die "curl is required to download release builds; install curl and rerun"
+fi
 
-if [ -z "$release_bases" ]; then
+if [ -z "$target" ]; then
+  release_bases=""
+elif [ -z "$release_bases" ]; then
   release_bases="$GITHUB_BASE"
 fi
 
@@ -103,6 +111,16 @@ cleanup() {
 }
 trap cleanup 0
 trap 'exit 1' INT TERM HUP
+
+# Fetch a URL with curl; HTTPS URLs may not be downgraded to another protocol.
+fetch() {
+  fetch_url="$1"
+  shift
+  case "$fetch_url" in
+    https://*) curl --proto '=https' -fsSL "$@" "$fetch_url" ;;
+    *) curl -fsSL "$@" "$fetch_url" ;;
+  esac
+}
 
 report_path() {
   report_binary="$1"
@@ -121,7 +139,7 @@ attempt_release() {
     cur_tag="$tag"
     cur_version="$version"
   else
-    latest_url=$(curl -fsSL --max-time 60 -o /dev/null -w '%{url_effective}' "$cur_base/releases/latest" 2>/dev/null) || return 1
+    latest_url=$(fetch "$cur_base/releases/latest" --max-time 60 -o /dev/null -w '%{url_effective}') || return 1
     case "$latest_url" in
       */releases/tag/*) ;;
       *)
@@ -147,11 +165,11 @@ attempt_release() {
   rm -rf "$work_dir"
   mkdir -p "$work_dir"
 
-  if ! curl -fsSL --max-time 300 -o "$work_dir/$asset" "$cur_base/releases/download/$cur_tag/$asset" 2>/dev/null; then
+  if ! fetch "$cur_base/releases/download/$cur_tag/$asset" --max-time 300 -o "$work_dir/$asset"; then
     printf 'warning: release asset not available from %s\n' "$cur_base" >&2
     return 1
   fi
-  if ! curl -fsSL --max-time 60 -o "$work_dir/SHA256SUMS" "$cur_base/releases/download/$cur_tag/SHA256SUMS" 2>/dev/null; then
+  if ! fetch "$cur_base/releases/download/$cur_tag/SHA256SUMS" --max-time 60 -o "$work_dir/SHA256SUMS"; then
     printf 'warning: SHA256SUMS not available from %s\n' "$cur_base" >&2
     return 1
   fi

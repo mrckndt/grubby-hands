@@ -9,7 +9,31 @@ permissions:
   contents: read
 
 jobs:
+  versions:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check tag, Cargo and plugin versions agree
+        run: |
+          set -euo pipefail
+          python3 - "${GITHUB_REF_NAME#v}" <<'EOF'
+          import json, sys, tomllib
+          tag = sys.argv[1]
+          with open("Cargo.toml", "rb") as f:
+              versions = {"Cargo.toml": tomllib.load(f)["package"]["version"]}
+          for path in (".claude-plugin/plugin.json", ".cursor-plugin/plugin.json"):
+              with open(path) as f:
+                  versions[path] = json.load(f)["version"]
+          mismatched = [f"{path} has {v}" for path, v in versions.items() if v != tag]
+          if mismatched:
+              print(f"::error::tag v{tag} disagrees: " + "; ".join(mismatched))
+              sys.exit(1)
+          EOF
+
   build:
+    needs: versions
     strategy:
       fail-fast: false
       matrix:
@@ -47,6 +71,41 @@ jobs:
           chmod 755 "dist/grubby-hands"
           tar -czf "dist/grubby-hands-${version}-${TARGET}.tar.gz" -C dist grubby-hands
           rm "dist/grubby-hands"
+      - name: Install Chromium system libraries
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          driver=$(echo .playwright-driver/playwright-*)
+          "$driver/node" "$driver/package/cli.js" install-deps chromium
+      # Users get only the archive: prove it bootstraps its own driver and renders.
+      - name: Verify archive without the build driver
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          verify="${RUNNER_TEMP}/verify"
+          mkdir -p "$verify/bin" "$verify/site"
+          tar -xzf "dist/grubby-hands-${version}-${TARGET}.tar.gz" -C "$verify/bin"
+          mv .playwright-driver "${RUNNER_TEMP}/build-driver"
+          server=""
+          restore() {
+            [ -z "$server" ] || kill "$server"
+            mv "${RUNNER_TEMP}/build-driver" .playwright-driver
+          }
+          trap restore EXIT
+          "$verify/bin/grubby-hands" install-browser chromium
+          body=$(printf 'Release verification paragraph with enough words to count as content. %.0s' $(seq 1 20))
+          printf '<html><head><title>Release check</title></head><body><main><h1>Release check</h1><p>%s</p></main></body></html>' "$body" > "$verify/site/index.html"
+          python3 -m http.server 18734 --bind 127.0.0.1 --directory "$verify/site" &
+          server=$!
+          for _ in $(seq 1 50); do
+            curl -fs -o /dev/null http://127.0.0.1:18734/ && break
+            sleep 0.2
+          done
+          "$verify/bin/grubby-hands" --render --dir "$verify/out" http://127.0.0.1:18734/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.target }}
@@ -89,7 +148,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${FORGEJO_TOKEN:-}" ]; then
-            echo "::warning::FORGEJO_TOKEN is not configured; skipping Forgejo release mirror"
+            echo "::notice::FORGEJO_TOKEN is not configured; skipping Forgejo release mirror"
             exit 0
           fi
           tag="${GITHUB_REF_NAME}"
@@ -101,7 +160,7 @@ jobs:
             release_json=$(curl -fsS -X POST \
               -H "Authorization: token ${FORGEJO_TOKEN}" \
               -H "Content-Type: application/json" \
-              -d "{\"tag_name\":\"${tag}\",\"name\":\"${tag}\"}" \
+              -d "{\"tag_name\":\"${tag}\",\"name\":\"${tag}\",\"target_commitish\":\"${GITHUB_SHA}\"}" \
               "${FORGEJO_URL}/api/v1/repos/${FORGEJO_REPO}/releases")
           fi
           release_id=$(printf '%s' "$release_json" | python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])')

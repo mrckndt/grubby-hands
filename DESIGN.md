@@ -84,7 +84,7 @@ Versions were researched on 2026-12-24. Recheck releases and licenses before add
 
 ### Browser stack rationale
 
-`playwright-rs` gives us real browser navigation, built-in network-idle waiting, request interception, and Chromium/Firefox/WebKit support. It is pre-1.0 and its build script assembles a bundled Node driver (roughly 130 MB) the first time the `browser` feature is compiled. No system Node install is required. Each crate release expects matching Playwright browser builds, so browser installation must happen through the crate.
+`playwright-rs` gives us real browser navigation, built-in network-idle waiting, request interception, and Chromium/Firefox/WebKit support. It is pre-1.0 and its build script assembles a bundled Node driver (roughly 130 MB) the first time the `browser` feature is compiled. Release binaries do not ship that driver; `install-browser` downloads the same pinned driver (digest-checked) into the per-user cache that `playwright-rs` searches. No system Node install is required. Each crate release expects matching Playwright browser builds, so browser installation must happen through the crate.
 
 `chromiumoxide` was the main pure-Rust alternative. It is Chromium-only and leaves network-idle waits and request blocking to us, which adds more protocol code and failure modes for little benefit.
 
@@ -162,7 +162,7 @@ Metadata invariant: `fetch.mode` names the HTML source that produced the saved b
 - `--timeout` limits browser navigation through the load event. A timeout before the load event completes is a navigation/load failure, not a late capture. After the load event, wait for network idle and DOM stability up to a fixed internal settle bound; when that settle bound expires, capture the current DOM instead of failing. Browser captures are not retried; `--retries` applies only to plain HTTP requests.
 - The browser does nothing interactive: no clicks, scrolling, typing, or tab switching.
 - Capture the final URL, main-document HTTP status when available, main-document media type when available, and the rendered DOM serialized as HTML.
-- Missing engine versus capture failure: the adapter classifies Playwright's explicit browser-not-installed result (or an equivalent preflight check that the managed browser executable is absent) as `browser_missing`. Any launch error when the browser is present, including missing Linux system libraries, crash, or permission errors, is `browser_capture_failed`. Unit tests cover the adapter's error mapping; integration tests simulate a missing engine with an empty browser cache. Failure messages for `browser_capture_failed` name the engine and suggest rerunning `grubby-hands install-browser <engine>` and checking system prerequisites; the structured code remains `browser_capture_failed`.
+- Missing engine versus capture failure: the adapter classifies Playwright's explicit browser-not-installed result (or an equivalent preflight check that the managed browser executable is absent), and a missing Playwright driver, as `browser_missing`; both are fixed by `install-browser`. Any launch error when the browser is present, including missing Linux system libraries, crash, or permission errors, is `browser_capture_failed`. Unit tests cover the adapter's error mapping; integration tests simulate a missing engine with an empty browser cache. Failure messages for `browser_capture_failed` name the engine and suggest rerunning `grubby-hands install-browser <engine>` and checking system prerequisites; the structured code remains `browser_capture_failed`.
 
 Browser outcome table:
 
@@ -572,7 +572,7 @@ Durations accept human-readable forms such as `500ms`, `1s`, and `2m`. Invalid d
 
 ### Browser installation
 
-- `install-browser` installs the selected Playwright browser for the bundled driver into Playwright's per-user browser cache. Default engine: `chromium`.
+- `install-browser` installs the selected Playwright browser for the bundled driver into Playwright's per-user browser cache. Default engine: `chromium`. When no driver can be found (release binaries), it first downloads the pinned driver into the `playwright-rs` user cache.
 - Installer output streams to the process's stdout/stderr through Playwright so download progress is visible. There is no `--json` contract for the installer.
 - After installation, the command runs a headless launch smoke test for the selected engine. Exit 0 only when the install call succeeds and the smoke test launches the browser. Exit 1 on install or smoke-test failure, including missing Linux system libraries, with an actionable message. Exit 2 for invalid usage, including invoking `install-browser` in a CLI build without browser support.
 - v1 does not install OS packages or system libraries. On Linux those remain user-managed prerequisites.

@@ -13,7 +13,7 @@ grubby-hands install-browser chromium   # only for JavaScript pages and --render
 
 Or build from source (Rust 1.95+): `cargo install --path .`; use `--no-default-features` for an HTTP-only build without browser support or `install-browser`.
 
-The first source build downloads Playwright's driver (about 150 MB). `install-browser` installs Chromium (default), Firefox, or WebKit into Playwright's user cache, verifies a headless launch, and adds no Linux system libraries. Capture never downloads browsers; rerun `install-browser` after upgrading.
+The first source build downloads Playwright's driver (about 150 MB); release binaries ship without it, and the first `install-browser` downloads it into the user cache. `install-browser` installs Chromium (default), Firefox, or WebKit into Playwright's user cache, verifies a headless launch, and adds no Linux system libraries. Capture never downloads browsers; rerun `install-browser` after upgrading.
 
 ## Agent skill
 
