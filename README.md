@@ -4,29 +4,27 @@ Capture explicit public web pages as clean Markdown bundles for LLMs. Each page 
 
 ## Install
 
-Requires Rust 1.95 or newer.
+Prebuilt browser-enabled binaries for macOS arm64 and Linux x86_64/aarch64 are on [GitHub Releases](https://github.com/mrckndt/grubby-hands/releases). From a checkout, install the latest release (cargo is the fallback):
 
 ```sh
-cargo install --path .
-grubby-hands install-browser chromium   # only needed for JavaScript pages and --render
+sh skills/grubby-hands/scripts/install.sh
+grubby-hands install-browser chromium   # only for JavaScript pages and --render
 ```
 
-- The first build downloads the Playwright driver (about 150 MB). Browser binaries are installed only by `install-browser`, which verifies a headless launch; capture never downloads a browser. Rerun `install-browser` after upgrading `grubby-hands`.
-- `install-browser` accepts `chromium` (default), `firefox`, or `webkit`. It installs into Playwright's user cache (`PLAYWRIGHT_BROWSERS_PATH` overrides it) and does not install Linux system libraries.
-- For an HTTP-only build with no browser support or `install-browser` command: `cargo install --path . --no-default-features`.
+Or build from source (Rust 1.95+): `cargo install --path .`; use `--no-default-features` for an HTTP-only build without browser support or `install-browser`.
 
-Prebuilt browser-enabled binaries for macOS arm64 and Linux x86_64/aarch64 are published on GitHub Releases.
+The first source build downloads Playwright's driver (about 150 MB). `install-browser` installs Chromium (default), Firefox, or WebKit into Playwright's user cache, verifies a headless launch, and adds no Linux system libraries. Capture never downloads browsers; rerun `install-browser` after upgrading.
 
 ## Agent skill
 
-A portable Agent Skill lives in `skills/grubby-hands/` for Claude Code, OpenCode, and Cursor. Install it using the plugin manifests in this repo, by following [INSTALL.md](INSTALL.md), or with:
+A portable Agent Skill lives in `skills/grubby-hands/` for Claude Code, OpenCode, and Cursor. See [INSTALL.md](INSTALL.md) for plugin and direct-download routes, or with a binary installed:
 
 ```sh
-grubby-hands install-skill              # project scope: .agents/skills + .claude/skills symlink
+grubby-hands install-skill              # project scope
 grubby-hands install-skill --global     # user home directories
 ```
 
-The skill invokes `grubby-hands --json`, reads the generated `index.md`, and can install the binary from release archives through `skills/grubby-hands/scripts/install.sh` after consent.
+The skill runs `grubby-hands --json`, reads `index.md`, and can install the binary from GitHub Releases after consent.
 
 ## Quick start
 
