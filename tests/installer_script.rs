@@ -24,12 +24,7 @@ fn host_target() -> Option<&'static str> {
 
 fn make_archive_with_binary(root: &Path, version: &str, binary_body: &str) -> Vec<u8> {
     let dist = root.join(format!("dist-{version}"));
-    fs::create_dir_all(&dist).unwrap();
-    let binary = dist.join("grubby-hands");
-    fs::write(&binary, binary_body).unwrap();
-    let mut permissions = fs::metadata(&binary).unwrap().permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(&binary, permissions).unwrap();
+    write_stub(&dist, "grubby-hands", binary_body);
     let archive = root.join(format!("archive-{version}.tar.gz"));
     let status = Command::new("tar")
         .arg("-czf")
@@ -51,16 +46,11 @@ fn make_archive(root: &Path, version: &str) -> Vec<u8> {
 }
 
 fn write_recording_cargo(stub_bin: &Path) {
-    fs::create_dir_all(stub_bin).unwrap();
-    let cargo = stub_bin.join("cargo");
-    fs::write(
-        &cargo,
+    write_stub(
+        stub_bin,
+        "cargo",
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/cargo-args\"\nmkdir -p \"$HOME/.cargo/bin\"\ncat > \"$HOME/.cargo/bin/grubby-hands\" <<'EOF'\n#!/bin/sh\nprintf 'grubby-hands 0.3.0\\n'\nexit 0\nEOF\nchmod 755 \"$HOME/.cargo/bin/grubby-hands\"\nexit 0\n",
-    )
-    .unwrap();
-    let mut permissions = fs::metadata(&cargo).unwrap().permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(&cargo, permissions).unwrap();
+    );
 }
 
 fn path_with(stub_bin: &Path) -> String {
@@ -308,12 +298,7 @@ fn installer_rejects_checksum_mismatch_and_never_installs() {
     let home = dir.join("home");
     fs::create_dir_all(&home).unwrap();
     let stub_bin = dir.join("stub-bin");
-    fs::create_dir_all(&stub_bin).unwrap();
-    let cargo = stub_bin.join("cargo");
-    fs::write(&cargo, "#!/bin/sh\nexit 1\n").unwrap();
-    let mut permissions = fs::metadata(&cargo).unwrap().permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(&cargo, permissions).unwrap();
+    write_stub(&stub_bin, "cargo", "#!/bin/sh\nexit 1\n");
     let path_env = format!(
         "{}:{}",
         stub_bin.display(),
@@ -349,16 +334,7 @@ fn installer_falls_back_to_cargo_into_cargo_bin() {
     let home = dir.join("home");
     fs::create_dir_all(&home).unwrap();
     let stub_bin = dir.join("stub-bin");
-    fs::create_dir_all(&stub_bin).unwrap();
-    let cargo = stub_bin.join("cargo");
-    fs::write(
-        &cargo,
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/cargo-args\"\nmkdir -p \"$HOME/.cargo/bin\"\ncat > \"$HOME/.cargo/bin/grubby-hands\" <<'EOF'\n#!/bin/sh\nprintf 'grubby-hands 0.3.0\\n'\nexit 0\nEOF\nchmod 755 \"$HOME/.cargo/bin/grubby-hands\"\nexit 0\n",
-    )
-    .unwrap();
-    let mut permissions = fs::metadata(&cargo).unwrap().permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(&cargo, permissions).unwrap();
+    write_recording_cargo(&stub_bin);
     let path_env = format!(
         "{}:{}",
         stub_bin.display(),
@@ -399,16 +375,11 @@ fn installer_defaults_to_github_release_then_cargo() {
     let home = dir.join("home");
     fs::create_dir_all(&home).unwrap();
     let stub_bin = dir.join("stub-bin");
-    fs::create_dir_all(&stub_bin).unwrap();
-    let curl = stub_bin.join("curl");
-    fs::write(
-        &curl,
+    write_stub(
+        &stub_bin,
+        "curl",
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/curl-args\"\nexit 1\n",
-    )
-    .unwrap();
-    let mut permissions = fs::metadata(&curl).unwrap().permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(&curl, permissions).unwrap();
+    );
     write_recording_cargo(&stub_bin);
     let path_env = path_with(&stub_bin);
 
@@ -451,12 +422,7 @@ fn installer_rejects_empty_version_values() {
     let home = dir.join("home");
     fs::create_dir_all(&home).unwrap();
     let stub_bin = dir.join("stub-bin");
-    fs::create_dir_all(&stub_bin).unwrap();
-    let cargo = stub_bin.join("cargo");
-    fs::write(&cargo, "#!/bin/sh\nexit 1\n").unwrap();
-    let mut permissions = fs::metadata(&cargo).unwrap().permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(&cargo, permissions).unwrap();
+    write_stub(&stub_bin, "cargo", "#!/bin/sh\nexit 1\n");
     let path_env = path_with(&stub_bin);
     let cases: [&[&str]; 2] = [&["--version="], &["--version", ""]];
 

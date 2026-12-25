@@ -92,7 +92,7 @@ fn image_source_selection_dedupe_and_unused_candidates() {
     );
     let report = run.json();
     assert_eq!(report["entries"][0]["status"], "complete", "{report}");
-    let bundle = dest.join(report["entries"][0]["bundle"].as_str().unwrap());
+    let bundle = bundle_path(&dest, &report);
     let (_, metadata, parsed) = read_bundle(&bundle);
     let body = parsed.body;
 
@@ -750,7 +750,7 @@ fn image_fetches_obey_retry_policy_and_redirect_limits() {
     let report = run.json();
     assert_eq!(report["entries"][0]["status"], "complete", "{report}");
     assert_eq!(server.count("/img/flaky.png"), 2);
-    let bundle = dest.join(report["entries"][0]["bundle"].as_str().unwrap());
+    let bundle = bundle_path(&dest, &report);
     let metadata = read_json(&bundle.join("metadata.json"));
     assert_eq!(metadata["assets"].as_array().unwrap().len(), 1);
     assert_eq!(metadata["assets"][0]["url"], server.url("/img/flaky.png"));
@@ -774,7 +774,7 @@ fn image_fetches_obey_retry_policy_and_redirect_limits() {
     assert_eq!(run.code(), 1);
     let report = run.json();
     assert_eq!(report["entries"][0]["status"], "partial");
-    let bundle = dest.join(report["entries"][0]["bundle"].as_str().unwrap());
+    let bundle = bundle_path(&dest, &report);
     let metadata = read_json(&bundle.join("metadata.json"));
     assert_eq!(metadata["warnings"][0]["code"], "image_download_failed");
     assert_eq!(
@@ -801,7 +801,7 @@ fn image_fetches_obey_retry_policy_and_redirect_limits() {
     );
     assert_eq!(run.code(), 1);
     let report = run.json();
-    let bundle = dest.join(report["entries"][0]["bundle"].as_str().unwrap());
+    let bundle = bundle_path(&dest, &report);
     let metadata = read_json(&bundle.join("metadata.json"));
     assert_eq!(metadata["warnings"][0]["code"], "image_download_failed");
     assert_eq!(metadata["warnings"][0]["url"], server.url("/img/loop.png"));
@@ -846,7 +846,7 @@ fn non_ascii_image_sources_are_resolved_without_panicking() {
     );
     let report = run.json();
     assert_eq!(report["entries"][0]["status"], "complete", "{report}");
-    let bundle = dest.join(report["entries"][0]["bundle"].as_str().unwrap());
+    let bundle = bundle_path(&dest, &report);
     let (index_text, metadata, _) = read_bundle(&bundle);
     let assets = metadata["assets"].as_array().unwrap();
     assert_eq!(assets.len(), 1, "{assets:#?}");
@@ -926,22 +926,13 @@ fn oversized_data_image_is_bounded_in_outputs() {
 /// Capture `/page` over HTTP only and return the run plus bundle directory.
 fn capture_page(server: &Server, dir: &TestDir) -> (CliRun, std::path::PathBuf) {
     let dest = dir.join("dest");
-    let run = run_cli(
-        &[
-            "--dir",
-            dest.to_str().unwrap(),
-            "--json",
-            "--delay",
-            "0",
-            "--retries",
-            "0",
-            "--no-render",
-            &server.url("/page"),
-        ],
-        dir.path(),
+    let run = run_json(
+        dir,
+        &dest,
+        &["--retries", "0", "--no-render", &server.url("/page")],
+        false,
     );
-    let report = run.json();
-    let bundle = dest.join(report["entries"][0]["bundle"].as_str().unwrap());
+    let bundle = bundle_path(&dest, &run.json());
     (run, bundle)
 }
 

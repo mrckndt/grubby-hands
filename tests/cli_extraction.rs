@@ -700,11 +700,7 @@ fn base_href_resolves_links_and_image_sources() {
     assert_eq!(metadata["assets"][0]["url"], expected_img);
     let rel = metadata["assets"][0]["path"].as_str().unwrap();
     assert_eq!(parsed.body.matches(rel).count(), 1, "{}", parsed.body);
-    let saved = fs::read(
-        dest.join(report["entries"][0]["bundle"].as_str().unwrap())
-            .join(rel),
-    )
-    .unwrap();
+    let saved = fs::read(bundle_path(&dest, &report).join(rel)).unwrap();
     assert_eq!(saved, png);
 }
 
@@ -1589,19 +1585,11 @@ fn capture_main_page(label: &str, path: &str, html: String) -> (serde_json::Valu
     let server = Server::new(move |_| Response::html(html.clone()));
     let dir = TestDir::new(label);
     let dest = dir.join("dest");
-    let run = run_cli(
-        &[
-            "--dir",
-            dest.to_str().unwrap(),
-            "--json",
-            "--delay",
-            "0",
-            "--retries",
-            "0",
-            "--no-render",
-            &server.url(path),
-        ],
-        dir.path(),
+    let run = run_json(
+        &dir,
+        &dest,
+        &["--retries", "0", "--no-render", &server.url(path)],
+        false,
     );
     assert_eq!(
         run.code(),

@@ -470,6 +470,34 @@ pub fn run_cli_env(args: &[&str], cwd: &Path, envs: &[(&str, &str)]) -> CliRun {
     }
 }
 
+/// Run a `--json --delay 0` capture with `args` into `dest`, from `dir`. With
+/// `empty_browser_cache`, Playwright sees an empty browser cache, so a run that tries
+/// to render fails the way it does on a machine without browsers.
+pub fn run_json(dir: &TestDir, dest: &Path, args: &[&str], empty_browser_cache: bool) -> CliRun {
+    let dest = dest.to_str().unwrap();
+    let mut all = vec!["--dir", dest, "--json", "--delay", "0"];
+    all.extend_from_slice(args);
+    if !empty_browser_cache {
+        return run_cli(&all, dir.path());
+    }
+    let cache = dir.join("empty-browser-cache");
+    fs::create_dir_all(&cache).unwrap();
+    run_cli_env(
+        &all,
+        dir.path(),
+        &[("PLAYWRIGHT_BROWSERS_PATH", cache.to_str().unwrap())],
+    )
+}
+
+/// The bundle directory of the first report entry, under `dest`.
+pub fn bundle_path(dest: &Path, report: &serde_json::Value) -> PathBuf {
+    dest.join(
+        report["entries"][0]["bundle"]
+            .as_str()
+            .unwrap_or_else(|| panic!("report has no first bundle: {report}")),
+    )
+}
+
 pub fn read_json(path: &Path) -> serde_json::Value {
     let text =
         fs::read_to_string(path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
@@ -524,10 +552,7 @@ pub fn read_bundle_index(
     dest: &Path,
     report: &serde_json::Value,
 ) -> (String, serde_json::Value, ParsedMarkdown) {
-    let bundle = report["entries"][0]["bundle"]
-        .as_str()
-        .unwrap_or_else(|| panic!("report has no first bundle: {report}"));
-    read_bundle(&dest.join(bundle))
+    read_bundle(&bundle_path(dest, report))
 }
 
 pub fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {

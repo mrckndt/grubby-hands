@@ -4,7 +4,6 @@
 mod common;
 
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -35,34 +34,6 @@ const IMAGE_BYTES: &[u8] = b"png-bytes-for-diagram";
 
 /// Run the CLI in the default (auto) render mode with an empty browser cache, so any
 /// browser attempt would surface as `browser_missing`.
-fn run_auto(dir: &TestDir, dest: &Path, url: &str) -> (i32, serde_json::Value) {
-    let cache = dir.join("empty-browser-cache");
-    fs::create_dir_all(&cache).unwrap();
-    let run = run_cli_env(
-        &[
-            "--dir",
-            dest.to_str().unwrap(),
-            "--json",
-            "--delay",
-            "0",
-            "--retries",
-            "0",
-            url,
-        ],
-        dir.path(),
-        &[("PLAYWRIGHT_BROWSERS_PATH", cache.to_str().unwrap())],
-    );
-    (run.code(), run.json())
-}
-
-fn bundle_dir(dest: &Path, report: &serde_json::Value) -> PathBuf {
-    dest.join(
-        report["entries"][0]["bundle"]
-            .as_str()
-            .unwrap_or_else(|| panic!("no bundle: {report}")),
-    )
-}
-
 #[test]
 fn markdown_response_is_captured_as_source_markdown() {
     let server = Server::new(|req| match req.path.as_str() {
@@ -87,14 +58,15 @@ fn markdown_response_is_captured_as_source_markdown() {
     let dir = TestDir::new("markdown-source");
     let dest = dir.join("out");
     let url = server.url("/docs/page");
-    let (code, report) = run_auto(&dir, &dest, &url);
+    let run = run_json(&dir, &dest, &["--retries", "0", &url], true);
+    let (code, report) = (run.code(), run.json());
     assert_eq!(code, 0, "{report}");
     let entry = &report["entries"][0];
     assert_eq!(entry["status"], "complete", "{entry}");
     assert_eq!(entry["warnings"], 0, "{entry}");
     assert_eq!(report["schema_version"], 1, "report schema is unchanged");
 
-    let bundle = bundle_dir(&dest, &report);
+    let bundle = bundle_path(&dest, &report);
     assert_eq!(
         fs::read(bundle.join("raw.md")).unwrap(),
         SOURCE_MD.as_bytes()
@@ -160,9 +132,15 @@ fn markdown_title_falls_back_to_heading_and_charset_parameter_decodes() {
     });
     let dir = TestDir::new("markdown-charset");
     let dest = dir.join("out");
-    let (code, report) = run_auto(&dir, &dest, &server.url("/notes"));
+    let run = run_json(
+        &dir,
+        &dest,
+        &["--retries", "0", &server.url("/notes")],
+        true,
+    );
+    let (code, report) = (run.code(), run.json());
     assert_eq!(code, 0, "{report}");
-    let bundle = bundle_dir(&dest, &report);
+    let bundle = bundle_path(&dest, &report);
     assert_eq!(fs::read(bundle.join("raw.md")).unwrap(), body);
     let (_, metadata, parsed) = read_bundle(&bundle);
     assert_eq!(metadata["extraction"]["mode"], "source_markdown");
@@ -181,7 +159,13 @@ fn unusable_markdown_fails_without_rendering() {
     });
     let dir = TestDir::new("markdown-unusable");
     let dest = dir.join("out");
-    let (code, report) = run_auto(&dir, &dest, &server.url("/empty"));
+    let run = run_json(
+        &dir,
+        &dest,
+        &["--retries", "0", &server.url("/empty")],
+        true,
+    );
+    let (code, report) = (run.code(), run.json());
     assert_eq!(code, 1, "{report}");
     let entry = &report["entries"][0];
     assert_eq!(entry["status"], "failed", "{entry}");
@@ -197,9 +181,10 @@ fn server_ignoring_accept_keeps_the_html_path() {
     });
     let dir = TestDir::new("markdown-ignored");
     let dest = dir.join("out");
-    let (code, report) = run_auto(&dir, &dest, &server.url("/page"));
+    let run = run_json(&dir, &dest, &["--retries", "0", &server.url("/page")], true);
+    let (code, report) = (run.code(), run.json());
     assert_eq!(code, 0, "{report}");
-    let bundle = bundle_dir(&dest, &report);
+    let bundle = bundle_path(&dest, &report);
     assert!(bundle.join("raw.html").is_file());
     assert!(!bundle.join("raw.md").exists());
     let (_, metadata, _) = read_bundle(&bundle);
@@ -222,9 +207,10 @@ fn schema_1_bundle_is_owned_and_replaced_on_rerun() {
     let dir = TestDir::new("markdown-schema1");
     let dest = dir.join("out");
     let url = server.url("/page");
-    let (code, report) = run_auto(&dir, &dest, &url);
+    let run = run_json(&dir, &dest, &["--retries", "0", &url], true);
+    let (code, report) = (run.code(), run.json());
     assert_eq!(code, 0, "{report}");
-    let bundle = bundle_dir(&dest, &report);
+    let bundle = bundle_path(&dest, &report);
 
     // Rewrite the bundle's metadata into the schema 1 shape an older version wrote.
     let mut metadata = read_json(&bundle.join("metadata.json"));
@@ -237,11 +223,12 @@ fn schema_1_bundle_is_owned_and_replaced_on_rerun() {
     .unwrap();
 
     markdown.store(true, Ordering::SeqCst);
-    let (code, report) = run_auto(&dir, &dest, &url);
+    let run = run_json(&dir, &dest, &["--retries", "0", &url], true);
+    let (code, report) = (run.code(), run.json());
     assert_eq!(code, 0, "{report}");
     let entry = &report["entries"][0];
     assert_eq!(entry["status"], "complete", "{entry}");
-    assert_eq!(bundle_dir(&dest, &report), bundle);
+    assert_eq!(bundle_path(&dest, &report), bundle);
     assert!(bundle.join("raw.md").is_file());
     assert!(!bundle.join("raw.html").exists());
     let (_, metadata, parsed) = read_bundle(&bundle);

@@ -684,7 +684,7 @@ fn charset_decoding_precedence_keeps_raw_html_byte_exact() {
             report["entries"][0]["status"], "complete",
             "path {path}: {report}"
         );
-        let bundle = dest.join(report["entries"][0]["bundle"].as_str().unwrap());
+        let bundle = bundle_path(&dest, &report);
         let index_text = fs::read_to_string(bundle.join("index.md")).unwrap();
         let parsed = parse_index_md(&index_text);
         for needle in expected {
@@ -725,7 +725,7 @@ fn charset_decoding_precedence_keeps_raw_html_byte_exact() {
     );
     assert_eq!(run.code(), 0);
     let report = run.json();
-    let bundle = dest.join(report["entries"][0]["bundle"].as_str().unwrap());
+    let bundle = bundle_path(&dest, &report);
     let raw = fs::read(bundle.join("raw.html")).unwrap();
     assert!(
         raw.contains(&0xe9),
@@ -1918,23 +1918,7 @@ fn challenge_title_page(title: &str) -> Vec<u8> {
 /// Run one URL in the default render mode with an empty browser cache, so any
 /// browser attempt would surface as `browser_missing` instead of the expected code.
 fn run_default_mode(dir: &TestDir, label: &str, url: &str, retries: &str) -> serde_json::Value {
-    let cache = dir.join("empty-browser-cache");
-    fs::create_dir_all(&cache).unwrap();
-    let dest = dir.join(label);
-    let run = run_cli_env(
-        &[
-            "--dir",
-            dest.to_str().unwrap(),
-            "--json",
-            "--delay",
-            "0",
-            "--retries",
-            retries,
-            url,
-        ],
-        dir.path(),
-        &[("PLAYWRIGHT_BROWSERS_PATH", cache.to_str().unwrap())],
-    );
+    let run = run_json(dir, &dir.join(label), &["--retries", retries, url], true);
     assert_eq!(
         run.code(),
         1,
