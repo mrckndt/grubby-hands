@@ -88,6 +88,10 @@ jobs:
           FORGEJO_REPO: mrckndt/grubby-hands
         run: |
           set -euo pipefail
+          if [ -z "${FORGEJO_TOKEN:-}" ]; then
+            echo "::warning::FORGEJO_TOKEN is not configured; skipping Forgejo release mirror"
+            exit 0
+          fi
           tag="${GITHUB_REF_NAME}"
           release_json=$(curl -fsS \
             -H "Authorization: token ${FORGEJO_TOKEN}" \

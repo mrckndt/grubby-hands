@@ -451,8 +451,9 @@ fn skill_package_and_install_docs_are_present_and_valid() {
         ".claude/skills",
         "install.sh",
         "--global",
-        "git clone",
-        "$src/skills/grubby-hands/scripts/install.sh",
+        "raw.githubusercontent.com/mrckndt/grubby-hands",
+        "github.com/mrckndt/grubby-hands",
+        "cargo",
     ] {
         assert!(
             install_md.contains(required),

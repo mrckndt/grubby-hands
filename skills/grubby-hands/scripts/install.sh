@@ -1,10 +1,9 @@
 #!/bin/sh
 set -eu
 
-FORGEJO_BASE="https://forge.spa5.dev/mrckndt/grubby-hands"
 GITHUB_BASE="https://github.com/mrckndt/grubby-hands"
-FORGEJO_GIT="https://forge.spa5.dev/mrckndt/grubby-hands"
 GITHUB_GIT="https://github.com/mrckndt/grubby-hands"
+FORGEJO_GIT="https://forge.spa5.dev/mrckndt/grubby-hands"
 
 version=""
 version_supplied=false
@@ -23,7 +22,7 @@ Install a released grubby-hands binary into ~/.local/bin, or fall back to cargo.
 
 Options:
   --version <vX.Y.Z>     Install this release version instead of the latest.
-  --release-base <URL>   Use this release host base instead of Forgejo and GitHub.
+  --release-base <URL>   Use this release host base instead of GitHub.
   --help                 Show this help.
 EOF
 }
@@ -91,7 +90,7 @@ detect_target() {
 target=$(detect_target) || die "unsupported platform; supported targets: aarch64-apple-darwin, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu"
 
 if [ -z "$release_bases" ]; then
-  release_bases="$FORGEJO_BASE $GITHUB_BASE"
+  release_bases="$GITHUB_BASE"
 fi
 
 tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/grubby-hands-install.XXXXXX") || die "failed to create temporary directory"
@@ -239,7 +238,7 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 
 cargo_ok=false
-for git_url in "$FORGEJO_GIT" "$GITHUB_GIT"; do
+for git_url in "$GITHUB_GIT" "$FORGEJO_GIT"; do
   if [ -n "$tag" ]; then
     if cargo install --force --git "$git_url" --tag "$tag"; then
       cargo_ok=true

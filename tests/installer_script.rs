@@ -212,17 +212,17 @@ fn installer_installs_latest_release_and_reports_path() {
 }
 
 #[test]
-fn installer_honors_version_and_forgejo_first_host_fallback() {
+fn installer_honors_version_and_release_host_fallback() {
     let Some(target) = host_target() else {
         return;
     };
-    let dir1 = TestDir::new("installer-fallback-forgejo");
-    let dir2 = TestDir::new("installer-fallback-github");
+    let dir1 = TestDir::new("installer-fallback-primary");
+    let dir2 = TestDir::new("installer-fallback-secondary");
     let home = dir1.join("home");
     fs::create_dir_all(&home).unwrap();
-    let forgejo = ReleaseFixture::new(dir1.path(), "0.1.0", target, false, true);
-    let github = ReleaseFixture::new(dir2.path(), "0.1.0", target, false, false);
-    let bases = format!("{} {}", forgejo.server.base(), github.server.base());
+    let primary = ReleaseFixture::new(dir1.path(), "0.1.0", target, false, true);
+    let secondary = ReleaseFixture::new(dir2.path(), "0.1.0", target, false, false);
+    let bases = format!("{} {}", primary.server.base(), secondary.server.base());
 
     let output = run_script(
         &dir1,
@@ -232,10 +232,10 @@ fn installer_honors_version_and_forgejo_first_host_fallback() {
     );
     assert_ok(&output);
     let asset_path = format!("/releases/download/v0.1.0/grubby-hands-0.1.0-{target}.tar.gz");
-    assert!(forgejo.server.paths().contains(&asset_path));
-    assert!(github.server.paths().contains(&asset_path));
+    assert!(primary.server.paths().contains(&asset_path));
+    assert!(secondary.server.paths().contains(&asset_path));
     assert!(
-        !forgejo
+        !primary
             .server
             .paths()
             .iter()
@@ -243,7 +243,7 @@ fn installer_honors_version_and_forgejo_first_host_fallback() {
         "--version must not query latest"
     );
     assert!(
-        !github
+        !secondary
             .server
             .paths()
             .iter()
@@ -381,10 +381,64 @@ fn installer_falls_back_to_cargo_into_cargo_bin() {
     );
     let cargo_args = fs::read_to_string(home.join("cargo-args")).unwrap();
     assert!(
-        cargo_args.contains(
-            "install --force --git https://forge.spa5.dev/mrckndt/grubby-hands --tag v0.3.0"
-        ),
+        cargo_args
+            .contains("install --force --git https://github.com/mrckndt/grubby-hands --tag v0.3.0"),
         "{cargo_args}"
+    );
+}
+
+#[test]
+fn installer_defaults_to_github_release_then_cargo() {
+    let Some(target) = host_target() else {
+        return;
+    };
+    let dir = TestDir::new("installer-default-github");
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let stub_bin = dir.join("stub-bin");
+    fs::create_dir_all(&stub_bin).unwrap();
+    let curl = stub_bin.join("curl");
+    fs::write(
+        &curl,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/curl-args\"\nexit 1\n",
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&curl).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&curl, permissions).unwrap();
+    write_recording_cargo(&stub_bin);
+    let path_env = path_with(&stub_bin);
+
+    let output = run_script(
+        &dir,
+        &home,
+        &["--version", "v0.9.0"],
+        &[("PATH", &path_env)],
+    );
+    assert_ok(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("via cargo"), "{stdout}");
+    let curl_args = fs::read_to_string(home.join("curl-args")).unwrap();
+    assert!(
+        curl_args.contains(&format!(
+            "https://github.com/mrckndt/grubby-hands/releases/download/v0.9.0/grubby-hands-0.9.0-{target}.tar.gz"
+        )),
+        "{curl_args}"
+    );
+    let cargo_args = fs::read_to_string(home.join("cargo-args")).unwrap();
+    assert!(
+        cargo_args
+            .contains("install --force --git https://github.com/mrckndt/grubby-hands --tag v0.9.0"),
+        "{cargo_args}"
+    );
+
+    fs::write(home.join("curl-args"), "").unwrap();
+    let output = run_script(&dir, &home, &[], &[("PATH", &path_env)]);
+    assert_ok(&output);
+    let curl_args = fs::read_to_string(home.join("curl-args")).unwrap();
+    assert!(
+        curl_args.contains("https://github.com/mrckndt/grubby-hands/releases/latest"),
+        "{curl_args}"
     );
 }
 
@@ -485,9 +539,8 @@ fn installer_preserves_existing_binary_when_downloaded_binary_fails_smoke_test()
     );
     let cargo_args = fs::read_to_string(home.join("cargo-args")).unwrap();
     assert!(
-        cargo_args.contains(
-            "install --force --git https://forge.spa5.dev/mrckndt/grubby-hands --tag v0.5.0"
-        ),
+        cargo_args
+            .contains("install --force --git https://github.com/mrckndt/grubby-hands --tag v0.5.0"),
         "{cargo_args}"
     );
 }
@@ -561,9 +614,8 @@ fn installer_carries_latest_resolved_tag_into_cargo_fallback() {
     );
     let cargo_args = fs::read_to_string(home.join("cargo-args")).unwrap();
     assert!(
-        cargo_args.contains(
-            "install --force --git https://forge.spa5.dev/mrckndt/grubby-hands --tag v0.4.0"
-        ),
+        cargo_args
+            .contains("install --force --git https://github.com/mrckndt/grubby-hands --tag v0.4.0"),
         "resolved latest release tag must reach cargo fallback: {cargo_args}"
     );
     let paths = fixture.server.paths();

@@ -15,7 +15,7 @@ grubby-hands install-browser chromium   # only needed for JavaScript pages and -
 - `install-browser` accepts `chromium` (default), `firefox`, or `webkit`. It installs into Playwright's user cache (`PLAYWRIGHT_BROWSERS_PATH` overrides it) and does not install Linux system libraries.
 - For an HTTP-only build with no browser support or `install-browser` command: `cargo install --path . --no-default-features`.
 
-Prebuilt browser-enabled binaries for macOS arm64 and Linux x86_64/aarch64 are published on GitHub and Forgejo Releases.
+Prebuilt browser-enabled binaries for macOS arm64 and Linux x86_64/aarch64 are published on GitHub Releases.
 
 ## Agent skill
 

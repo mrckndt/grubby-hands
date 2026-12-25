@@ -33,10 +33,10 @@ Capture explicit public web pages as clean Markdown bundles for reading, citatio
 2. **Ensure the binary exists.** Check `command -v grubby-hands`. If it is missing, ask the user whether to install it by running:
 
    ```sh
-   sh <skill-dir>/scripts/install.sh
+   sh "<skill-dir>/scripts/install.sh"
    ```
 
-   Accept `--version <vX.Y.Z>` when the user requests a version. Run the installer only after consent, then use the printed binary path if its directory is not on `PATH`. Never install the binary silently.
+   The installer downloads the latest GitHub release binary (or `--version <vX.Y.Z>` when requested) and falls back to cargo only if the GitHub release is unavailable. Run it only after consent, then use the printed binary path if its directory is not on `PATH`. Never install the binary silently.
 
 3. **Capture all explicit URLs in one invocation:**
 
