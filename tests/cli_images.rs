@@ -1056,3 +1056,160 @@ fn failed_destinations_are_wrapped_and_data_links_are_bounded() {
         "payload leaked:\n{index_text}"
     );
 }
+
+#[test]
+fn consecutive_images_with_the_same_alt_keep_only_the_first() {
+    let server = Server::new(|req| match req.path.as_str() {
+        "/page" => Response::html(article_html(
+            "Theme Variants",
+            r#"
+            <p><img src="/img/sib-light.png" alt="Architecture diagram">
+               <img src="/img/sib-dark.png" alt="Architecture diagram"></p>
+            <p><picture><source srcset="/img/pic-light.webp" type="image/webp"><img src="/img/pic-light.png" alt="Request flow"></picture><picture><source srcset="/img/pic-dark.webp" type="image/webp"><img src="/img/pic-dark.png" alt="Request flow"></picture></p>
+            <div><a href="/full/a-light.png"><img src="/img/a-light.png" alt="Settings screen"></a>
+                 <!-- variant --> <a href="/full/a-dark.png"><img src="/img/a-dark.png" alt="Settings screen"></a></div>
+            <p><span><img src="/img/s1.png" alt="Logo mark"></span> <span><img src="/img/s2.png" alt="Logo mark"></span> <span><img src="/img/s3.png" alt="Logo mark"></span></p>
+            <p><span><img src="/img/zoom-light.png" alt="Zoomable chart"></span><button aria-label="Expand image"><svg width="18" height="18"></svg></button><span><img src="/img/zoom-dark.png" alt="Zoomable chart"></span></p>
+            <p><img src="/img/diff-1.png" alt="First chart"><img src="/img/diff-2.png" alt="Second chart"></p>
+            <p><img src="/img/empty-1.png" alt=""><img src="/img/empty-2.png" alt=""></p>
+            <p><img src="/img/text-1.png" alt="Step"> then <img src="/img/text-2.png" alt="Step"></p>
+            <p><img src="/img/block-1.png" alt="Same picture"></p>
+            <p><img src="/img/block-2.png" alt="Same picture"></p>
+            "#,
+        )),
+        path => Response::new(200)
+            .with_header("Content-Type", "image/png")
+            .with_body(format!("bytes-for-{path}").into_bytes()),
+    });
+    let dir = TestDir::new("theme-variant-images");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/page"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    assert_eq!(report["entries"][0]["status"], "complete", "{report}");
+    let (_, metadata, parsed) = read_bundle_index(&dest, &report);
+    let body = parsed.body;
+
+    for kept in [
+        "/img/sib-light.png",
+        "/img/pic-light.webp",
+        "/img/a-light.png",
+        "/img/s1.png",
+        "/img/zoom-light.png",
+        "/img/diff-1.png",
+        "/img/diff-2.png",
+        "/img/empty-1.png",
+        "/img/empty-2.png",
+        "/img/text-1.png",
+        "/img/text-2.png",
+        "/img/block-1.png",
+        "/img/block-2.png",
+    ] {
+        assert_eq!(server.count(kept), 1, "{kept} should be downloaded once");
+    }
+    for duplicate in [
+        "/img/sib-dark.png",
+        "/img/pic-dark.webp",
+        "/img/pic-dark.png",
+        "/img/a-dark.png",
+        "/img/s2.png",
+        "/img/s3.png",
+        "/img/zoom-dark.png",
+    ] {
+        assert_eq!(
+            server.count(duplicate),
+            0,
+            "{duplicate} must not be downloaded"
+        );
+    }
+    assert_eq!(
+        metadata["assets"].as_array().unwrap().len(),
+        13,
+        "{metadata}"
+    );
+    for (alt, count) in [
+        ("![Architecture diagram]", 1),
+        ("![Request flow]", 1),
+        ("![Settings screen]", 1),
+        ("![Logo mark]", 1),
+        ("![Zoomable chart]", 1),
+        ("![Step]", 2),
+        ("![Same picture]", 2),
+    ] {
+        assert_eq!(body.matches(alt).count(), count, "{alt} in:\n{body}");
+    }
+    assert!(body.contains("/full/a-light.png"), "{body}");
+    assert!(!body.contains("/full/a-dark.png"), "{body}");
+    assert!(body.contains(" then "), "{body}");
+}
+
+#[test]
+fn repeated_images_separated_only_by_textless_controls_keep_the_first_in_full_mode() {
+    let server = Server::new(|req| match req.path.as_str() {
+        "/page" => Response::html(article_html(
+            "Zoom Controls",
+            r#"<p><span><img src="/img/zoom-light.png" alt="Zoomable chart"></span><button aria-label="Expand image"><svg width="18" height="18"></svg></button>
+               <span><img src="/img/zoom-dark.png" alt="Zoomable chart"></span></p>
+               <p><img src="/img/rule-1.png" alt="Ruled chart"><button>Expand</button><img src="/img/rule-2.png" alt="Ruled chart"></p>"#,
+        )),
+        path => Response::new(200)
+            .with_header("Content-Type", "image/png")
+            .with_body(format!("bytes-for-{path}").into_bytes()),
+    });
+    let dir = TestDir::new("theme-variant-controls");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            "--full",
+            &server.url("/page"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let (_, _, parsed) = read_bundle_index(&dest, &report);
+    assert_eq!(server.count("/img/zoom-light.png"), 1);
+    assert_eq!(server.count("/img/zoom-dark.png"), 0, "{}", parsed.body);
+    assert_eq!(
+        parsed.body.matches("![Zoomable chart]").count(),
+        1,
+        "{}",
+        parsed.body
+    );
+    // A control with visible text separates the images, so both stay.
+    assert_eq!(server.count("/img/rule-1.png"), 1);
+    assert_eq!(server.count("/img/rule-2.png"), 1);
+}

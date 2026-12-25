@@ -24,6 +24,10 @@ and a [reference link][ref].
 
     indented code keeps its spaces
 
+| Padded | Table |
+| ------ | ----- |
+| a      | b     |
+
 [ref]: /ref/target
 "#;
 
@@ -130,6 +134,10 @@ and a [reference link][ref].
 ![Diagram]({asset_path} "Diagram title") ![Escaped]({escaped_path})
 
     indented code keeps its spaces
+
+| Padded | Table |
+| ------ | ----- |
+| a      | b     |
 
 [ref]: {base}/ref/target
 "#

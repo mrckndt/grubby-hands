@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use pulldown_cmark::{
-    Event, HeadingLevel, LinkType, MetadataBlockKind, Options, Parser, Tag, TagEnd,
+    Alignment, Event, HeadingLevel, LinkType, MetadataBlockKind, Options, Parser, Tag, TagEnd,
 };
 
 /// The Markdown dialect read from pages and produced by conversion: CommonMark with
@@ -16,17 +16,100 @@ pub(crate) const GFM: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_FOOTNOTES);
 
 /// Convert an HTML fragment to Markdown using htmd's GFM defaults, including
-/// bare `<pre>` code blocks without an inner `<code>` element.
+/// bare `<pre>` code blocks without an inner `<code>` element, with compact tables.
 pub(crate) fn html_to_markdown(html: &str) -> String {
     let options = htmd::options::Options {
         bare_pre_as_code_block: true,
+        pad_table_cells: false,
         ..htmd::options::Options::default()
     };
     let converter = htmd::HtmlToMarkdown::builder().options(options).build();
     match converter.convert(html) {
-        Ok(markdown) => markdown.trim().to_string(),
+        Ok(markdown) => compact_tables(markdown.trim()),
         Err(_) => String::new(),
     }
+}
+
+/// Spaces and tabs around GFM table cell text; other whitespace is cell content.
+fn is_cell_padding(ch: char) -> bool {
+    matches!(ch, ' ' | '\t')
+}
+
+/// Rewrite every GFM table with one space of padding around each cell and `---`
+/// delimiters (alignment colons kept). Cell text and everything outside tables,
+/// including code blocks and container prefixes such as `> `, stay unchanged.
+pub(crate) fn compact_tables(markdown: &str) -> String {
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    let mut alignments: Vec<Alignment> = Vec::new();
+    for (event, range) in Parser::new_ext(markdown, GFM).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Table(columns)) => alignments = columns,
+            // An empty span is a cell the row left out; it has no source to rewrite.
+            Event::End(TagEnd::TableCell) if !range.is_empty() => {
+                let text = markdown[range.clone()].trim_matches(is_cell_padding);
+                let after_pipe = markdown[..range.start].ends_with('|');
+                let before_pipe = markdown[range.end..].starts_with('|');
+                let cell = if text.is_empty() {
+                    if after_pipe || before_pipe { " " } else { "" }.to_string()
+                } else {
+                    format!(
+                        "{}{text}{}",
+                        if after_pipe { " " } else { "" },
+                        if before_pipe { " " } else { "" }
+                    )
+                };
+                edits.push((range, cell));
+            }
+            Event::End(TagEnd::TableHead) => {
+                if let Some(edit) = delimiter_row_edit(markdown, range.end, &alignments) {
+                    edits.push(edit);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = String::with_capacity(markdown.len());
+    let mut cursor = 0usize;
+    for (range, replacement) in edits {
+        out.push_str(&markdown[cursor..range.start]);
+        out.push_str(&replacement);
+        cursor = range.end;
+    }
+    out.push_str(&markdown[cursor..]);
+    out
+}
+
+/// The compact rewrite of the delimiter row on the line starting at `line_start`
+/// (right after a table's header row), past any container prefix.
+fn delimiter_row_edit(
+    markdown: &str,
+    line_start: usize,
+    alignments: &[Alignment],
+) -> Option<(Range<usize>, String)> {
+    if line_start > 0 && !markdown[..line_start].ends_with('\n') {
+        return None;
+    }
+    let rest = &markdown[line_start..];
+    let line = &rest[..rest.find('\n').unwrap_or(rest.len())];
+    let start = line.find(['|', '-', ':'])?;
+    let row = line[start..].trim_end();
+    let cells: Vec<&str> = alignments
+        .iter()
+        .map(|alignment| match alignment {
+            Alignment::None => "---",
+            Alignment::Left => ":---",
+            Alignment::Right => "---:",
+            Alignment::Center => ":---:",
+        })
+        .collect();
+    let compact = format!(
+        "{}{}{}",
+        if row.starts_with('|') { "| " } else { "" },
+        cells.join(" | "),
+        if row.ends_with('|') { " |" } else { "" }
+    );
+    let begin = line_start + start;
+    Some((begin..begin + row.len(), compact))
 }
 
 /// A source Markdown document split at its leading YAML frontmatter block.
@@ -425,11 +508,58 @@ mod tests {
                 || md.contains("[link](https://example.com/docs?x=1&y=2)"),
             "{md}"
         );
-        assert!(md.contains("| A") && md.contains("| - |"), "{md}");
+        assert!(md.contains("| A | B |\n| --- | --- |\n| 1 | 2 |"), "{md}");
         assert!(md.contains("```rust"), "{md}");
         assert!(md.contains("fn main()"), "{md}");
         assert!(md.contains("nested"), "{md}");
         assert!(has_usable_markdown(&md));
+    }
+
+    #[test]
+    fn tables_are_compacted_with_cell_text_unchanged() {
+        let padded = "Intro\n\n\
+| Name    | Note          |\n\
+| ------- | ------------- |\n\
+| `a\\|b` | x \\| y         |\n\
+|         |               |\n\
+\n\
+```\n\
+| fenced  | table |\n\
+| ------- | ----- |\n\
+```\n\
+\n\
+> | Quoted   | Right |\n\
+> |:-------- | ----: |\n\
+> | 1        | 2     |\n\
+\n\
+- item\n\
+\n\
+\x20\x20| In list | :centered: |\n\
+\x20\x20| ------- | :--------: |\n\
+\x20\x20| v       | w          |\n";
+        let compact = "Intro\n\n\
+| Name | Note |\n\
+| --- | --- |\n\
+| `a\\|b` | x \\| y |\n\
+| | |\n\
+\n\
+```\n\
+| fenced  | table |\n\
+| ------- | ----- |\n\
+```\n\
+\n\
+> | Quoted | Right |\n\
+> | :--- | ---: |\n\
+> | 1 | 2 |\n\
+\n\
+- item\n\
+\n\
+\x20\x20| In list | :centered: |\n\
+\x20\x20| --- | :---: |\n\
+\x20\x20| v | w |\n";
+        assert_eq!(compact_tables(padded), compact);
+        assert_eq!(compact_tables(compact), compact);
+        assert_eq!(compact_tables("no tables here\n"), "no tables here\n");
     }
 
     #[test]

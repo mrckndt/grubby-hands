@@ -352,8 +352,9 @@ fn resolve_anchors(root: NodeRef<'_>, base_url: &Url) {
     }
 }
 
-/// Negative class/id substrings used by Readability's class-weight heuristic.
-/// Duplicated narrowly to neutralize CSS utility tokens before parsing.
+/// Negative class/id substrings used by Readability's class-weight heuristic, mirrored
+/// so that class tokens which only contain one by accident can be removed before
+/// Readability scores the page; otherwise it drops the content they mark.
 const READABILITY_NEGATIVE_MARKERS: &[&str] = &[
     "-ad-",
     "hidden",
@@ -434,8 +435,8 @@ fn marker_is_semantic_plural(token: &str, start: usize, marker: &str) -> bool {
 }
 
 /// Whether a class token only trips Readability's substring matcher by accident,
-/// such as Tailwind's `overflow-hidden` containing `hidden` or `unrelated`
-/// containing `related`.
+/// such as the CSS utility class `overflow-hidden` containing `hidden` or
+/// `unrelated` containing `related`.
 fn should_drop_readability_class_token(token: &str) -> bool {
     let lower = token.to_ascii_lowercase();
     if !token_has_readability_negative_marker(&lower) {
@@ -567,26 +568,29 @@ fn class_attr_language_hint(class_attr: &str) -> Option<String> {
     }
     for token in tokens {
         let lower = token.to_ascii_lowercase();
-        for prefix in [
-            "mw-highlight-lang-",
-            "highlight-lang-",
-            "language-",
-            "lang-",
-            "highlight-",
-        ] {
-            if let Some(rest) = lower.strip_prefix(prefix) {
-                let rest = if prefix == "highlight-" {
-                    rest.strip_prefix("source-").unwrap_or(rest)
-                } else {
-                    rest
-                };
-                if let Some(lang) = valid_language_hint(rest) {
-                    return Some(lang);
-                }
-            }
+        if let Some(lang) = marked_language(&lower).or_else(|| {
+            let rest = lower.strip_prefix("highlight-")?;
+            valid_language_hint(rest.strip_prefix("source-").unwrap_or(rest))
+        }) {
+            return Some(lang);
         }
     }
     None
+}
+
+/// The language of a class token ending in `language-<x>` or `lang-<x>`, either
+/// alone or after any prefix ending in a separator (`code-lang-html`).
+fn marked_language(token: &str) -> Option<String> {
+    ["language-", "lang-"].iter().find_map(|marker| {
+        let start = token.rfind(marker)?;
+        let separated = token[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_ascii_alphanumeric());
+        separated
+            .then(|| valid_language_hint(&token[start + marker.len()..]))
+            .flatten()
+    })
 }
 
 /// How many ancestors of a `pre` are searched for highlighter class hints.
@@ -1090,6 +1094,30 @@ mod tests {
             .copied()
             .unwrap_or_else(|| panic!("missing element with id {id}"));
         is_main_cleanup_target(&node)
+    }
+
+    #[test]
+    fn class_language_hints_follow_generic_conventions() {
+        for (class, expected) in [
+            ("language-rust", Some("rust")),
+            ("lang-go", Some("go")),
+            ("codeblock codeblock-lang-html", Some("html")),
+            ("x_language-toml", Some("toml")),
+            ("Editor-Lang-YAML", Some("yaml")),
+            ("highlight-python3 notranslate", Some("python3")),
+            ("highlight-source-js", Some("js")),
+            ("brush: ruby", Some("ruby")),
+            ("brush:perl", Some("perl")),
+            ("slang-term", None),
+            ("language-", None),
+            ("codeblock plain", None),
+        ] {
+            assert_eq!(
+                class_attr_language_hint(class).as_deref(),
+                expected,
+                "{class}"
+            );
+        }
     }
 
     #[test]

@@ -274,22 +274,107 @@ fn bound_data_links(root: NodeRef<'_>) {
     }
 }
 
+/// Elements that may wrap a single image without being content of their own.
+const IMAGE_WRAPPERS: &[&str] = &["picture", "span", "div", "a"];
+
+/// The image `node` stands for: the node itself when it is an `img`, or the only
+/// `img` inside a text-free wrapper.
+fn sole_image<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
+    if node.has_name("img") {
+        return Some(*node);
+    }
+    if !IMAGE_WRAPPERS.iter().any(|tag| node.has_name(tag)) || !node.text().trim().is_empty() {
+        return None;
+    }
+    match dom::select(*node, "img").as_slice() {
+        [img] => Some(*img),
+        _ => None,
+    }
+}
+
+/// The outermost text-free wrapper (or the image itself) that holds only `img`.
+fn image_unit<'a>(img: NodeRef<'a>) -> NodeRef<'a> {
+    let mut unit = img;
+    while let Some(parent) = unit.parent() {
+        match sole_image(&parent) {
+            Some(only) if only.id == img.id => unit = parent,
+            _ => break,
+        }
+    }
+    unit
+}
+
+/// The sibling before `node` that holds text or an image, skipping whitespace,
+/// comments, and elements with neither (such as icon-only controls); `None` when text
+/// separates them or there is no such sibling.
+fn previous_content_sibling<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
+    let mut sibling = node.prev_sibling();
+    while let Some(current) = sibling {
+        let has_text = !current.text().trim().is_empty();
+        if current.is_element() {
+            let has_image = current.has_name("img") || !dom::select(current, "img").is_empty();
+            if has_text || has_image {
+                return Some(current);
+            }
+        } else if current.is_text() && has_text {
+            return None;
+        }
+        sibling = current.prev_sibling();
+    }
+    None
+}
+
+fn image_alt(img: &NodeRef<'_>) -> Option<String> {
+    img.attr("alt")
+        .map(|alt| alt.trim().to_string())
+        .filter(|alt| !alt.is_empty())
+}
+
+/// Drop images that repeat the image right before them in the same block with the
+/// same non-empty alt text, keeping the first. Pages commonly ship one image per color
+/// theme and hide all but one with CSS, which a capture cannot apply; the variants
+/// describe the same picture, so only the first is kept (and downloaded). Images are
+/// consecutive when they are siblings, or each sits alone in a text-free wrapper and
+/// the wrappers are siblings, with no text or other image between them.
+fn drop_repeated_images(root: NodeRef<'_>) {
+    for img in dom::select(root, "img") {
+        let Some(alt) = image_alt(&img) else {
+            continue;
+        };
+        let unit = image_unit(img);
+        if unit.parent().is_none() {
+            continue;
+        }
+        let repeats_previous = previous_content_sibling(&unit)
+            .and_then(|previous| sole_image(&previous))
+            .and_then(|previous| image_alt(&previous))
+            .is_some_and(|previous_alt| previous_alt == alt);
+        if repeats_previous {
+            unit.remove_from_parent();
+        }
+    }
+}
+
 /// Point every content image under `root` at a placeholder (dropping images without a
-/// usable source and unwrapping `<picture>`), bound `data:` links, and return the
-/// resolved source (absolute URI string or the literal `data:` URI) behind each
-/// placeholder index.
+/// usable source, repeated theme variants, and unwrapping `<picture>`), bound `data:`
+/// links, and return the resolved source (absolute URI string or the literal `data:`
+/// URI) behind each placeholder index.
 fn normalize_content_images(
     root: NodeRef<'_>,
     base_url: &Url,
     placeholders: &PlaceholderScheme,
 ) -> Vec<String> {
+    // Source-less images go first, so an image that cannot be captured never
+    // displaces a repeated variant that can.
+    for img in dom::select(root, "img") {
+        if select_picture_source(&img).trim().is_empty() {
+            img.remove_from_parent();
+        }
+    }
+    drop_repeated_images(root);
     let mut sources: Vec<String> = Vec::new();
     for img in dom::select(root, "img") {
         let raw = select_picture_source(&img);
-        if raw.trim().is_empty() {
-            img.remove_from_parent();
-            continue;
-        }
         img.set_attr("src", &placeholders.token(sources.len()));
         sources.push(resolve_reference(&raw, base_url));
         img.remove_attrs(&[

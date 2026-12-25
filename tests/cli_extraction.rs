@@ -918,13 +918,13 @@ fn main_extraction_keeps_short_headings_with_edit_controls() {
     let paragraph = "Substantial article paragraph content with enough technical prose to keep it in the extracted article body and ensure the article is selected for extraction.";
     let section = |heading: &str| {
         format!(
-            r#"<div class="mw-heading mw-heading2"><h2>{heading}</h2><span class="mw-editsection"><span>[</span><a href="/w/index.php?action=edit">edit</a><span>]</span></span></div><p>{paragraph}</p>"#
+            r#"<div class="section-heading level-2"><h2>{heading}</h2><span class="edit-section"><span>[</span><a href="/pages/edit?section=1">edit</a><span>]</span></span></div><p>{paragraph}</p>"#
         )
     };
     let html = format!(
-        r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Pickle Rick</title></head><body>
+        r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Episode Notes</title></head><body>
           <main><article>
-            <h1>Pickle Rick</h1>
+            <h1>Episode Notes</h1>
             <p>{paragraph}</p>
             {plot}
             {production}
@@ -936,7 +936,7 @@ fn main_extraction_keeps_short_headings_with_edit_controls() {
         analysis = section("Analysis"),
     );
     let server = Server::new(move |_| Response::html(html.clone()));
-    let dir = TestDir::new("wiki-headings");
+    let dir = TestDir::new("edit-control-headings");
     let dest = dir.join("dest");
     let run = run_cli(
         &[
@@ -948,7 +948,7 @@ fn main_extraction_keeps_short_headings_with_edit_controls() {
             "--retries",
             "0",
             "--no-render",
-            &server.url("/wiki"),
+            &server.url("/notes"),
         ],
         dir.path(),
     );
@@ -975,7 +975,7 @@ fn main_extraction_keeps_short_headings_with_edit_controls() {
         );
     }
     assert!(
-        !parsed.body.contains("edit") && !parsed.body.contains("/w/index.php"),
+        !parsed.body.contains("edit") && !parsed.body.contains("/pages/edit"),
         "edit controls leaked into body:\n{}",
         parsed.body
     );
@@ -1066,7 +1066,7 @@ fn main_extraction_preserves_bare_pre_blocks_as_fences_with_language_hints() {
 <span class="n">spam</span> <span class="o">=</span> <span class="mi">1</span>
 </pre></div></div>
         <p>Another substantial paragraph between examples with enough technical prose to keep the article body intact during extraction.</p>
-        <div class="mw-highlight mw-highlight-lang-html"><pre><span class="cp">&lt;!DOCTYPE html&gt;</span>
+        <div class="codeblock codeblock-lang-html"><pre><span class="cp">&lt;!DOCTYPE html&gt;</span>
 <span class="p">&lt;</span><span class="nt">h1</span><span class="p">&gt;</span>Heading<span class="p">&lt;/</span><span class="nt">h1</span><span class="p">&gt;</span>
 </pre></div>
         <pre><code class="language-rust">fn main() { println!("hi"); }</code></pre>
@@ -1794,4 +1794,38 @@ fn first_base_href_wins_and_non_http_base_falls_back_to_page_url() {
     let (_, _, parsed) = read_bundle_index(&dest, &report);
     let expected = format!("[guide page]({})", server.url("/docs/guide.html"));
     assert!(parsed.body.contains(&expected), "{}", parsed.body);
+}
+
+#[test]
+fn tables_are_written_compactly_without_column_padding() {
+    let prose = "This paragraph carries enough technical prose so readability keeps the article as the main content of the page. ".repeat(2);
+    let html = format!(
+        r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Options</title></head><body>
+        <main><article>
+          <h1>Options</h1>
+          <p>{prose}</p>
+          <table>
+            <thead><tr><th>Option</th><th>Description</th></tr></thead>
+            <tbody>
+              <tr><td><code>--a</code></td><td>A considerably longer description cell</td></tr>
+              <tr><td>--longer-option-name</td><td></td></tr>
+            </tbody>
+          </table>
+          <pre><code>| keep   | this |
+| ------ | ---- |</code></pre>
+          <p>{prose}</p>
+        </article></main>
+        </body></html>"#
+    );
+    let (_, parsed) = capture_main_page("compact-tables", "/options", html);
+    let expected = "| Option | Description |\n\
+                    | --- | --- |\n\
+                    | `--a` | A considerably longer description cell |\n\
+                    | --longer-option-name | |\n";
+    assert!(parsed.body.contains(expected), "{}", parsed.body);
+    assert!(
+        parsed.body.contains("| keep   | this |\n| ------ | ---- |"),
+        "code block must stay verbatim:\n{}",
+        parsed.body
+    );
 }
