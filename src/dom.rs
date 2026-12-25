@@ -1,12 +1,13 @@
 //! Small DOM helpers over `html5ever` + `markup5ever_rcdom`.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use html5ever::tendril::TendrilSink;
 use html5ever::tree_builder::TreeBuilderOpts;
 use html5ever::{ParseOpts, parse_document};
 use markup5ever::{Attribute, LocalName, QualName, ns};
-use markup5ever_rcdom::{Handle, NodeData, RcDom, SerializableHandle};
+use markup5ever_rcdom::{Handle, Node, NodeData, RcDom, SerializableHandle};
 
 /// Parse an HTML document into an `RcDom`.
 pub(crate) fn parse_document_html(html: &str) -> RcDom {
@@ -150,7 +151,9 @@ pub(crate) fn unwrap(node: &Handle) {
     let Some(parent) = parent_of(node) else {
         return;
     };
-    let children: Vec<Handle> = node.children.borrow().iter().cloned().collect();
+    // Move the children out before dropping `node`: rcdom's `Drop` recursively
+    // clears descendants, which would wipe children now shared with `parent`.
+    let children: Vec<Handle> = std::mem::take(&mut *node.children.borrow_mut());
     {
         let mut parent_children = parent.children.borrow_mut();
         let Some(pos) = parent_children
@@ -161,10 +164,97 @@ pub(crate) fn unwrap(node: &Handle) {
         };
         parent_children.splice(pos..pos + 1, children.iter().cloned());
     }
-    for child in children {
+    for child in &children {
         child.parent.set(Some(std::rc::Rc::downgrade(&parent)));
     }
     node.parent.set(None);
+}
+
+/// Create a detached HTML element node.
+pub(crate) fn create_element(tag: &str) -> Handle {
+    Node::new(NodeData::Element {
+        name: QualName::new(None, ns!(html), LocalName::from(tag)),
+        attrs: RefCell::new(Vec::new()),
+        template_contents: RefCell::new(None),
+        mathml_annotation_xml_integration_point: false,
+    })
+}
+
+/// Append a detached node as the last child of `parent`.
+pub(crate) fn append_child(parent: &Handle, child: Handle) {
+    child.parent.set(Some(Rc::downgrade(parent)));
+    parent.children.borrow_mut().push(child);
+}
+
+/// Insert a detached node at `index` among `parent`'s children.
+pub(crate) fn insert_child(parent: &Handle, index: usize, child: Handle) {
+    child.parent.set(Some(Rc::downgrade(parent)));
+    let mut children = parent.children.borrow_mut();
+    let index = index.min(children.len());
+    children.insert(index, child);
+}
+
+/// Replace `node` in its parent with `replacement`.
+pub(crate) fn replace_node(node: &Handle, replacement: Handle) -> bool {
+    let Some(parent) = parent_of(node) else {
+        return false;
+    };
+    replacement.parent.set(Some(Rc::downgrade(&parent)));
+    let mut children = parent.children.borrow_mut();
+    let Some(pos) = children.iter().position(|child| Rc::ptr_eq(child, node)) else {
+        return false;
+    };
+    children[pos] = replacement;
+    drop(children);
+    node.parent.set(None);
+    true
+}
+
+/// Replace an element node with a text node, escaping handled by serialization.
+pub(crate) fn replace_with_text(node: &Handle, text: &str) -> bool {
+    if parent_of(node).is_none() {
+        return false;
+    }
+    // Drop the old subtree without letting rcdom's recursive Drop affect any
+    // descendants shared elsewhere.
+    let old_children = std::mem::take(&mut *node.children.borrow_mut());
+    drop(old_children);
+    let text_node = Node::new(NodeData::Text {
+        contents: RefCell::new(text.to_string().into()),
+    });
+    replace_node(node, text_node)
+}
+
+/// Rename an element node, preserving its attributes and children.
+pub(crate) fn rename_element(node: &Handle, new_tag: &str) -> bool {
+    if parent_of(node).is_none() {
+        return false;
+    }
+    let NodeData::Element {
+        attrs,
+        template_contents,
+        ..
+    } = &node.data
+    else {
+        return false;
+    };
+    if template_contents.borrow().is_some() {
+        return false;
+    }
+    let attrs = attrs.borrow().clone();
+    let renamed = Node::new(NodeData::Element {
+        name: QualName::new(None, ns!(html), LocalName::from(new_tag)),
+        attrs: RefCell::new(attrs),
+        template_contents: RefCell::new(None),
+        mathml_annotation_xml_integration_point: false,
+    });
+    let children = std::mem::take(&mut *node.children.borrow_mut());
+    for child in &children {
+        child.parent.set(Some(Rc::downgrade(&renamed)));
+        renamed.children.borrow_mut().push(child.clone());
+    }
+    drop(children);
+    replace_node(node, renamed)
 }
 
 /// Collect all descendant elements (excluding `root` itself) in document order.

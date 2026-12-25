@@ -1,8 +1,13 @@
 //! HTML-to-Markdown conversion and safe YAML frontmatter rendering.
 
-/// Convert an HTML fragment to Markdown using htmd's GFM defaults.
+/// Convert an HTML fragment to Markdown using htmd's GFM defaults, including
+/// bare `<pre>` code blocks without an inner `<code>` element.
 pub(crate) fn html_to_markdown(html: &str) -> String {
-    let converter = htmd::HtmlToMarkdown::new();
+    let options = htmd::options::Options {
+        bare_pre_as_code_block: true,
+        ..htmd::options::Options::default()
+    };
+    let converter = htmd::HtmlToMarkdown::builder().options(options).build();
     match converter.convert(html) {
         Ok(markdown) => markdown.trim().to_string(),
         Err(_) => String::new(),

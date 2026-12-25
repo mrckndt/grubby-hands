@@ -366,6 +366,401 @@ fn resolve_anchors(root: &Handle, base_url: &Url) {
     }
 }
 
+/// Negative class/id substrings used by Readability's class-weight heuristic.
+/// Duplicated narrowly to neutralize CSS utility tokens before parsing.
+const READABILITY_NEGATIVE_MARKERS: &[&str] = &[
+    "-ad-",
+    "hidden",
+    "banner",
+    "combx",
+    "comment",
+    "com-",
+    "contact",
+    "footer",
+    "gdpr",
+    "masthead",
+    "media",
+    "meta",
+    "outbrain",
+    "promo",
+    "related",
+    "share",
+    "shoutbox",
+    "sidebar",
+    "skyscraper",
+    "sponsor",
+    "shopping",
+    "tags",
+    "widget",
+];
+
+const CSS_UTILITY_PREFIXES: &[&str] = &[
+    "overflow-",
+    "overflow-x-",
+    "overflow-y-",
+    "outline-",
+    "backface-",
+];
+
+fn token_has_readability_negative_marker(token: &str) -> bool {
+    READABILITY_NEGATIVE_MARKERS
+        .iter()
+        .any(|marker| token.contains(marker))
+}
+
+fn token_is_css_utility(token: &str) -> bool {
+    let utility = token
+        .rsplit([':', '/'])
+        .next()
+        .unwrap_or(token)
+        .trim_end_matches('!');
+    CSS_UTILITY_PREFIXES
+        .iter()
+        .any(|prefix| token.starts_with(prefix) || utility.starts_with(prefix))
+}
+
+/// Whether a class token only trips Readability's substring matcher by accident,
+/// such as Tailwind's `overflow-hidden` containing `hidden` or `unrelated`
+/// containing `related`.
+fn should_drop_readability_class_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    if !token_has_readability_negative_marker(&lower) {
+        return false;
+    }
+    if token_is_css_utility(&lower) {
+        return true;
+    }
+    let mut saw_marker = false;
+    for marker in READABILITY_NEGATIVE_MARKERS {
+        let mut offset = 0;
+        while let Some(found) = lower[offset..].find(marker) {
+            saw_marker = true;
+            let start = offset + found;
+            let before = lower[..start].chars().next_back();
+            let after = lower[start + marker.len()..].chars().next();
+            let marker_is_word = marker
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphabetic());
+            let embedded = marker_is_word
+                && (before.is_some_and(|ch| ch.is_ascii_alphanumeric())
+                    || after.is_some_and(|ch| ch.is_ascii_alphanumeric()));
+            if !embedded {
+                return false;
+            }
+            offset = start + marker.len();
+        }
+    }
+    saw_marker
+}
+
+fn sanitize_readability_classes(root: &Handle) {
+    for element in descendants(root) {
+        let Some(class) = get_attr(&element, "class") else {
+            continue;
+        };
+        let tokens: Vec<&str> = class.split_whitespace().collect();
+        let kept: Vec<&str> = tokens
+            .iter()
+            .copied()
+            .filter(|token| !should_drop_readability_class_token(token))
+            .collect();
+        if kept.len() == tokens.len() {
+            continue;
+        }
+        if kept.is_empty() {
+            dom::remove_attr(&element, "class");
+        } else {
+            set_attr(&element, "class", &kept.join(" "));
+        }
+    }
+}
+
+fn valid_language_hint(raw: &str) -> Option<String> {
+    let lang = raw
+        .trim()
+        .trim_matches(|ch: char| matches!(ch, ',' | ';'))
+        .to_ascii_lowercase();
+    if lang.is_empty() || lang.len() > 32 {
+        return None;
+    }
+    if matches!(
+        lang.as_str(),
+        "none" | "default" | "highlight" | "name" | "notranslate"
+    ) {
+        return None;
+    }
+    if !lang
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '#' | '_' | '-' | '.'))
+    {
+        return None;
+    }
+    Some(lang)
+}
+
+fn class_language_hint(node: &Handle) -> Option<String> {
+    let class = get_attr(node, "class")?;
+    for token in class.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        for prefix in ["language-", "lang-"] {
+            if let Some(rest) = lower.strip_prefix(prefix)
+                && let Some(lang) = valid_language_hint(rest)
+            {
+                return Some(lang);
+            }
+        }
+    }
+    None
+}
+
+fn data_language_hint(node: &Handle) -> Option<String> {
+    for name in ["data-lang", "data-language"] {
+        if let Some(value) = get_attr(node, name) {
+            let trimmed = value.trim();
+            let raw = trimmed
+                .strip_prefix("language-")
+                .or_else(|| trimmed.strip_prefix("lang-"))
+                .unwrap_or(trimmed);
+            if let Some(lang) = valid_language_hint(raw) {
+                return Some(lang);
+            }
+        }
+    }
+    None
+}
+
+fn class_attr_language_hint(class_attr: &str) -> Option<String> {
+    let tokens: Vec<&str> = class_attr.split_whitespace().collect();
+    for (idx, token) in tokens.iter().enumerate() {
+        let lower = token.to_ascii_lowercase();
+        if lower == "brush:"
+            && let Some(next) = tokens.get(idx + 1)
+            && let Some(lang) = valid_language_hint(next)
+        {
+            return Some(lang);
+        }
+        if let Some(rest) = lower.strip_prefix("brush:")
+            && let Some(lang) = valid_language_hint(rest)
+        {
+            return Some(lang);
+        }
+    }
+    for token in tokens {
+        let lower = token.to_ascii_lowercase();
+        for prefix in [
+            "mw-highlight-lang-",
+            "highlight-lang-",
+            "language-",
+            "lang-",
+            "highlight-",
+        ] {
+            if let Some(rest) = lower.strip_prefix(prefix) {
+                let rest = if prefix == "highlight-" {
+                    rest.strip_prefix("source-").unwrap_or(rest)
+                } else {
+                    rest
+                };
+                if let Some(lang) = valid_language_hint(rest) {
+                    return Some(lang);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_language_hint(pre: &Handle) -> Option<String> {
+    if let Some(lang) = data_language_hint(pre) {
+        return Some(lang);
+    }
+    if let Some(class) = get_attr(pre, "class")
+        && let Some(lang) = class_attr_language_hint(&class)
+    {
+        return Some(lang);
+    }
+    for child in pre.children.borrow().iter() {
+        if is_element(child, "code") {
+            if let Some(lang) = data_language_hint(child) {
+                return Some(lang);
+            }
+            if let Some(class) = get_attr(child, "class")
+                && let Some(lang) = class_attr_language_hint(&class)
+            {
+                return Some(lang);
+            }
+        }
+    }
+    let mut ancestor = dom::parent_of(pre);
+    while let Some(node) = ancestor {
+        if is_element(&node, "body") || is_element(&node, "html") {
+            break;
+        }
+        if let Some(lang) = data_language_hint(&node) {
+            return Some(lang);
+        }
+        if let Some(class) = get_attr(&node, "class")
+            && let Some(lang) = class_attr_language_hint(&class)
+        {
+            return Some(lang);
+        }
+        ancestor = dom::parent_of(&node);
+    }
+    None
+}
+
+fn annotate_code_languages(root: &Handle) {
+    let pres: Vec<Handle> = descendants(root)
+        .into_iter()
+        .filter(|node| is_element(node, "pre"))
+        .collect();
+    for pre in pres {
+        if class_language_hint(&pre).is_some() {
+            continue;
+        }
+        let code_has_language = pre
+            .children
+            .borrow()
+            .iter()
+            .any(|child| is_element(child, "code") && class_language_hint(child).is_some());
+        if code_has_language {
+            continue;
+        }
+        let Some(lang) = detect_language_hint(&pre) else {
+            continue;
+        };
+        let class = match get_attr(&pre, "class") {
+            Some(existing) if !existing.trim().is_empty() => {
+                format!("{} language-{lang}", existing.trim())
+            }
+            _ => format!("language-{lang}"),
+        };
+        set_attr(&pre, "class", &class);
+    }
+}
+
+fn restore_code_placeholders(root: &Handle) {
+    let pres: Vec<Handle> = descendants(root)
+        .into_iter()
+        .filter(|node| is_element(node, "pre"))
+        .collect();
+    for pre in pres {
+        let vars: Vec<Handle> = descendants(&pre)
+            .into_iter()
+            .filter(|node| is_element(node, "var"))
+            .collect();
+        for var in vars {
+            let text = dom::text_collect(&var);
+            if text.is_empty() || (text.contains('<') && text.contains('>')) {
+                continue;
+            }
+            let replacement = format!("<{text}>");
+            let _ = dom::replace_with_text(&var, &replacement);
+        }
+    }
+}
+
+fn table_row_cells(row: &Handle) -> Vec<Handle> {
+    row.children
+        .borrow()
+        .iter()
+        .filter(|child| is_element(child, "td") || is_element(child, "th"))
+        .cloned()
+        .collect()
+}
+
+fn table_rows(table: &Handle) -> Vec<(Handle, bool)> {
+    let mut rows = Vec::new();
+    for child in table.children.borrow().iter() {
+        if is_element(child, "tr") {
+            rows.push((child.clone(), false));
+        } else if is_element(child, "thead") {
+            for row in child.children.borrow().iter() {
+                if is_element(row, "tr") {
+                    rows.push((row.clone(), true));
+                }
+            }
+        } else if is_element(child, "tbody") || is_element(child, "tfoot") {
+            for row in child.children.borrow().iter() {
+                if is_element(row, "tr") {
+                    rows.push((row.clone(), false));
+                }
+            }
+        }
+    }
+    rows
+}
+
+fn normalize_tables(root: &Handle) {
+    let tables: Vec<Handle> = descendants(root)
+        .into_iter()
+        .filter(|node| is_element(node, "table"))
+        .collect();
+    for table in tables {
+        let has_thead = table
+            .children
+            .borrow()
+            .iter()
+            .any(|child| is_element(child, "thead"));
+        let rows = table_rows(&table);
+        if rows.is_empty() {
+            continue;
+        }
+        let has_th = rows.iter().any(|(row, _)| {
+            table_row_cells(row)
+                .iter()
+                .any(|cell| is_element(cell, "th"))
+        });
+        if !has_thead && !has_th {
+            continue;
+        }
+        let preserve_first_header = if has_thead {
+            false
+        } else {
+            let first_cells = table_row_cells(&rows[0].0);
+            !first_cells.is_empty() && first_cells.iter().all(|cell| is_element(cell, "th"))
+        };
+        for (idx, (row, in_thead)) in rows.iter().enumerate() {
+            for cell in table_row_cells(row) {
+                if *in_thead {
+                    if is_element(&cell, "td") {
+                        let _ = dom::rename_element(&cell, "th");
+                    }
+                } else if !(idx == 0 && preserve_first_header) && is_element(&cell, "th") {
+                    let _ = dom::rename_element(&cell, "td");
+                }
+            }
+        }
+        if !has_thead && !preserve_first_header {
+            let columns = rows
+                .iter()
+                .map(|(row, _)| table_row_cells(row).len())
+                .max()
+                .unwrap_or(0);
+            if columns == 0 {
+                continue;
+            }
+            let thead = dom::create_element("thead");
+            let header_row = dom::create_element("tr");
+            for _ in 0..columns {
+                let cell = dom::create_element("th");
+                dom::append_child(&header_row, cell);
+            }
+            dom::append_child(&thead, header_row);
+            let insert_at = table
+                .children
+                .borrow()
+                .iter()
+                .enumerate()
+                .filter(|(_, child)| is_element(child, "caption") || is_element(child, "colgroup"))
+                .map(|(idx, _)| idx + 1)
+                .max()
+                .unwrap_or(0);
+            dom::insert_child(&table, insert_at, thead);
+        }
+    }
+}
+
 fn clean_body(body: &Handle, base_url: &Url, should_remove: impl Fn(&Handle) -> bool) {
     let targets: Vec<Handle> = descendants(body)
         .into_iter()
@@ -375,6 +770,7 @@ fn clean_body(body: &Handle, base_url: &Url, should_remove: impl Fn(&Handle) -> 
         detach(&target);
     }
     normalize_heading_buttons(body);
+    annotate_code_languages(body);
     resolve_anchors(body, base_url);
 }
 
@@ -384,6 +780,7 @@ fn preclean_main_document(html: &str, base_url: &Url) -> String {
     let dom = dom::parse_document_html(html);
     let body = dom::body_handle(&dom);
     clean_body(&body, base_url, is_main_cleanup_target);
+    sanitize_readability_classes(&body);
     serialize_children(&dom.document)
 }
 
@@ -401,6 +798,8 @@ fn clean_html(html: &str, base_url: &Url, full: bool) -> String {
             is_main_cleanup_target(node)
         }
     });
+    restore_code_placeholders(&body);
+    normalize_tables(&body);
     serialize_children(&body)
 }
 

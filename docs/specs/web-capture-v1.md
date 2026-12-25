@@ -396,6 +396,7 @@ Quality gates follow `AGENTS.md`: `cargo fmt --all`, `cargo clippy --all-targets
 - CAPTCHA/WAF/challenge/paywall bypass, proxy rotation, stealth patches, TLS fingerprint spoofing, robots.txt gating of explicit URLs in v1.
 - Installing OS packages or Linux system libraries; browser system dependencies remain user-managed.
 - Configuration files, response caching, persistent capture database.
+- Executing page scripts or expanding lazy custom-element/shadow-DOM templates during plain HTTP extraction. Client-rendered sections absent from the HTTP HTML remain empty; for example, MDN's lazy `Browser compatibility` table is an empty `<mdn-compat-table-lazy>` custom element whose template contains only a `<noscript>` placeholder in HTTP mode. Use browser rendering for pages that require such content rather than parsing templates or adding script execution to extraction.
 - Any implementation work in this task; this document specifies the feature only.
 
 ## Further Notes

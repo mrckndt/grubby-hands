@@ -81,6 +81,7 @@ Human output is one summary line per URL on stdout; progress and errors go to st
 - Failed or oversized images add a warning and make the bundle `partial`; the page is still saved.
 - Requests are paced to one at a time per host, with `--delay` between page requests and up to `--concurrency` requests across hosts. Retries cover transient HTTP errors and connection failures; `Retry-After` is honored up to 60 seconds. Browser captures run one at a time.
 - Up to 10 redirects are followed. Size limits are 8 MiB for HTML or rendered DOM and 4 MiB per image.
+- Plain HTTP captures do not execute scripts or expand lazy custom-element/shadow-DOM templates. Client-rendered sections absent from the HTTP HTML stay empty; for example, MDN's lazy `Browser compatibility` table is only a custom-element template with a `<noscript>` placeholder over HTTP. Use `--render` when browser-rendered content is needed.
 
 ## Safety and scope
 

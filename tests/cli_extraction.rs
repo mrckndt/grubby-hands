@@ -991,3 +991,363 @@ fn headings_do_not_emit_empty_anchor_links() {
         parsed.body
     );
 }
+
+fn fenced_blocks(body: &str) -> Vec<(String, String)> {
+    let lines: Vec<&str> = body.lines().collect();
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if let Some(info) = lines[i].strip_prefix("```") {
+            let lang = info.trim().to_string();
+            let mut content = Vec::new();
+            i += 1;
+            while i < lines.len() && !lines[i].starts_with("```") {
+                content.push(lines[i]);
+                i += 1;
+            }
+            blocks.push((lang, content.join("\n")));
+        }
+        i += 1;
+    }
+    blocks
+}
+
+#[test]
+fn main_extraction_preserves_bare_pre_blocks_as_fences_with_language_hints() {
+    let html = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Code Fences</title></head><body>
+      <main><article>
+        <h1>Code Fences</h1>
+        <p>This synthetic article has enough explanatory prose to ensure readability selects the article as the main content for extraction and keeps the examples below.</p>
+        <div class="highlight-python3 notranslate"><div class="highlight"><pre><span></span><span class="c1"># this is the first comment</span>
+<span class="n">spam</span> <span class="o">=</span> <span class="mi">1</span>
+</pre></div></div>
+        <p>Another substantial paragraph between examples with enough technical prose to keep the article body intact during extraction.</p>
+        <div class="mw-highlight mw-highlight-lang-html"><pre><span class="cp">&lt;!DOCTYPE html&gt;</span>
+<span class="p">&lt;</span><span class="nt">h1</span><span class="p">&gt;</span>Heading<span class="p">&lt;/</span><span class="nt">h1</span><span class="p">&gt;</span>
+</pre></div>
+        <pre><code class="language-rust">fn main() { println!("hi"); }</code></pre>
+      </article></main>
+    </body></html>"#;
+    let server = Server::new(move |_| Response::html(html));
+    let dir = TestDir::new("fenced-bare-pre");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/code"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let (_, metadata, parsed) = read_bundle_index(&dest, &report);
+    assert_eq!(metadata["extraction"]["mode"], "main", "{metadata}");
+    let blocks = fenced_blocks(&parsed.body);
+    assert!(
+        blocks
+            .iter()
+            .any(|(lang, body)| lang.contains("python")
+                && body.contains("# this is the first comment")),
+        "missing python fenced block: {blocks:?}\n{}",
+        parsed.body
+    );
+    assert!(
+        blocks
+            .iter()
+            .any(|(lang, body)| lang == "html" && body.contains("<!DOCTYPE html>")),
+        "missing html fenced block: {blocks:?}\n{}",
+        parsed.body
+    );
+    assert!(
+        blocks
+            .iter()
+            .any(|(lang, body)| lang == "rust" && body.contains("fn main()")),
+        "missing rust fenced block: {blocks:?}\n{}",
+        parsed.body
+    );
+    let mut in_fence = false;
+    let mut comment_as_heading = false;
+    for line in parsed.body.lines() {
+        if line.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence && line.starts_with("# this is the first comment") {
+            comment_as_heading = true;
+        }
+    }
+    assert!(
+        !comment_as_heading,
+        "code comment became a Markdown heading:\n{}",
+        parsed.body
+    );
+}
+
+#[test]
+fn main_extraction_preserves_row_header_tables_and_headers() {
+    let html = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Properties Table</title></head><body>
+      <main><article>
+        <h1>GET</h1>
+        <p>This synthetic technical article has enough readable prose to make the article the main content during extraction and contains a properties table.</p>
+        <figure class="table-container"><table class="properties">
+          <tbody>
+            <tr><th scope="row">Request has body</th><td>No</td></tr>
+            <tr><th scope="row">Successful response has body</th><td>Yes</td></tr>
+            <tr><th scope="row"><a href="/Safe">Safe</a></th><td>Yes</td></tr>
+          </tbody>
+        </table></figure>
+        <table>
+          <thead><tr><th>Name</th><th>Value</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Row A</th><td>No</td></tr>
+            <tr><th scope="row">Row B</th><td>Yes</td></tr>
+          </tbody>
+        </table>
+        <p>This trailing paragraph has enough technical prose to remain part of the extracted article body.</p>
+      </article></main>
+    </body></html>"#;
+    let server = Server::new(move |_| Response::html(html));
+    let dir = TestDir::new("row-header-tables");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/table"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let (_, _, parsed) = read_bundle_index(&dest, &report);
+    let rows: Vec<&str> = parsed
+        .body
+        .lines()
+        .filter(|line| line.trim_start().starts_with('|'))
+        .collect();
+    assert!(
+        rows.iter().any(|line| line.contains("---")),
+        "expected GFM delimiter row:\n{}",
+        parsed.body
+    );
+    for (label, value) in [
+        ("Request has body", "No"),
+        ("Successful response has body", "Yes"),
+        ("Safe", "Yes"),
+        ("Row A", "No"),
+        ("Row B", "Yes"),
+    ] {
+        assert!(
+            rows.iter()
+                .any(|line| line.contains(label) && line.contains(value)),
+            "missing table row {label}={value}: {rows:?}\n{}",
+            parsed.body
+        );
+    }
+    assert!(
+        rows.iter()
+            .any(|line| line.contains("Name") && line.contains("Value")),
+        "missing table header row: {rows:?}\n{}",
+        parsed.body
+    );
+}
+
+#[test]
+fn main_extraction_keeps_cards_with_overflow_hidden_utility_class() {
+    let long_paragraph = "This synthetic article paragraph contains enough detailed technical prose and multiple sentences so that strict readability cleaning accepts the article without falling back to a relaxed pass while still preserving the meaningful cards below. ".repeat(3);
+    let html = format!(
+        r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Cards</title></head><body>
+        <main><article>
+          <h1>Cards</h1>
+          <p>{long_paragraph}</p>
+          <h2>Set up</h2>
+          <span data-as="p">Pick the page for what you need to do:</span>
+          <div class="columns prose grid card-group">
+            <div class="card block relative overflow-hidden rounded-2xl" role="link"><div class="w-full"><h2 class="not-prose">Set up Code Review</h2><div class="prose"><span>Check the requirements and install the app</span></div></div></div>
+            <div class="card block relative overflow-hidden rounded-2xl" role="link"><div class="w-full"><h2 class="not-prose">Customize Code Review</h2><div class="prose"><span>Tune what gets flagged with REVIEW.md</span></div></div></div>
+          </div>
+          <nav class="sidebar"><a href="/other">Sidebar chrome link</a></nav>
+        </article></main>
+        </body></html>"#
+    );
+    let server = Server::new(move |_| Response::html(html.clone()));
+    let dir = TestDir::new("cards-overflow-hidden");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/cards"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let (_, metadata, parsed) = read_bundle_index(&dest, &report);
+    assert_eq!(metadata["extraction"]["mode"], "main", "{metadata}");
+    for expected in [
+        "Set up Code Review",
+        "Check the requirements and install the app",
+        "Customize Code Review",
+        "Tune what gets flagged with REVIEW.md",
+    ] {
+        assert!(
+            parsed.body.contains(expected),
+            "missing card content {expected:?}:\n{}",
+            parsed.body
+        );
+    }
+    assert!(
+        !parsed.body.contains("Sidebar chrome link"),
+        "sidebar chrome leaked into body:\n{}",
+        parsed.body
+    );
+}
+
+#[test]
+fn rendered_code_var_placeholders_keep_angle_brackets() {
+    let html = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Var Code</title></head><body>
+      <main><article>
+        <h1>Var Code</h1>
+        <p>This synthetic technical article has enough explanatory prose to make the article the main content during extraction and preserves command examples.</p>
+        <div class="highlight"><pre><code class="language-console"><span class="line"><span class="cl"><span class="gp">$</span> sbx template rm <var class="text-violet-light dark:text-violet-dark">IMAGE_ID</var></span></span></code></pre></div>
+        <p>Another substantial paragraph with enough technical prose to remain in the extracted article body.</p>
+        <div class="highlight"><pre><code class="language-console"><span class="line"><span class="cl"><span class="gp">$</span> sbx template rm <var class="text-violet-light dark:text-violet-dark">REPOSITORY</var>@sha256:<var class="text-violet-light dark:text-violet-dark">DIGEST</var></span></span></code></pre></div>
+      </article></main>
+    </body></html>"#;
+    let server = Server::new(move |_| Response::html(html));
+    let dir = TestDir::new("rendered-var-code");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/var-code"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let (_, _, parsed) = read_bundle_index(&dest, &report);
+    assert!(
+        parsed.body.contains("$ sbx template rm <IMAGE_ID>"),
+        "missing restored placeholder brackets:\n{}",
+        parsed.body
+    );
+    assert!(
+        parsed
+            .body
+            .contains("$ sbx template rm <REPOSITORY>@sha256:<DIGEST>"),
+        "missing restored repository/digest brackets:\n{}",
+        parsed.body
+    );
+}
+
+#[test]
+fn full_mode_keeps_heading_text_inside_button_with_svg_span() {
+    let html = r##"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Full Heading</title></head><body>
+      <nav aria-labelledby="toc-title"><h2 id="toc-title"><button type="button"><svg aria-hidden="true" width="18" height="18"><use href="#icon"></use></svg><span>On this page</span></button></h2><span hidden>Back to top</span>
+        <ul><li><a href="#intro">Intro</a></li></ul></nav>
+      <main><article><h1>Main</h1><p>Some readable content with enough prose to be a usable article body.</p></article></main>
+    </body></html>"##;
+    let server = Server::new(move |_| Response::html(html));
+    let dir = TestDir::new("full-heading-button-svg");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--full",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/full-heading"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let (_, _, parsed) = read_bundle_index(&dest, &report);
+    let heading_lines: Vec<&str> = parsed
+        .body
+        .lines()
+        .filter(|line| line.starts_with('#'))
+        .collect();
+    assert!(
+        heading_lines
+            .iter()
+            .any(|line| line.trim() == "## On this page"),
+        "missing On this page heading: {heading_lines:?}\n{}",
+        parsed.body
+    );
+    assert!(
+        heading_lines
+            .iter()
+            .all(|line| !line.trim_matches('#').trim().is_empty()),
+        "empty heading emitted: {heading_lines:?}\n{}",
+        parsed.body
+    );
+    assert!(
+        !parsed.body.contains("Back to top"),
+        "hidden element leaked into full body:\n{}",
+        parsed.body
+    );
+}
