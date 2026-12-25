@@ -164,8 +164,8 @@ The agreed architecture is in `DESIGN.md`. This section states the v1 acceptance
 - `policy`: feature-independent fetch-mode dispatch, JS-shell detection, usable-Markdown predicate.
 - `browser`: Playwright adapter only: lazy serialized lifecycle, engine selection, capture, rendered DOM, error classification, installer/smoke test.
 - `extract`: readability extraction, full-body cleanup, extraction fallback, metadata discovery.
-- `assets`: image selection/normalization, placeholders, HTTP/data-URI resolution, size checks, bounded data identifiers, hashing, local rewriting.
-- `markdown`: HTML-to-Markdown conversion, placeholder replacement, safe frontmatter rendering.
+- `assets`: image selection/normalization, placeholders and their replacement, HTTP/data-URI resolution, size checks, bounded data identifiers, hashing, local rewriting.
+- `markdown`: HTML-to-Markdown conversion, safe frontmatter rendering.
 - `bundle`: destination lock, exact-name orphan recovery, ownership timing, staging/trash replacement, retention, metadata serialization.
 - `report`: run aggregation, completed vs partial run-level reports, shared library/`--json` types.
 - `error`: stable per-URL errors, warnings, run-level errors, exit-code mapping inputs.

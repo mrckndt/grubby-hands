@@ -630,8 +630,8 @@ Expected modules; names may adjust during implementation, responsibilities shoul
 - `policy`: feature-independent fetch-mode dispatch, JS-shell detection, usable-Markdown predicate.
 - `browser`: Playwright adapter only: lazy browser lifecycle, engine selection, serialized capture, rendered DOM extraction, error classification, installer and smoke test. No shell-detection policy.
 - `extract`: readability extraction, full-body cleanup, fallback selection, metadata discovery.
-- `assets`: image normalization, source selection, placeholders, HTTP and data-URI resolution, bounded data identifiers, hashing, local rewriting.
-- `markdown`: HTML-to-Markdown conversion, placeholder handling, safe frontmatter rendering.
+- `assets`: image normalization, source selection, placeholders and their replacement, HTTP and data-URI resolution, bounded data identifiers, hashing, local rewriting.
+- `markdown`: HTML-to-Markdown conversion, safe frontmatter rendering.
 - `bundle`: destination lock, exact-name orphan recovery, ownership timing, staging/trash replacement, retention, metadata serialization.
 - `report`: run aggregation, completed report vs partial run-level report, types shared with library and `--json`.
 - `error`: stable per-URL errors, warnings, run-level errors, exit-code mapping inputs.

@@ -25,8 +25,7 @@
 - `src/main.rs` or `src/bin/` - binary entry points; argument parsing, exit codes
 - `tests/` - integration tests
 - `src/` modules; integration tests in `tests/`.
-- `docs/solutions/` - documented solutions to past problems, organized by category with YAML frontmatter (`module`, `tags`, `problem_type`); relevant when implementing or debugging documented areas.
-- `CONCEPTS.md` - shared domain vocabulary (entities, named processes, status concepts); relevant when orienting to the codebase or discussing domain concepts.
+- `GLOSSARY.md` - shared domain vocabulary (entities, named processes, status concepts); relevant when orienting to the codebase or discussing domain concepts.
 
 ## Guardrails
 
