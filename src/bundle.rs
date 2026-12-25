@@ -53,24 +53,17 @@ pub(crate) fn lock_destination_blocking(path: &Path) -> Result<LockedDestination
     if path.as_os_str().is_empty() {
         return Err(unusable("destination path is empty".to_string()));
     }
-    match fs::metadata(path) {
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(path).map_err(|err| {
-                unusable(format!(
-                    "destination {} could not be created: {err}",
-                    path.display()
-                ))
-            })?;
-        }
-        Err(err) => {
-            return Err(unusable(format!(
-                "destination {} cannot be accessed: {err}",
+    if let Err(err) = fs::metadata(path)
+        && err.kind() == std::io::ErrorKind::NotFound
+    {
+        fs::create_dir_all(path).map_err(|err| {
+            unusable(format!(
+                "destination {} could not be created: {err}",
                 path.display()
-            )));
-        }
+            ))
+        })?;
     }
-    // One check covers both a pre-existing and a just-created destination.
+    // One check covers a pre-existing, a just-created, and an inaccessible destination.
     match fs::metadata(path) {
         Ok(meta) if meta.is_dir() => {}
         Ok(_) => {

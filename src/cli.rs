@@ -3,8 +3,6 @@
 //! This module belongs to the binary only. It maps library results to stdout/stderr and
 //! exit codes and never influences library behavior.
 
-use std::time::Duration;
-
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use grubby_hands::{
     BrowserEngine, CaptureConfig, CaptureEntry, CaptureError, CaptureReport, EntryStatus,
@@ -34,11 +32,6 @@ fn parse_duration(raw: &str) -> Result<humantime::Duration, String> {
     humantime::parse_duration(raw)
         .map(humantime::Duration::from)
         .map_err(|err| format!("invalid duration {raw:?}: {err}"))
-}
-
-/// A library default duration as a clap default, displayed as `1s`, `30s`, ...
-fn default_duration(duration: Duration) -> humantime::Duration {
-    humantime::Duration::from(duration)
 }
 
 #[derive(Debug, Parser)]
@@ -85,7 +78,7 @@ struct CaptureArgs {
     #[arg(
         long,
         value_name = "DURATION",
-        default_value_t = default_duration(CaptureConfig::DEFAULT_DELAY),
+        default_value_t = humantime::Duration::from(CaptureConfig::DEFAULT_DELAY),
         value_parser = parse_duration
     )]
     delay: humantime::Duration,
@@ -98,7 +91,7 @@ struct CaptureArgs {
     #[arg(
         long,
         value_name = "DURATION",
-        default_value_t = default_duration(CaptureConfig::DEFAULT_TIMEOUT),
+        default_value_t = humantime::Duration::from(CaptureConfig::DEFAULT_TIMEOUT),
         value_parser = parse_duration
     )]
     timeout: humantime::Duration,

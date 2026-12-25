@@ -43,6 +43,17 @@ async fn within<F: std::future::Future>(
         .map_err(|_| BrowserError::CaptureFailed(format!("{stage}: timed out after {bound:?}")))
 }
 
+/// Run a driver call under the operation bound; expiry or a driver error is a capture
+/// failure for `stage`.
+async fn operation<T>(
+    stage: &str,
+    call: impl std::future::Future<Output = Result<T, PlaywrightError>>,
+) -> Result<T, BrowserError> {
+    within(stage, OPERATION_BOUND, call)
+        .await?
+        .map_err(|err| capture_failed(stage, err))
+}
+
 /// Lifecycle of the run's single driver and browser process.
 enum State {
     /// Nothing launched yet (or closed).
@@ -104,9 +115,7 @@ impl PlaywrightBackend {
         };
         // Hold one global permit and the source host gate from before navigation through DOM capture.
         let _permit = scheduler.acquire(url, RequestKind::Page).await;
-        let context = within("create context", OPERATION_BOUND, browser.new_context())
-            .await?
-            .map_err(|err| capture_failed("create context", err))?;
+        let context = operation("create context", browser.new_context()).await?;
         let result = capture_in_context(&context, url, self.timeout).await;
         let _ = within("close context", OPERATION_BOUND, context.close()).await;
         result
@@ -292,9 +301,7 @@ async fn capture_in_context(
     url: &Url,
     timeout: Duration,
 ) -> Result<BrowserCaptureData, BrowserError> {
-    let page = within("create page", OPERATION_BOUND, context.new_page())
-        .await?
-        .map_err(|err| capture_failed("create page", err))?;
+    let page = operation("create page", context.new_page()).await?;
 
     // Track main-frame document responses across the initial navigation and any
     // post-load navigations that complete during the settle period.
@@ -343,9 +350,7 @@ async fn capture_in_context(
         )
         .await;
     }
-    let mut dom = within("serialize rendered DOM", OPERATION_BOUND, page.content())
-        .await?
-        .map_err(|err| capture_failed("serialize rendered DOM", err))?;
+    let mut dom = operation("serialize rendered DOM", page.content()).await?;
     loop {
         let now = Instant::now();
         if now >= deadline {
@@ -355,24 +360,15 @@ async fn capture_in_context(
         tokio::time::sleep(sleep_for).await;
         if Instant::now() >= deadline {
             // Capture the current DOM one last time before continuing.
-            if let Ok(Ok(latest)) =
-                within("serialize rendered DOM", OPERATION_BOUND, page.content()).await
-            {
+            if let Ok(latest) = operation("serialize rendered DOM", page.content()).await {
                 dom = latest;
             }
             break;
         }
-        match within("serialize rendered DOM", OPERATION_BOUND, page.content()).await {
-            Ok(Ok(next)) => {
-                if next == dom {
-                    break;
-                }
-                dom = next;
-            }
-            Ok(Err(_)) | Err(_) => {
-                // A DOM was already available; keep the last captured DOM.
-                break;
-            }
+        match operation("serialize rendered DOM", page.content()).await {
+            Ok(next) if next != dom => dom = next,
+            // Stable, or the call failed while a DOM was already available: keep it.
+            Ok(_) | Err(_) => break,
         }
     }
 

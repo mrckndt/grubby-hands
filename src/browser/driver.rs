@@ -16,6 +16,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use sha2::Digest as _;
 
+use crate::naming::sha256_hex;
+
 /// Must equal `playwright_rs::PLAYWRIGHT_VERSION`; the pins below belong to it.
 /// On a playwright-rs upgrade, copy the new pins from its `driver_urls.rs`.
 const PLAYWRIGHT_CORE_VERSION: &str = "1.65.2";
@@ -24,9 +26,12 @@ const PLAYWRIGHT_CORE_INTEGRITY: &str = "sha512-aHu9F46Mx5ha9iiB+VLZMUUtex3PBw4a
 /// Node.js runtime playwright-rs pairs with this Playwright version.
 const NODE_VERSION: &str = "26.13.1";
 
-/// One downloadable Node build: Playwright platform id, Node dist triple, and
-/// the archive's SHA-256 from `SHASUMS256.txt`.
+/// One downloadable Node build: the host `std::env::consts` OS and arch it serves,
+/// Playwright platform id, Node dist triple, and the archive's SHA-256 from
+/// `SHASUMS256.txt`.
 struct NodeBuild {
+    os: &'static str,
+    arch: &'static str,
     platform: &'static str,
     triple: &'static str,
     sha256: &'static str,
@@ -34,21 +39,29 @@ struct NodeBuild {
 
 const NODE_BUILDS: [NodeBuild; 4] = [
     NodeBuild {
+        os: "macos",
+        arch: "aarch64",
         platform: "mac-arm64",
         triple: "darwin-arm64",
         sha256: "aec2514ea1ceb2ba52455e9ec65986f6749a06dd759e5db2a72e6889668c9735",
     },
     NodeBuild {
+        os: "macos",
+        arch: "x86_64",
         platform: "mac",
         triple: "darwin-x64",
         sha256: "82bb96078a24ca50b9c9a38f2379e6be6d87171fcd400fc14c8934b3bce96e2f",
     },
     NodeBuild {
+        os: "linux",
+        arch: "x86_64",
         platform: "linux",
         triple: "linux-x64",
         sha256: "518674de2b621728a5e4486f5fb3b7d2900bb3cc4aa97969edaa463db99f9778",
     },
     NodeBuild {
+        os: "linux",
+        arch: "aarch64",
         platform: "linux-arm64",
         triple: "linux-arm64",
         sha256: "80a330b35415382878df18d41afbd106ea89bfb3be0087d6608e289a14c5cc7d",
@@ -115,14 +128,9 @@ pub(super) async fn install() -> Result<PathBuf, String> {
 }
 
 fn host_node_build() -> Option<&'static NodeBuild> {
-    let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => "mac-arm64",
-        ("macos", "x86_64") => "mac",
-        ("linux", "x86_64") => "linux",
-        ("linux", "aarch64") => "linux-arm64",
-        _ => return None,
-    };
-    NODE_BUILDS.iter().find(|build| build.platform == platform)
+    NODE_BUILDS
+        .iter()
+        .find(|build| build.os == std::env::consts::OS && build.arch == std::env::consts::ARCH)
 }
 
 fn driver_dir_name(platform: &str) -> String {
@@ -162,13 +170,6 @@ fn sha512_integrity(bytes: &[u8]) -> String {
     )
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    sha2::Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
 fn check_digest(url: &str, expected: &str, actual: &str) -> Result<(), String> {
     if expected == actual {
         Ok(())
@@ -195,7 +196,7 @@ fn assemble(target: &Path, core_tgz: &[u8], node_tgz: &[u8], triple: &str) -> io
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging)?;
 
-    let unpacked = unpack_core(core_tgz, &staging)
+    let result = unpack_core(core_tgz, &staging)
         .and_then(|()| unpack_node(node_tgz, triple, &staging))
         .and_then(|()| {
             if driver_complete(&staging) {
@@ -205,23 +206,15 @@ fn assemble(target: &Path, core_tgz: &[u8], node_tgz: &[u8], triple: &str) -> io
                     "assembled driver is missing node or package/cli.js",
                 ))
             }
+        })
+        .and_then(|()| match std::fs::rename(&staging, target) {
+            // A concurrent install finished first; its driver is equally good.
+            Err(_) if driver_complete(target) => Ok(()),
+            renamed => renamed,
         });
-    if let Err(err) = unpacked {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(err);
-    }
-    match std::fs::rename(&staging, target) {
-        Ok(()) => Ok(()),
-        // A concurrent install finished first; its driver is equally good.
-        Err(_) if driver_complete(target) => {
-            let _ = std::fs::remove_dir_all(&staging);
-            Ok(())
-        }
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&staging);
-            Err(err)
-        }
-    }
+    // Gone after a successful rename; otherwise discard what was unpacked.
+    let _ = std::fs::remove_dir_all(&staging);
+    result
 }
 
 /// Extract the npm tarball's `package/` tree into `dest/package/`.

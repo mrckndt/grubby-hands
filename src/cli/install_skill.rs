@@ -86,8 +86,8 @@ fn install_skill(root: &Path, global: bool) -> Result<String, String> {
     }
 }
 
-/// `symlink_metadata` of `path` without following a final symlink, or `None` when the
-/// path does not exist.
+/// `symlink_metadata` of `path` without following a final symlink (so a symlink is
+/// neither `is_file` nor `is_dir`), or `None` when the path does not exist.
 fn probe(path: &Path) -> Result<Option<Metadata>, String> {
     match fs::symlink_metadata(path) {
         Ok(meta) => Ok(Some(meta)),
@@ -131,7 +131,7 @@ fn check_agents_files(agents_skill: &Path) -> Result<(), String> {
             if components.peek().is_some() {
                 check_real_directory(&current)?;
             } else if let Some(meta) = probe(&current)?
-                && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+                && !meta.file_type().is_file()
             {
                 return Err(format!(
                     "{} must be a regular file; refusing to replace it",
@@ -145,7 +145,7 @@ fn check_agents_files(agents_skill: &Path) -> Result<(), String> {
 
 fn check_real_directory(path: &Path) -> Result<(), String> {
     match probe(path)? {
-        Some(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => Err(format!(
+        Some(meta) if !meta.file_type().is_dir() => Err(format!(
             "{} must be a real directory; refusing to write through it",
             path.display()
         )),
