@@ -204,6 +204,145 @@ fn install_skill_fails_without_changes_when_claude_entry_is_real_entry() {
 
 #[cfg(unix)]
 #[test]
+fn install_skill_fails_without_changes_when_agents_skill_contains_symlinks() {
+    for kind in ["skill_file", "scripts_dir", "install_script"] {
+        let dir = TestDir::new(&format!("install-skill-agents-symlink-{kind}"));
+        let cwd = dir.join("project");
+        let skill_dir = cwd.join(".agents/skills/grubby-hands");
+        let outside_dir = dir.join("outside-dir");
+        let outside_file = dir.join("outside-file");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(&outside_file, "outside content").unwrap();
+
+        match kind {
+            "skill_file" => {
+                symlink(&outside_file, skill_dir.join("SKILL.md")).unwrap();
+            }
+            "scripts_dir" => {
+                symlink(&outside_dir, skill_dir.join("scripts")).unwrap();
+            }
+            "install_script" => {
+                fs::create_dir_all(skill_dir.join("scripts")).unwrap();
+                fs::write(skill_dir.join("SKILL.md"), "existing skill").unwrap();
+                symlink(&outside_file, skill_dir.join("scripts/install.sh")).unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        let run = run_cli(&["install-skill"], &cwd);
+        assert_eq!(
+            run.code(),
+            1,
+            "kind {kind} must fail\nstdout:\n{}\nstderr:\n{}",
+            run.stdout,
+            run.stderr
+        );
+        assert!(
+            !run.stderr.is_empty(),
+            "kind {kind} should explain the conflict"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside_file).unwrap(),
+            "outside content",
+            "kind {kind} must not modify files outside the skill directory"
+        );
+        assert!(
+            !outside_dir.join("install.sh").exists(),
+            "kind {kind} must not write through symlinked directories"
+        );
+        if kind == "install_script" {
+            assert_eq!(
+                fs::read_to_string(skill_dir.join("SKILL.md")).unwrap(),
+                "existing skill",
+                "no skill file may be overwritten before all conflict checks pass"
+            );
+            let link = skill_dir.join("scripts/install.sh");
+            assert!(
+                fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(fs::read_link(&link).unwrap(), outside_file);
+        } else if kind == "skill_file" {
+            let link = skill_dir.join("SKILL.md");
+            assert!(
+                fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(fs::read_link(&link).unwrap(), outside_file);
+            assert!(
+                !skill_dir.join("scripts").exists(),
+                "kind {kind} must not add skill files on failure"
+            );
+        } else {
+            assert!(
+                !skill_dir.join("SKILL.md").exists(),
+                "kind {kind} must not add skill files on failure"
+            );
+            let link = skill_dir.join("scripts");
+            assert!(
+                fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(fs::read_link(&link).unwrap(), outside_dir);
+        }
+        assert!(
+            !cwd.join(".claude/skills/grubby-hands").exists(),
+            "kind {kind} must not create the Claude entry on failure"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn install_skill_rejects_claude_skills_symlink_to_other_directory() {
+    let dir = TestDir::new("install-skill-claude-skills-other-link");
+    let cwd = dir.join("project");
+    let other = dir.join("other-skills");
+    let skill_dir = cwd.join(".agents/skills/grubby-hands");
+    fs::create_dir_all(&other).unwrap();
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(skill_dir.join("SKILL.md"), "existing skill").unwrap();
+    fs::create_dir_all(cwd.join(".claude")).unwrap();
+    symlink(&other, cwd.join(".claude/skills")).unwrap();
+
+    let run = run_cli(&["install-skill"], &cwd);
+    assert_eq!(
+        run.code(),
+        1,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(!run.stderr.is_empty());
+    assert!(
+        !other.join("grubby-hands").exists(),
+        "must not create a skill entry inside the other directory"
+    );
+    assert_eq!(
+        fs::read_to_string(skill_dir.join("SKILL.md")).unwrap(),
+        "existing skill",
+        "no skill files may be written before all conflict checks pass"
+    );
+    assert!(!skill_dir.join("scripts/install.sh").exists());
+    let claude_skills = cwd.join(".claude/skills");
+    assert!(
+        fs::symlink_metadata(&claude_skills)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_link(&claude_skills).unwrap(), other);
+}
+
+#[cfg(unix)]
+#[test]
 fn install_skill_skips_nested_symlink_when_claude_skills_already_links_to_agents_skills() {
     let dir = TestDir::new("install-skill-claude-dir-link");
     let cwd = dir.join("project");

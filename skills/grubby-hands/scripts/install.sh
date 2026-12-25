@@ -7,6 +7,7 @@ FORGEJO_GIT="https://forge.spa5.dev/mrckndt/grubby-hands"
 GITHUB_GIT="https://github.com/mrckndt/grubby-hands"
 
 version=""
+version_supplied=false
 tag=""
 release_bases=""
 
@@ -37,10 +38,12 @@ while [ "$#" -gt 0 ]; do
     --version)
       [ "$#" -ge 2 ] || die "--version requires a value"
       version="$2"
+      version_supplied=true
       shift 2
       ;;
     --version=*)
       version="${1#--version=}"
+      version_supplied=true
       shift
       ;;
     --release-base)
@@ -62,7 +65,7 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-if [ -n "$version" ]; then
+if [ "$version_supplied" = true ]; then
   version="${version#v}"
   [ -n "$version" ] || die "invalid version"
   tag="v${version}"
@@ -132,6 +135,8 @@ attempt_release() {
       *) cur_tag="v${cur_tag}" ;;
     esac
     cur_version=${cur_tag#v}
+    tag="$cur_tag"
+    version="$cur_version"
   fi
 
   asset="grubby-hands-${cur_version}-${target}.tar.gz"
@@ -178,14 +183,25 @@ attempt_release() {
     return 1
   fi
 
+  chmod 755 "$work_dir/grubby-hands" || return 1
+  if ! "$work_dir/grubby-hands" --version >/dev/null 2>&1; then
+    printf 'warning: downloaded binary from %s failed to run\n' "$cur_base" >&2
+    return 1
+  fi
+
   bin_dir="$HOME/.local/bin"
   mkdir -p "$bin_dir" || return 1
   install_tmp="$bin_dir/.grubby-hands.$$.tmp"
-  cp "$work_dir/grubby-hands" "$install_tmp" || return 1
-  chmod 755 "$install_tmp"
-  mv -f "$install_tmp" "$bin_dir/grubby-hands"
-  if ! "$bin_dir/grubby-hands" --version >/dev/null 2>&1; then
-    printf 'warning: downloaded binary from %s failed to run\n' "$cur_base" >&2
+  if ! cp "$work_dir/grubby-hands" "$install_tmp"; then
+    rm -f "$install_tmp"
+    return 1
+  fi
+  if ! chmod 755 "$install_tmp"; then
+    rm -f "$install_tmp"
+    return 1
+  fi
+  if ! mv -f "$install_tmp" "$bin_dir/grubby-hands"; then
+    rm -f "$install_tmp"
     return 1
   fi
 

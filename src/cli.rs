@@ -225,6 +225,7 @@ fn install_skill(root: &Path, global: bool) -> Result<String, String> {
 
     check_parent_directories(root, &agents_skills)?;
     check_agents_target(&agents_skill)?;
+    check_agents_files(&agents_skill)?;
     let skip_claude_link = paths_resolve_to_same_dir(&claude_skills, &agents_skills);
     if !skip_claude_link {
         check_claude_entry(&claude_skills, &claude_entry)?;
@@ -299,9 +300,52 @@ fn check_agents_target(agents_skill: &Path) -> Result<(), String> {
     }
 }
 
+fn check_agents_files(agents_skill: &Path) -> Result<(), String> {
+    for (relative, _) in SKILL_FILES {
+        let mut current = agents_skill.to_path_buf();
+        let mut components = Path::new(relative).components().peekable();
+        while let Some(component) = components.next() {
+            let Component::Normal(part) = component else {
+                return Err(format!("invalid embedded skill path: {relative}"));
+            };
+            current.push(part);
+            let is_directory = components.peek().is_some();
+            match fs::symlink_metadata(&current) {
+                Ok(meta) if is_directory => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        return Err(format!(
+                            "{} must be a real directory; refusing to write through it",
+                            current.display()
+                        ));
+                    }
+                }
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                        return Err(format!(
+                            "{} must be a regular file; refusing to replace it",
+                            current.display()
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!("failed to inspect {}: {err}", current.display()));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_claude_entry(claude_skills: &Path, claude_entry: &Path) -> Result<(), String> {
-    match fs::metadata(claude_skills) {
-        Ok(meta) if meta.is_dir() => {}
+    match fs::symlink_metadata(claude_skills) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "{} is a symlink that does not resolve to the agents skills directory; refusing to install through it",
+                claude_skills.display()
+            ));
+        }
+        Ok(meta) if meta.file_type().is_dir() => {}
         Ok(_) => {
             return Err(format!(
                 "{} exists but is not a directory",

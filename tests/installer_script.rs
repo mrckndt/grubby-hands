@@ -22,17 +22,11 @@ fn host_target() -> Option<&'static str> {
     }
 }
 
-fn make_archive(root: &Path, version: &str) -> Vec<u8> {
+fn make_archive_with_binary(root: &Path, version: &str, binary_body: &str) -> Vec<u8> {
     let dist = root.join(format!("dist-{version}"));
     fs::create_dir_all(&dist).unwrap();
     let binary = dist.join("grubby-hands");
-    fs::write(
-        &binary,
-        format!(
-            "#!/bin/sh\nif [ \"${{1:-}}\" = \"--version\" ]; then\n  printf 'grubby-hands {version}\\n'\n  exit 0\nfi\nexit 1\n"
-        ),
-    )
-    .unwrap();
+    fs::write(&binary, binary_body).unwrap();
     let mut permissions = fs::metadata(&binary).unwrap().permissions();
     permissions.set_mode(0o755);
     fs::set_permissions(&binary, permissions).unwrap();
@@ -49,6 +43,34 @@ fn make_archive(root: &Path, version: &str) -> Vec<u8> {
     fs::read(archive).unwrap()
 }
 
+fn make_archive(root: &Path, version: &str) -> Vec<u8> {
+    let binary_body = format!(
+        "#!/bin/sh\nif [ \"${{1:-}}\" = \"--version\" ]; then\n  printf 'grubby-hands {version}\\n'\n  exit 0\nfi\nexit 1\n"
+    );
+    make_archive_with_binary(root, version, &binary_body)
+}
+
+fn write_recording_cargo(stub_bin: &Path) {
+    fs::create_dir_all(stub_bin).unwrap();
+    let cargo = stub_bin.join("cargo");
+    fs::write(
+        &cargo,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/cargo-args\"\nmkdir -p \"$HOME/.cargo/bin\"\ncat > \"$HOME/.cargo/bin/grubby-hands\" <<'EOF'\n#!/bin/sh\nprintf 'grubby-hands 0.3.0\\n'\nexit 0\nEOF\nchmod 755 \"$HOME/.cargo/bin/grubby-hands\"\nexit 0\n",
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&cargo).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&cargo, permissions).unwrap();
+}
+
+fn path_with(stub_bin: &Path) -> String {
+    format!(
+        "{}:{}",
+        stub_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
 struct ReleaseFixture {
     server: Server,
 }
@@ -61,7 +83,25 @@ impl ReleaseFixture {
         corrupt_sums: bool,
         fail_download: bool,
     ) -> Self {
-        let archive = make_archive(root, version);
+        Self::build(root, version, target, corrupt_sums, fail_download, None)
+    }
+
+    fn with_binary(root: &Path, version: &str, target: &str, binary_body: &str) -> Self {
+        Self::build(root, version, target, false, false, Some(binary_body))
+    }
+
+    fn build(
+        root: &Path,
+        version: &str,
+        target: &str,
+        corrupt_sums: bool,
+        fail_download: bool,
+        binary_body: Option<&str>,
+    ) -> Self {
+        let archive = match binary_body {
+            Some(body) => make_archive_with_binary(root, version, body),
+            None => make_archive(root, version),
+        };
         let asset = format!("grubby-hands-{version}-{target}.tar.gz");
         let checksum = if corrupt_sums {
             "0".repeat(64)
@@ -345,5 +385,152 @@ fn installer_falls_back_to_cargo_into_cargo_bin() {
             "install --force --git https://forge.spa5.dev/mrckndt/grubby-hands --tag v0.3.0"
         ),
         "{cargo_args}"
+    );
+}
+
+#[test]
+fn installer_rejects_empty_version_values() {
+    let dir = TestDir::new("installer-empty-version");
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let stub_bin = dir.join("stub-bin");
+    fs::create_dir_all(&stub_bin).unwrap();
+    let cargo = stub_bin.join("cargo");
+    fs::write(&cargo, "#!/bin/sh\nexit 1\n").unwrap();
+    let mut permissions = fs::metadata(&cargo).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&cargo, permissions).unwrap();
+    let path_env = path_with(&stub_bin);
+    let cases: [&[&str]; 2] = [&["--version="], &["--version", ""]];
+
+    for args in cases {
+        let output = run_script(
+            &dir,
+            &home,
+            args,
+            &[
+                ("GRUBBY_HANDS_RELEASE_BASE", "http://127.0.0.1:1"),
+                ("PATH", &path_env),
+            ],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "args {args:?}\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("invalid version"),
+            "args {args:?} should fail version validation: {stderr}"
+        );
+        assert!(!home.join(".local/bin/grubby-hands").exists());
+        assert!(!home.join(".cargo/bin/grubby-hands").exists());
+    }
+}
+
+#[test]
+fn installer_preserves_existing_binary_when_downloaded_binary_fails_smoke_test() {
+    let Some(target) = host_target() else {
+        return;
+    };
+    let dir = TestDir::new("installer-smoke-before-replace");
+    let home = dir.join("home");
+    let local_bin = home.join(".local/bin");
+    fs::create_dir_all(&local_bin).unwrap();
+    let existing = local_bin.join("grubby-hands");
+    let existing_body = "#!/bin/sh\nprintf 'grubby-hands 0.1.0-prior\\n'\n";
+    fs::write(&existing, existing_body).unwrap();
+    let mut permissions = fs::metadata(&existing).unwrap().permissions();
+    permissions.set_mode(0o751);
+    fs::set_permissions(&existing, permissions).unwrap();
+    let stub_bin = dir.join("stub-bin");
+    write_recording_cargo(&stub_bin);
+    let path_env = path_with(&stub_bin);
+    let fixture = ReleaseFixture::with_binary(dir.path(), "0.5.0", target, "#!/bin/sh\nexit 1\n");
+    let base = fixture.server.base();
+
+    let output = run_script(
+        &dir,
+        &home,
+        &["--version", "v0.5.0"],
+        &[("GRUBBY_HANDS_RELEASE_BASE", &base), ("PATH", &path_env)],
+    );
+    assert_ok(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("failed to run"), "{stderr}");
+    assert!(stdout.contains("via cargo"), "{stdout}");
+    assert_eq!(
+        fs::read_to_string(&existing).unwrap(),
+        existing_body,
+        "a failed downloaded binary must not replace the existing ~/.local/bin binary"
+    );
+    let mode = fs::metadata(&existing).unwrap().permissions().mode();
+    assert_eq!(
+        mode & 0o777,
+        0o751,
+        "existing binary permissions must stay intact"
+    );
+    assert!(home.join(".cargo/bin/grubby-hands").is_file());
+    let cargo_args = fs::read_to_string(home.join("cargo-args")).unwrap();
+    assert!(
+        cargo_args.contains(
+            "install --force --git https://forge.spa5.dev/mrckndt/grubby-hands --tag v0.5.0"
+        ),
+        "{cargo_args}"
+    );
+}
+
+#[test]
+fn installer_carries_latest_resolved_tag_into_cargo_fallback() {
+    let Some(target) = host_target() else {
+        return;
+    };
+    let dir = TestDir::new("installer-latest-cargo-tag");
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let stub_bin = dir.join("stub-bin");
+    write_recording_cargo(&stub_bin);
+    let path_env = path_with(&stub_bin);
+    let fixture = ReleaseFixture::new(dir.path(), "0.4.0", target, false, true);
+    let base = fixture.server.base();
+
+    let output = run_script(
+        &dir,
+        &home,
+        &[],
+        &[("GRUBBY_HANDS_RELEASE_BASE", &base), ("PATH", &path_env)],
+    );
+    assert_ok(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("via cargo"), "{stdout}");
+    assert!(
+        !home.join(".local/bin/grubby-hands").exists(),
+        "failed release download must not leave a local binary"
+    );
+    let cargo_args = fs::read_to_string(home.join("cargo-args")).unwrap();
+    assert!(
+        cargo_args.contains(
+            "install --force --git https://forge.spa5.dev/mrckndt/grubby-hands --tag v0.4.0"
+        ),
+        "resolved latest release tag must reach cargo fallback: {cargo_args}"
+    );
+    let paths = fixture.server.paths();
+    assert!(
+        paths.iter().any(|path| path == "/releases/latest"),
+        "{paths:?}"
+    );
+    assert!(
+        paths.iter().any(|path| path == "/releases/tag/v0.4.0"),
+        "{paths:?}"
+    );
+    assert!(
+        paths
+            .iter()
+            .any(|path| path
+                == &format!("/releases/download/v0.4.0/grubby-hands-0.4.0-{target}.tar.gz")),
+        "{paths:?}"
     );
 }

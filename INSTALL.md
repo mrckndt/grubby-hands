@@ -43,7 +43,7 @@ grubby-hands install-skill              # project scope (same as --project)
 grubby-hands install-skill --global     # user home directories
 ```
 
-`install-skill` writes the embedded skill files to `.agents/skills/grubby-hands/` and creates the relative `.claude/skills/grubby-hands` symlink. It never symlinks `.claude/skills` itself, and it fails without changes if `.claude/skills/grubby-hands` is a real directory or file.
+`install-skill` writes the embedded skill files to `.agents/skills/grubby-hands/` and creates the relative `.claude/skills/grubby-hands` symlink. It never creates a symlink at `.claude/skills` itself, and it fails without changes if `.claude/skills` is a symlink resolving somewhere other than `.agents/skills`, if `.claude/skills/grubby-hands` is a real directory or file, or if any existing path under `.agents/skills/grubby-hands/` is a symlink or the wrong type.
 
 If the binary is missing and the user agrees to install it, run the installer from this checkout or installed skill folder:
 
@@ -71,9 +71,9 @@ Global scope: use `~/.agents/skills/grubby-hands` and `~/.claude/skills/grubby-h
 sh skills/grubby-hands/scripts/install.sh [--version <vX.Y.Z>] [--release-base <URL>]
 ```
 
-- Defaults to the latest release; `--version` pins a version. `GRUBBY_HANDS_RELEASE_BASE` or `--release-base` overrides the release host for mirrors and tests.
-- Prefers Forgejo releases, falls back to GitHub, verifies `SHA256SUMS`, installs downloaded binaries to `~/.local/bin/grubby-hands`, and prints PATH guidance without editing shell profiles.
-- Falls back to `cargo install --force --git` into cargo's own bin directory when release downloads are unavailable.
+- Defaults to the latest release; `--version` pins a non-empty version. `GRUBBY_HANDS_RELEASE_BASE` or `--release-base` overrides the release host for mirrors and tests.
+- Prefers Forgejo releases, falls back to GitHub, verifies `SHA256SUMS`, verifies the downloaded binary runs before replacing `~/.local/bin/grubby-hands` (leaving an existing binary untouched on failure), and prints PATH guidance without editing shell profiles.
+- Falls back to `cargo install --force --git` using the resolved release tag when known, including when latest was resolved, into cargo's own bin directory when release downloads are unavailable.
 - Captures never install browsers. If a capture needs JavaScript rendering, ask the user before running `grubby-hands install-browser chromium` (or the requested engine).
 
 ## Check
