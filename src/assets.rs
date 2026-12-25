@@ -436,33 +436,29 @@ impl ContentMarkdown {
     pub(crate) fn from_markdown(source: &str, base_url: &Url) -> Self {
         let placeholders = PlaceholderScheme::random();
         let mut sources: Vec<String> = Vec::new();
-        let mut out = String::with_capacity(source.len());
-        let mut cursor = 0usize;
-        for destination in markdown::destinations(source) {
-            let replacement = match destination.kind {
-                DestinationKind::Image => {
-                    let token = placeholders.token(sources.len());
-                    sources.push(resolve_reference(&destination.url, base_url));
-                    token
-                }
-                DestinationKind::Link => {
-                    let Some(target) = link_target(&destination.url, base_url) else {
-                        continue;
-                    };
-                    if destination.angle || target.contains(['(', ')', '<', '>', '\\']) {
-                        markdown_angle_destination(&target)
-                    } else {
-                        target
+        let edits = markdown::destinations(source)
+            .into_iter()
+            .filter_map(|destination| {
+                let replacement = match destination.kind {
+                    DestinationKind::Image => {
+                        let token = placeholders.token(sources.len());
+                        sources.push(resolve_reference(&destination.url, base_url));
+                        token
                     }
-                }
-            };
-            out.push_str(&source[cursor..destination.span.start]);
-            out.push_str(&replacement);
-            cursor = destination.span.end;
-        }
-        out.push_str(&source[cursor..]);
+                    DestinationKind::Link => {
+                        let target = link_target(&destination.url, base_url)?;
+                        if destination.angle || target.contains(['(', ')', '<', '>', '\\']) {
+                            markdown_angle_destination(&target)
+                        } else {
+                            target
+                        }
+                    }
+                };
+                Some((destination.span, replacement))
+            });
+        let markdown = markdown::splice(source, edits);
         Self {
-            markdown: out,
+            markdown,
             placeholders,
             sources,
         }

@@ -54,14 +54,23 @@ fn compact_tables(markdown: &str) -> String {
             _ => {}
         }
     }
-    let mut out = String::with_capacity(markdown.len());
+    splice(markdown, edits)
+}
+
+/// `source` with each span replaced by its text. Spans come in source order and do
+/// not overlap; every byte outside them stays as it was.
+pub(crate) fn splice(
+    source: &str,
+    edits: impl IntoIterator<Item = (Range<usize>, String)>,
+) -> String {
+    let mut out = String::with_capacity(source.len());
     let mut cursor = 0usize;
-    for (range, replacement) in edits {
-        out.push_str(&markdown[cursor..range.start]);
+    for (span, replacement) in edits {
+        out.push_str(&source[cursor..span.start]);
         out.push_str(&replacement);
-        cursor = range.end;
+        cursor = span.end;
     }
-    out.push_str(&markdown[cursor..]);
+    out.push_str(&source[cursor..]);
     out
 }
 
