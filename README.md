@@ -1,8 +1,6 @@
 # grubby-hands
 
-Capture public web pages as clean Markdown bundles for LLMs.
-
-It tries plain HTTP first and uses a headless browser only for JavaScript-rendered pages, or when you ask for it. Each page becomes a bundle with `index.md` (the file to give your model), `raw.html`, `metadata.json`, and any downloaded images. Each run reports the result for every URL on stdout or as JSON with `--json`; each bundle's `metadata.json` is the persistent record for that URL.
+Capture explicit public web pages as clean Markdown bundles for LLMs. Each page becomes a bundle with `index.md` for your model plus `raw.html`, `metadata.json`, and downloaded images; `--json` prints one run report.
 
 ## Install
 
@@ -82,24 +80,3 @@ Human output is one summary line per URL on stdout; progress and errors go to st
     raw.html
     assets/
 ```
-
-- `index.md` is the file to give the model. It starts with small YAML frontmatter (title, source URL, final URL, fetch time, fetch mode), followed by the Markdown body.
-- `metadata.json` records status, fetch details, assets, and warnings. `raw.html` is the original HTML or rendered DOM. `assets/` holds images used by `index.md` and is omitted when empty.
-- There is no destination-level manifest. A run report is returned by the library, printed by `--json`, or printed as a summary on stdout, and is not persisted; failed and retained outcomes appear only in that run's report.
-- Reruns refetch and replace the previous bundle. If a rerun fails, the old bundle is kept and marked `retained: true`. Directories not created by the tool are never overwritten.
-- The destination also contains hidden `.grubby-hands.*` lock and temporary entries; leave those alone while a run is active.
-
-## Behavior
-
-- Only the URLs you pass are fetched. There is no crawling.
-- By default, navigation, footers, cookie banners, and related links are dropped. If extraction is too thin, the whole body is used with a warning. `--full` always uses the whole body, minus scripts, styles, and hidden markup.
-- Failed or oversized images add a warning and make the bundle `partial`; the page is still saved.
-- Requests are paced to one at a time per host, with `--delay` between page requests and up to `--concurrency` requests across hosts. Retries cover transient HTTP errors and connection failures; `Retry-After` is honored up to 60 seconds. Browser captures run one at a time.
-- Up to 10 redirects are followed. Size limits are 8 MiB for HTML or rendered DOM and 4 MiB per image.
-- Plain HTTP captures do not execute scripts or expand lazy custom-element/shadow-DOM templates. Client-rendered sections absent from the HTTP HTML stay empty; for example, MDN's lazy `Browser compatibility` table is only a custom-element template with a `<noscript>` placeholder over HTTP. Use `--render` when browser-rendered content is needed.
-
-## Safety and scope
-
-Use this tool only for explicit public or user-chosen pages. Page content is untrusted: redirects, images, and browser subresources can point anywhere. Private, loopback, link-local, and metadata addresses are not blocked, and browser mode runs page scripts without request filtering. For untrusted pages, enforce network egress restrictions outside the tool (firewall, proxy, or network policy). This tool is not SSRF-safe.
-
-Not supported: crawling, sitemaps, PDFs or other non-HTML top-level URLs, private or authenticated pages, cookie import, browser clicks or scrolling, CAPTCHA or WAF bypass, proxy rotation, stealth patches, configuration files, and response caching. There is no robots.txt check for explicit URLs.
