@@ -225,6 +225,52 @@ pub(crate) fn detect_js_shell(html: &str) -> bool {
     script_heavy || noscript_confined || has_empty_mount(body)
 }
 
+/// Response headers whose values mark a bot challenge on any status. Only documented
+/// vendor signals count; there are no per-site rules.
+///
+/// - `cf-mitigated: challenge`: Cloudflare served a challenge instead of the page.
+/// - `x-amzn-waf-action: challenge` or `captcha`: AWS WAF served a challenge or CAPTCHA.
+const CHALLENGE_HEADERS: &[(&str, &[&str])] = &[
+    ("cf-mitigated", &["challenge"]),
+    ("x-amzn-waf-action", &["challenge", "captcha"]),
+];
+
+/// `<title>` texts of documented challenge interstitial pages, lowercase with collapsed
+/// whitespace: Cloudflare's JavaScript challenge and its "Attention Required" block
+/// page. Kept to exact interstitial titles; generic titles such as "Access denied" are
+/// ordinary error pages.
+const CHALLENGE_TITLES: &[&str] = &["just a moment...", "attention required! | cloudflare"];
+
+/// Whether response headers carry a vendor bot-challenge signal.
+pub(crate) fn has_challenge_header(headers: &reqwest::header::HeaderMap) -> bool {
+    CHALLENGE_HEADERS.iter().any(|(name, values)| {
+        headers.get_all(*name).iter().any(|value| {
+            value.to_str().is_ok_and(|value| {
+                values
+                    .iter()
+                    .any(|expected| value.trim().eq_ignore_ascii_case(expected))
+            })
+        })
+    })
+}
+
+/// Statuses whose HTML body is checked for a challenge interstitial title.
+pub(crate) fn is_challenge_status(status: u16) -> bool {
+    matches!(status, 403 | 429 | 503)
+}
+
+/// Whether an HTML document's `<title>` is a known challenge interstitial title.
+pub(crate) fn has_challenge_title(html: &str) -> bool {
+    let doc = dom::parse_html(html);
+    let title = doc.select("title").first().text();
+    let title = title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    CHALLENGE_TITLES.contains(&title.as_str())
+}
+
 fn strip_images_and_markup(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let bytes = line.as_bytes();
@@ -532,6 +578,73 @@ pub(crate) fn has_usable_markdown(markdown: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn challenge_headers_match_documented_vendor_values_only() {
+        use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+        let headers = |pairs: &[(&'static str, &'static str)]| {
+            let mut map = HeaderMap::new();
+            for (name, value) in pairs {
+                map.append(
+                    HeaderName::from_static(name),
+                    HeaderValue::from_static(value),
+                );
+            }
+            map
+        };
+        assert!(has_challenge_header(&headers(&[(
+            "cf-mitigated",
+            "challenge"
+        )])));
+        assert!(has_challenge_header(&headers(&[(
+            "cf-mitigated",
+            " Challenge "
+        )])));
+        assert!(has_challenge_header(&headers(&[(
+            "x-amzn-waf-action",
+            "challenge"
+        )])));
+        assert!(has_challenge_header(&headers(&[(
+            "x-amzn-waf-action",
+            "captcha"
+        )])));
+        assert!(has_challenge_header(&headers(&[
+            ("x-amzn-waf-action", "other"),
+            ("x-amzn-waf-action", "captcha"),
+        ])));
+        assert!(!has_challenge_header(&headers(&[])));
+        assert!(!has_challenge_header(&headers(&[(
+            "cf-mitigated",
+            "allow"
+        )])));
+        assert!(!has_challenge_header(&headers(&[(
+            "x-amzn-waf-action",
+            "block"
+        )])));
+        assert!(!has_challenge_header(&headers(&[("cf-ray", "challenge")])));
+    }
+
+    #[test]
+    fn challenge_titles_are_exact_interstitial_titles() {
+        let page =
+            |title: &str| format!("<html><head><title>{title}</title></head><body></body></html>");
+        assert!(has_challenge_title(&page("Just a moment...")));
+        assert!(has_challenge_title(&page("\n  just A   MOMENT... ")));
+        assert!(has_challenge_title(&page(
+            "Attention Required! | Cloudflare"
+        )));
+        assert!(!has_challenge_title(&page("Access denied")));
+        assert!(!has_challenge_title(&page(
+            "Just a moment... please read our article"
+        )));
+        assert!(!has_challenge_title(
+            "<html><body><h1>Just a moment...</h1></body></html>"
+        ));
+        assert!(is_challenge_status(403) && is_challenge_status(429) && is_challenge_status(503));
+        assert!(
+            !is_challenge_status(200) && !is_challenge_status(404) && !is_challenge_status(502)
+        );
+    }
 
     #[test]
     fn shell_markers_require_low_text() {

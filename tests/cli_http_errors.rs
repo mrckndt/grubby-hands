@@ -1851,3 +1851,180 @@ fn retry_policy_retry_after_and_transport_failures() {
     assert!(report["entries"][0]["error"].get("http_status").is_none());
     assert_eq!(drop_server.count("/always-drop"), 2);
 }
+
+#[test]
+fn page_and_image_requests_send_honest_accept_headers() {
+    let seen: Arc<std::sync::Mutex<Vec<Request>>> = Arc::default();
+    let record = Arc::clone(&seen);
+    let server = Server::new(move |req| {
+        record.lock().unwrap().push(req.clone());
+        match req.path.as_str() {
+            "/page" => Response::html(article_html(
+                "Headers",
+                "<img src=\"/img.png\" alt=\"img\">",
+            )),
+            "/img.png" => Response::new(200)
+                .with_header("Content-Type", "image/png")
+                .with_body(b"png".to_vec()),
+            _ => Response::new(404).without_content_type(),
+        }
+    });
+    let dir = TestDir::new("accept-headers");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--no-render",
+            &server.url("/page"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "{seen:#?}");
+    for req in seen {
+        let path = req.path.as_str();
+        let expected_accept = match path {
+            "/page" => "text/html,application/xhtml+xml;q=0.9",
+            "/img.png" => "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8",
+            other => panic!("unexpected request {other}"),
+        };
+        assert_eq!(req.header("accept"), Some(expected_accept), "path {path}");
+        assert_eq!(
+            req.header("accept-language"),
+            Some("en, *;q=0.5"),
+            "path {path}"
+        );
+    }
+}
+
+fn challenge_title_page(title: &str) -> Vec<u8> {
+    format!(
+        "<!DOCTYPE html><html><head><title>{title}</title></head><body><noscript>Enable JavaScript and cookies to continue</noscript><script src=\"/challenge.js\"></script></body></html>"
+    )
+    .into_bytes()
+}
+
+/// Run one URL in the default render mode with an empty browser cache, so any
+/// browser attempt would surface as `browser_missing` instead of the expected code.
+fn run_default_mode(dir: &TestDir, label: &str, url: &str, retries: &str) -> serde_json::Value {
+    let cache = dir.join("empty-browser-cache");
+    fs::create_dir_all(&cache).unwrap();
+    let dest = dir.join(label);
+    let run = run_cli_env(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            retries,
+            url,
+        ],
+        dir.path(),
+        &[("PLAYWRIGHT_BROWSERS_PATH", cache.to_str().unwrap())],
+    );
+    assert_eq!(
+        run.code(),
+        1,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    assert!(report["error"].is_null(), "{report}");
+    report["entries"][0].clone()
+}
+
+fn assert_bot_challenge(entry: &serde_json::Value, status: u16) {
+    assert_eq!(entry["status"], "failed", "{entry}");
+    assert!(entry["bundle"].is_null(), "{entry}");
+    assert_eq!(entry["error"]["code"], "bot_challenge", "{entry}");
+    assert_eq!(entry["error"]["http_status"], status, "{entry}");
+    let message = entry["error"]["message"].as_str().unwrap();
+    assert!(message.contains("human browser check"), "{message}");
+}
+
+#[test]
+fn vendor_challenge_headers_fail_as_bot_challenge_without_retry_or_browser() {
+    let shell = shell_unusable_html();
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/cf-403" => Response::new(403)
+            .with_header("Content-Type", "text/html")
+            .with_header("cf-mitigated", "challenge")
+            .with_body(challenge_title_page("Checking")),
+        "/cf-503" => Response::new(503)
+            .with_header("Content-Type", "text/html")
+            .with_header("cf-mitigated", "challenge")
+            .with_body(b"<html></html>".to_vec()),
+        // A 2xx challenge response is not a JavaScript shell to render.
+        "/cf-200" => Response::html(shell.clone()).with_header("cf-mitigated", "challenge"),
+        "/waf-202" => Response::new(202)
+            .with_header("Content-Type", "text/html")
+            .with_header("x-amzn-waf-action", "challenge")
+            .with_body(Vec::new()),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("bot-challenge-headers");
+    for (path, status) in [
+        ("/cf-403", 403),
+        ("/cf-503", 503),
+        ("/cf-200", 200),
+        ("/waf-202", 202),
+    ] {
+        let entry = run_default_mode(&dir, &path[1..], &server.url(path), "2");
+        assert_bot_challenge(&entry, status);
+        assert_eq!(server.count(path), 1, "{path} must not be retried");
+    }
+}
+
+#[test]
+fn interstitial_titles_on_blocking_statuses_fail_as_bot_challenge() {
+    let server = Server::new(|req| match req.path.as_str() {
+        "/moment-503" => Response::new(503)
+            .with_header("Content-Type", "text/html; charset=utf-8")
+            .with_body(challenge_title_page("Just a moment...")),
+        "/moment-429" => Response::new(429)
+            .with_header("Content-Type", "text/html")
+            .with_body(challenge_title_page("  Just a   moment... ")),
+        "/attention-403" => Response::new(403)
+            .with_header("Content-Type", "text/html")
+            .with_body(challenge_title_page("Attention Required! | Cloudflare")),
+        // An ordinary 403 page is still a plain HTTP status failure.
+        "/forbidden" => Response::new(403)
+            .with_header("Content-Type", "text/html")
+            .with_body(challenge_title_page("403 Forbidden")),
+        // The interstitial title only counts on blocking statuses.
+        "/not-found" => Response::new(404)
+            .with_header("Content-Type", "text/html")
+            .with_body(challenge_title_page("Just a moment...")),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("bot-challenge-titles");
+    for (path, status) in [
+        ("/moment-503", 503),
+        ("/moment-429", 429),
+        ("/attention-403", 403),
+    ] {
+        let entry = run_default_mode(&dir, &path[1..], &server.url(path), "2");
+        assert_bot_challenge(&entry, status);
+        assert_eq!(server.count(path), 1, "{path} must not be retried");
+    }
+    for (path, status) in [("/forbidden", 403), ("/not-found", 404)] {
+        let entry = run_default_mode(&dir, &path[1..], &server.url(path), "2");
+        assert_eq!(entry["error"]["code"], "http_status", "{entry}");
+        assert_eq!(entry["error"]["http_status"], status, "{entry}");
+    }
+    assert_eq!(server.count("/challenge.js"), 0);
+}

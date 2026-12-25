@@ -127,6 +127,7 @@ Browser-selection settings (`--browser`, `BrowserEngine` fields) are accepted bu
 ### 4.3 HTTP fetch
 
 - Send `User-Agent: grubby-hands/<version>` by default. `--user-agent` overrides it.
+- Request headers say what the tool accepts: page requests send `Accept: text/html,application/xhtml+xml;q=0.9`; content image requests send `Accept: image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8`; every request sends `Accept-Language: en, *;q=0.5`.
 - Follow redirects manually, up to 10 hops per attempt. Every hop must pass full URL validation (absolute HTTP(S), no embedded credentials) and goes through the shared request scheduler (section 7) before its request, just like the initial URL. Automatic redirect following in the HTTP client is disabled.
 - A redirect target outside HTTP(S) fails the URL with `non_http_url`. A redirect target containing embedded credentials fails with `credentials_in_url`; the target is never requested.
 - A retry restarts the request chain from the original source URL after backoff, with every request again passing through the scheduler. Redirects are counted per attempt.
@@ -135,6 +136,7 @@ Browser-selection settings (`--browser`, `BrowserEngine` fields) are accepted bu
 - Save the decompressed HTTP body bytes verbatim as `raw.html`. Charset decoding is for extraction only and never rewrites `raw.html`.
 - Top-level HTTP capture accepts only `text/html` and `application/xhtml+xml` media types. There is no content sniffing in v1. Final non-2xx responses, unsupported media types, and missing bodies fail without a new bundle; error pages are not captured.
 - 401, 403, and 429 responses never trigger browser fallback. 401 and 403 are not retried. 429 is retried under the retry policy and then fails if still limited.
+- Bot challenges fail the URL with `bot_challenge` (status attached): the site requires a human browser check. Detection uses generic vendor signals only, never per-site rules: a `cf-mitigated: challenge` or `x-amzn-waf-action: challenge`/`captcha` response header on any status, or a 403, 429, or 503 HTML response whose `<title>` is a documented challenge interstitial title (`Just a moment...`, `Attention Required! | Cloudflare`; case-insensitive, whitespace collapsed). A challenge is never retried, never followed, and never sent to the browser. A 2xx challenge response is not treated as a JavaScript shell. The same signals on a content image request fail that image with `image_download_failed`.
 
 ### 4.4 JavaScript-shell detection and fallback
 
@@ -144,7 +146,7 @@ Shell detection is a feature-independent core policy. A page is classified as a 
 - an empty/root-only application mount element;
 - primary content confined to `<noscript>`.
 
-Low readable text alone is not a shell. A plain empty HTML document, an image-only HTML page without shell markers, or an otherwise empty non-script page is not classified as a shell; it goes through extraction and fails with `no_usable_content`. Exact thresholds are internal constants tuned against fixtures and not public configuration.
+Low readable text alone is not a shell. A response carrying a bot-challenge signal (section 4.3) fails before shell detection, so a 2xx challenge is never a shell. A plain empty HTML document, an image-only HTML page without shell markers, or an otherwise empty non-script page is not classified as a shell; it goes through extraction and fails with `no_usable_content`. Exact thresholds are internal constants tuned against fixtures and not public configuration.
 
 If shell signals are present:
 
@@ -442,6 +444,7 @@ Per-URL error codes in a Capture Entry's `error`:
 | `http_status` | Final HTTP response from HTTP fetch or browser navigation has a non-2xx status after retry policy | Included |
 | `http_request_failed` | Plain HTTP transport, DNS, TLS, or timeout failure after retries | Omitted |
 | `retry_after_too_long` | A retry would otherwise be attempted, and the retryable response's `Retry-After` exceeds 60 seconds; no wait or early retry | Included |
+| `bot_challenge` | The site requires a human browser check: a vendor challenge header on any status, or a 403/429/503 HTML response with a challenge interstitial title (section 4.3). Never retried and never rendered | Included |
 | `too_many_redirects` | HTTP fetch exceeded 10 redirects | Omitted |
 | `non_http_url` | A redirect or browser final URL is outside HTTP(S) | Omitted |
 | `credentials_in_url` | A redirect target or browser final URL contains embedded credentials | Omitted |
@@ -507,7 +510,7 @@ A single URL's failure never stops later URLs in the same run, except a run-leve
 - Top-level page-request spacing per host: at least 1 second from completion of one page request to start of the next (`--delay`).
 - Browser captures: one at a time; one browser process lazily launched and reused sequentially per run.
 - HTTP request-attempt timeout and browser navigation/load timeout: 30 seconds (`--timeout`). Settle after load has a fixed internal bound and captures current DOM on expiry. Browser captures are not retried.
-- HTTP retries: up to two retries after the initial attempt, only for HTTP 429, 502, 503, and 504 and transport failures such as connection resets or timeouts. Other status codes, including 500 and 403, are not retried.
+- HTTP retries: up to two retries after the initial attempt, only for HTTP 429, 502, 503, and 504 and transport failures such as connection resets or timeouts. Other status codes, including 500 and 403, are not retried. A bot challenge (`bot_challenge`) is never retried, whatever its status.
 - A retry restarts the HTTP chain from the original URL after backoff, with per-host scheduling for every hop.
 - `Retry-After`: honor seconds or HTTP-date values up to 60 seconds when a retry would otherwise be attempted. If the retryable response asks for longer than 60 seconds and a retry would otherwise happen, stop immediately with `retry_after_too_long`; never wait that long or retry early. If retries are exhausted or zero, report the final `http_status` instead.
 - Without `Retry-After`, use exponential backoff with jitter between attempts, with host cooldown and permit release as above.
@@ -528,7 +531,7 @@ No configuration file in v1. Exact shell/extraction thresholds, usable-Markdown 
 ### Boundaries and security
 
 - No robots.txt check for explicit URLs in v1. v2 discovery must respect robots.txt by default.
-- No CAPTCHA, challenge, or paywall bypass. Access-denied responses fail.
+- No CAPTCHA, challenge, or paywall bypass. Access-denied responses fail; a detected bot challenge fails with `bot_challenge` without retry or browser rendering.
 - No proxy rotation, stealth plugins, or TLS fingerprint spoofing.
 - Rendered pages use Playwright's normal browser fingerprint; the browser is not disguised as a different product.
 - All URLs, including redirects, browser final URLs, and asset targets, must remain HTTP(S). URLs with embedded credentials are rejected at input, redirect, browser final URL, or asset source as specified above.
@@ -672,7 +675,7 @@ A local loopback HTTP fixture server supplies HTML pages, redirects, error respo
 - URL normalization/naming through outputs: fragment and case/default-port variants dedupe and overwrite same bundle; query differences produce different bundles; golden examples appear in bundle names and hashes.
 - Charset and raw bytes: `windows-1252`, Shift_JIS, UTF-16 BOM, conflicting HTTP/meta declarations, missing charset; decoded Markdown text is correct and `raw.html` bytes are exact.
 - Streaming bounds: chunked bodies and compressed bodies exceeding the bound only after decompression; HTML/DOM failure `body_too_large`; image warning/partial `image_too_large`; `Content-Length` cannot bypass limits.
-- Scheduler and retries: fixture logs verify global `--concurrency` permits across pages and assets, per-host capacity-one gate across page/asset/redirect/retry requests, completion-to-start page spacing with short `--delay`, assets allowed without 1s page spacing, host cooldown after `Retry-After`/backoff blocking other requests to that host, released permits during cooldown, cross-host redirect convergence serializing on the target host, retries restarting from original URL, `Retry-After` >60s failing immediately only when a retry would otherwise happen, retries exhausted/0 reporting `http_status`, retry counts for 429/502/503/504/transport, 500/403 not retried, 401/403/429 never triggering browser fallback.
+- Scheduler and retries: fixture logs verify global `--concurrency` permits across pages and assets, per-host capacity-one gate across page/asset/redirect/retry requests, completion-to-start page spacing with short `--delay`, assets allowed without 1s page spacing, host cooldown after `Retry-After`/backoff blocking other requests to that host, released permits during cooldown, cross-host redirect convergence serializing on the target host, retries restarting from original URL, `Retry-After` >60s failing immediately only when a retry would otherwise happen, retries exhausted/0 reporting `http_status`, retry counts for 429/502/503/504/transport, 500/403 not retried, 401/403/429 never triggering browser fallback. Page and image requests carry the documented `Accept` and `Accept-Language` headers. Vendor challenge headers (including on a 2xx JS-shell-looking page) and interstitial titles on 403/429/503 fail with `bot_challenge` after one request and no browser attempt; ordinary 403 pages and interstitial titles on other statuses stay `http_status`.
 - Redirects/media failures: >10 hops `too_many_redirects`, non-HTTP(S) redirect `non_http_url`, credential-bearing redirect `credentials_in_url` (zero request to target), final 404/500/403 `http_status`, non-HTML/missing Content-Type `unsupported_media_type`, empty plain HTML `no_usable_content`.
 - Extraction: boilerplate dropped; `--full` keeps body while stripping non-content/markup-hidden UI and leaving external-CSS-hidden content alone; thin-content fixture records `extraction_fallback`, `fallback_full`, complete, exit 0; unusable fixture `no_usable_content`.
 - Images: `src`, `srcset` largest-width/highest-density tie rules, `<picture>`, lazy sources; data URI success, invalid, non-image type, and oversized cases; verify bounded metadata/warning URLs and Markdown marker for failed data images, with no payload copied into outputs; non-image 200 response fails `image_download_failed`; blob and credential-bearing HTTP(S) source are `image_unsupported_source`; asset redirect to disallowed URL is `image_download_failed`; failed HTTP images keep resolved source URI; invariant that `assets/`, metadata assets, and image references in `index.md` exactly match with no orphans.

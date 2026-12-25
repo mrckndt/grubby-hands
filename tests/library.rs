@@ -472,6 +472,7 @@ fn public_error_status_and_report_types_serialize_as_specified() {
         (EntryErrorCode::HttpStatus, "http_status"),
         (EntryErrorCode::HttpRequestFailed, "http_request_failed"),
         (EntryErrorCode::RetryAfterTooLong, "retry_after_too_long"),
+        (EntryErrorCode::BotChallenge, "bot_challenge"),
         (EntryErrorCode::TooManyRedirects, "too_many_redirects"),
         (EntryErrorCode::NonHttpUrl, "non_http_url"),
         (EntryErrorCode::CredentialsInUrl, "credentials_in_url"),

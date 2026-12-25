@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use encoding_rs::Encoding;
-use reqwest::header::{CONTENT_ENCODING, HeaderMap};
+use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_ENCODING, HeaderMap, HeaderValue};
 use reqwest::redirect::Policy;
 use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use url::Url;
@@ -14,6 +14,7 @@ use url::Url;
 use crate::config::CaptureConfig;
 use crate::error::{EntryError, EntryErrorCode};
 use crate::naming::{self, UrlReject};
+use crate::policy;
 use crate::util::{is_html_media_type, media_type_essence};
 
 /// Maximum decoded HTML body bytes accepted from plain HTTP.
@@ -22,6 +23,12 @@ pub(crate) const MAX_HTML_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum redirect hops followed per attempt.
 pub(crate) const MAX_REDIRECTS: u32 = 10;
+/// `Accept` for top-level page requests: the HTML media types capture accepts.
+const PAGE_ACCEPT: &str = "text/html,application/xhtml+xml;q=0.9";
+/// `Accept` for content image requests: the image formats capture saves.
+const IMAGE_ACCEPT: &str = "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8";
+/// `Accept-Language` sent on every request: English preferred, anything accepted.
+const ACCEPT_LANGUAGE_VALUE: &str = "en, *;q=0.5";
 /// Maximum `Retry-After` delay honored when a retry would otherwise happen.
 pub(crate) const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
@@ -217,6 +224,7 @@ pub(crate) enum PageFetchError {
     HttpStatus { status: u16, reason: String },
     RequestFailed(String),
     RetryAfterTooLong { status: u16 },
+    BotChallenge { status: u16 },
     TooManyRedirects,
     NonHttpUrl,
     CredentialsInUrl,
@@ -249,6 +257,11 @@ impl PageFetchError {
             Self::RetryAfterTooLong { status } => EntryError::with_status(
                 EntryErrorCode::RetryAfterTooLong,
                 "server requested a Retry-After delay longer than 60 seconds",
+                *status,
+            ),
+            Self::BotChallenge { status } => EntryError::with_status(
+                EntryErrorCode::BotChallenge,
+                "the site requires a human browser check (bot challenge) and refused automated access",
                 *status,
             ),
             Self::TooManyRedirects => EntryError::new(
@@ -302,12 +315,13 @@ impl From<PageFetchError> for ImageFetchError {
     }
 }
 
-/// What one fetch accepts: its scheduler kind, its body bound, and a media type rule
-/// that maps the final URL and media type essence to accepted metadata.
+/// What one fetch accepts: its scheduler kind, its `Accept` header, its body bound, and
+/// a media type rule that maps the final URL and media type essence to accepted metadata.
 struct FetchRule<A> {
     kind: RequestKind,
+    accept: &'static str,
     limit: usize,
-    accept: fn(&Url, &str) -> Option<A>,
+    media: fn(&Url, &str) -> Option<A>,
 }
 
 type Fetched<A> = Result<(PageResponse, A), PageFetchFailure>;
@@ -355,9 +369,15 @@ pub(crate) struct HttpClient {
 
 impl HttpClient {
     pub(crate) fn new(config: &CaptureConfig) -> Result<Self, String> {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            ACCEPT_LANGUAGE,
+            HeaderValue::from_static(ACCEPT_LANGUAGE_VALUE),
+        );
         let client = reqwest::Client::builder()
             .redirect(Policy::none())
             .user_agent(config.user_agent.clone())
+            .default_headers(headers)
             .build()
             .map_err(|err| format!("failed to build HTTP client: {err}"))?;
         Ok(Self {
@@ -375,8 +395,9 @@ impl HttpClient {
     ) -> Result<PageResponse, PageFetchFailure> {
         let rule = FetchRule {
             kind: RequestKind::Page,
+            accept: PAGE_ACCEPT,
             limit: MAX_HTML_BYTES,
-            accept: |_, essence| is_html_media_type(essence).then_some(()),
+            media: |_, essence| is_html_media_type(essence).then_some(()),
         };
         let (page, ()) = self.fetch(scheduler, source_url, &rule).await?;
         Ok(page)
@@ -391,8 +412,9 @@ impl HttpClient {
     ) -> Result<ImageData, ImageFetchError> {
         let rule = FetchRule {
             kind: RequestKind::Asset,
+            accept: IMAGE_ACCEPT,
             limit: MAX_IMAGE_BYTES,
-            accept: image_type,
+            media: image_type,
         };
         let (response, (media_type, extension)) = self
             .fetch(scheduler, source_url, &rule)
@@ -502,11 +524,21 @@ impl HttpClient {
             let resp = self
                 .client
                 .get(url.as_str())
+                .header(ACCEPT, rule.accept)
                 .send()
                 .await
                 .map_err(|err| format!("HTTP request failed: {err}"))?;
             let status = resp.status().as_u16();
             let headers = resp.headers().clone();
+            // A bot challenge is never retried, followed, or rendered, whatever its status.
+            if policy::has_challenge_header(&headers) {
+                return terminal(PageFetchError::BotChallenge { status });
+            }
+            let content_type = header_str(&headers, "content-type");
+            let essence = content_type
+                .as_deref()
+                .map(media_type_essence)
+                .unwrap_or_default();
             if is_redirect_status(status)
                 && let Some(location) = header_str(&headers, "location")
             {
@@ -514,6 +546,13 @@ impl HttpClient {
             }
             if !(200..=299).contains(&status) {
                 let reason = resp.status().canonical_reason().unwrap_or("").to_string();
+                if policy::is_challenge_status(status)
+                    && is_html_media_type(&essence)
+                    && let Ok(body) = read_body_limited(resp, MAX_HTML_BYTES).await
+                    && policy::has_challenge_title(&decode_html(&body, content_type.as_deref()))
+                {
+                    return terminal(PageFetchError::BotChallenge { status });
+                }
                 if is_retryable_status(status) {
                     let retry_after = header_str(&headers, "retry-after")
                         .and_then(|value| parse_retry_after_at(&value, SystemTime::now()));
@@ -526,12 +565,7 @@ impl HttpClient {
                 }
                 return terminal(PageFetchError::HttpStatus { status, reason });
             }
-            let content_type = header_str(&headers, "content-type");
-            let essence = content_type
-                .as_deref()
-                .map(media_type_essence)
-                .unwrap_or_default();
-            let Some(accepted) = (rule.accept)(url, &essence) else {
+            let Some(accepted) = (rule.media)(url, &essence) else {
                 let detail = if essence.is_empty() {
                     "missing Content-Type".to_string()
                 } else {
