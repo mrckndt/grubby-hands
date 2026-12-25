@@ -131,17 +131,7 @@ pub fn capture_one_blocking(
     url: &str,
     config: &CaptureConfig,
 ) -> Result<CaptureReport, CaptureError> {
-    let urls = vec![url.to_string()];
-    let config = config.clone();
-    run_on_helper_thread(async move { capture(&urls, &config).await })
-}
-
-fn internal_error(message: impl Into<String>) -> CaptureError {
-    CaptureError::Run {
-        code: RunErrorCode::InternalError,
-        message: message.into(),
-        partial_report: None,
-    }
+    capture_blocking(&[url.to_string()], config)
 }
 
 fn run_on_helper_thread<F>(future: F) -> Result<CaptureReport, CaptureError>
@@ -157,7 +147,7 @@ where
             {
                 Ok(runtime) => runtime,
                 Err(err) => {
-                    return Err(internal_error(format!(
+                    return Err(CaptureError::internal(format!(
                         "failed to build helper Tokio runtime: {err}"
                     )));
                 }
@@ -167,9 +157,11 @@ where
     match handle {
         Ok(handle) => match handle.join() {
             Ok(result) => result,
-            Err(_) => Err(internal_error("blocking capture helper thread panicked")),
+            Err(_) => Err(CaptureError::internal(
+                "blocking capture helper thread panicked",
+            )),
         },
-        Err(err) => Err(internal_error(format!(
+        Err(err) => Err(CaptureError::internal(format!(
             "failed to spawn blocking capture helper thread: {err}"
         ))),
     }

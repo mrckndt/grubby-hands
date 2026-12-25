@@ -301,6 +301,17 @@ pub enum CaptureError {
     },
 }
 
+impl CaptureError {
+    /// A run-level `internal_error` without a partial report.
+    pub(crate) fn internal(message: impl Into<String>) -> Self {
+        Self::Run {
+            code: RunErrorCode::InternalError,
+            message: message.into(),
+            partial_report: None,
+        }
+    }
+}
+
 impl fmt::Display for CaptureError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

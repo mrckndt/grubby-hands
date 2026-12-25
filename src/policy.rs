@@ -1,10 +1,19 @@
-//! Feature-independent capture policy: render-mode matrix, JS-shell detection,
-//! and the usable-Markdown predicate.
+//! Capture policy: JS-shell detection, the usable-Markdown predicate, and browser
+//! output validation.
 
 use dom_query::NodeRef;
+#[cfg(feature = "browser")]
+use url::Url;
 
-use crate::config::RenderMode;
+#[cfg(feature = "browser")]
+use crate::browser::BrowserCaptureData;
 use crate::dom;
+#[cfg(feature = "browser")]
+use crate::http::{PageFetchError, PageFetchFailure};
+#[cfg(feature = "browser")]
+use crate::naming;
+#[cfg(feature = "browser")]
+use crate::util::{is_html_media_type, media_type_essence};
 
 /// Maximum number of non-whitespace readable body characters still considered "low".
 const LOW_READABLE_CHARS: usize = 300;
@@ -13,29 +22,61 @@ const NOSCRIPT_MIN_CHARS: usize = 20;
 /// Inline script bytes that indicate script-heavy markup together with low readable text.
 const SCRIPT_HEAVY_BYTES: usize = 200;
 
-/// How a run should obtain the page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RenderPlan {
-    /// Fetch over plain HTTP only; never launch a browser.
-    HttpOnly,
-    /// Fetch over HTTP first and fall back to a browser when a JS shell is detected.
-    Auto,
-    /// Go straight to the browser without an HTTP pre-fetch.
-    Forced,
+/// Maximum serialized rendered DOM bytes accepted from a browser capture.
+#[cfg(feature = "browser")]
+pub(crate) const MAX_DOM_BYTES: usize = 8 * 1024 * 1024;
+
+/// A browser capture that passed the same final-response policy as plain HTTP.
+#[cfg(feature = "browser")]
+#[derive(Debug)]
+pub(crate) struct ValidatedBrowser {
+    /// Final HTTP(S) URL with the fragment removed.
+    pub final_url: Url,
+    pub http_status: Option<u16>,
+    pub dom: String,
 }
 
-/// Resolve the effective render plan from the requested mode and build capability.
-pub(crate) fn resolve_render_plan(
-    mode: RenderMode,
-    browser_enabled: bool,
-) -> Result<RenderPlan, ()> {
-    match (mode, browser_enabled) {
-        (RenderMode::Always, false) => Err(()),
-        (RenderMode::Always, true) => Ok(RenderPlan::Forced),
-        (RenderMode::Never, _) => Ok(RenderPlan::HttpOnly),
-        (RenderMode::Auto, true) => Ok(RenderPlan::Auto),
-        (RenderMode::Auto, false) => Ok(RenderPlan::HttpOnly),
+/// Apply the HTTP final-response policy to a browser capture: an HTTP(S) final URL
+/// without credentials, a 2xx status when known, an HTML media type when known, and
+/// the DOM size bound. Failures reuse the HTTP fetch errors.
+#[cfg(feature = "browser")]
+pub(crate) fn validate_browser_data(
+    data: BrowserCaptureData,
+) -> Result<ValidatedBrowser, PageFetchFailure> {
+    let mut final_url =
+        naming::parse_http_url(&data.final_url).map_err(|reject| PageFetchFailure {
+            error: reject.into(),
+            final_url: None,
+        })?;
+    final_url.set_fragment(None);
+    let fail = |error| PageFetchFailure {
+        error,
+        final_url: Some(naming::normalized_url_string(&final_url)),
+    };
+    if let Some(status) = data.http_status
+        && !(200..=299).contains(&status)
+    {
+        let reason = reqwest::StatusCode::from_u16(status)
+            .ok()
+            .and_then(|code| code.canonical_reason())
+            .unwrap_or("")
+            .to_string();
+        return Err(fail(PageFetchError::HttpStatus { status, reason }));
     }
+    if let Some(content_type) = &data.content_type {
+        let essence = media_type_essence(content_type);
+        if !essence.is_empty() && !is_html_media_type(&essence) {
+            return Err(fail(PageFetchError::UnsupportedMediaType(essence)));
+        }
+    }
+    if data.dom.len() > MAX_DOM_BYTES {
+        return Err(fail(PageFetchError::BodyTooLarge));
+    }
+    Ok(ValidatedBrowser {
+        final_url,
+        http_status: data.http_status,
+        dom: data.dom,
+    })
 }
 
 fn non_ws_chars(text: &str) -> usize {
@@ -493,17 +534,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn render_plan_matrix() {
-        use RenderMode::*;
-        assert_eq!(resolve_render_plan(Auto, true), Ok(RenderPlan::Auto));
-        assert_eq!(resolve_render_plan(Always, true), Ok(RenderPlan::Forced));
-        assert_eq!(resolve_render_plan(Never, true), Ok(RenderPlan::HttpOnly));
-        assert_eq!(resolve_render_plan(Auto, false), Ok(RenderPlan::HttpOnly));
-        assert_eq!(resolve_render_plan(Always, false), Err(()));
-        assert_eq!(resolve_render_plan(Never, false), Ok(RenderPlan::HttpOnly));
-    }
-
-    #[test]
     fn shell_markers_require_low_text() {
         assert!(detect_js_shell(
             r#"<html><body><div id="root"></div><script src="/app.js"></script></body></html>"#
@@ -645,5 +675,122 @@ mod tests {
         assert!(!has_usable_markdown("###"));
         assert!(!has_usable_markdown("- ![img](x.png)"));
         assert!(!has_usable_markdown("> ![img](x.png)"));
+    }
+
+    #[cfg(feature = "browser")]
+    fn data(
+        final_url: &str,
+        status: Option<u16>,
+        content_type: Option<&str>,
+        dom: &str,
+    ) -> BrowserCaptureData {
+        BrowserCaptureData {
+            final_url: final_url.to_string(),
+            http_status: status,
+            content_type: content_type.map(str::to_string),
+            dom: dom.to_string(),
+        }
+    }
+
+    /// Validation failure as the entry error code, status, and final URL it reports.
+    #[cfg(feature = "browser")]
+    fn rejected(data: BrowserCaptureData) -> (Option<String>, crate::error::EntryError) {
+        let failure = validate_browser_data(data).unwrap_err();
+        (failure.final_url, failure.error.to_entry_error())
+    }
+
+    #[cfg(feature = "browser")]
+    #[test]
+    fn browser_outcome_validation_matrix() {
+        use crate::error::EntryErrorCode;
+
+        // Valid HTTP(S) HTML capture.
+        let valid = validate_browser_data(data(
+            "https://example.com/page#frag",
+            Some(200),
+            Some("text/html; charset=utf-8"),
+            "<html></html>",
+        ))
+        .unwrap();
+        assert_eq!(valid.final_url.as_str(), "https://example.com/page");
+        assert_eq!(valid.http_status, Some(200));
+
+        // Missing media type and XHTML are allowed.
+        assert!(
+            validate_browser_data(data("https://example.com/", Some(200), None, "<p>x</p>"))
+                .is_ok()
+        );
+        assert!(
+            validate_browser_data(data(
+                "https://example.com/",
+                Some(200),
+                Some("application/xhtml+xml"),
+                "<p>x</p>"
+            ))
+            .is_ok()
+        );
+        // Unavailable status is allowed (null http_status).
+        assert!(
+            validate_browser_data(data(
+                "https://example.com/",
+                None,
+                Some("text/html"),
+                "<p>x</p>"
+            ))
+            .is_ok()
+        );
+
+        // Final URL outside HTTP(S) -> non_http_url.
+        for url in [
+            "data:text/html,hello",
+            "about:blank",
+            "ftp://example.com/x",
+            "not a url",
+        ] {
+            let (final_url, err) = rejected(data(url, Some(200), None, "<p>x</p>"));
+            assert_eq!(err.code, EntryErrorCode::NonHttpUrl, "url {url}");
+            assert_eq!(final_url, None);
+        }
+        // Credential-bearing final URL -> credentials_in_url.
+        let (final_url, err) = rejected(data(
+            "https://user:pass@example.com/x",
+            Some(200),
+            Some("text/html"),
+            "<p>x</p>",
+        ));
+        assert_eq!(err.code, EntryErrorCode::CredentialsInUrl);
+        assert_eq!(final_url, None);
+
+        // Non-2xx main-document status -> http_status with status attached.
+        let (final_url, err) = rejected(data(
+            "https://example.com/missing",
+            Some(404),
+            Some("text/html"),
+            "<p>not found</p>",
+        ));
+        assert_eq!(err.code, EntryErrorCode::HttpStatus);
+        assert_eq!(err.http_status, Some(404));
+        assert_eq!(final_url.as_deref(), Some("https://example.com/missing"));
+
+        // Available non-HTML media type -> unsupported_media_type.
+        let (final_url, err) = rejected(data(
+            "https://example.com/plain",
+            Some(200),
+            Some("text/plain"),
+            "text",
+        ));
+        assert_eq!(err.code, EntryErrorCode::UnsupportedMediaType);
+        assert_eq!(final_url.as_deref(), Some("https://example.com/plain"));
+
+        // Oversized serialized DOM -> body_too_large.
+        let big = "x".repeat(MAX_DOM_BYTES + 1);
+        let (final_url, err) = rejected(data(
+            "https://example.com/big",
+            Some(200),
+            Some("text/html"),
+            &big,
+        ));
+        assert_eq!(err.code, EntryErrorCode::BodyTooLarge);
+        assert_eq!(final_url.as_deref(), Some("https://example.com/big"));
     }
 }

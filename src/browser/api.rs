@@ -3,7 +3,6 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use url::Url;
 
@@ -31,13 +30,15 @@ pub(crate) enum BrowserError {
     CaptureFailed(String),
 }
 
-/// Internal seam for browser captures so policy can be exercised with a fake.
+/// Internal seam for browser captures so policy can be exercised with a fake. A backend
+/// is bound to one run's engine and navigation timeout.
 pub(crate) trait BrowserBackend: Send + Sync {
+    /// The engine this backend renders with.
+    fn engine(&self) -> BrowserEngine;
+
     fn capture<'a>(
         &'a self,
         url: &'a Url,
-        engine: BrowserEngine,
-        timeout: Duration,
         scheduler: &'a Arc<Scheduler>,
     ) -> BrowserFuture<'a, Result<BrowserCaptureData, BrowserError>>;
 

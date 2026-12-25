@@ -21,6 +21,27 @@ pub(crate) struct FetchInfo {
     pub render_reason: Option<String>,
 }
 
+impl FetchInfo {
+    /// Provenance of a page fetched over plain HTTP.
+    pub(crate) fn http() -> Self {
+        Self {
+            mode: "http".to_string(),
+            browser: None,
+            render_reason: None,
+        }
+    }
+
+    /// Provenance of a page rendered by `engine` for `render_reason`.
+    #[cfg(feature = "browser")]
+    pub(crate) fn browser(engine: crate::config::BrowserEngine, render_reason: &str) -> Self {
+        Self {
+            mode: "browser".to_string(),
+            browser: Some(engine.as_str().to_string()),
+            render_reason: Some(render_reason.to_string()),
+        }
+    }
+}
+
 /// Extraction metadata fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ExtractionInfo {

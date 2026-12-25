@@ -165,7 +165,7 @@ fn invalid(message: impl Into<String>) -> ConfigError {
     ConfigError::new(ConfigErrorCode::InvalidInput, message)
 }
 
-pub(crate) fn unsupported_render_mode_error() -> ConfigError {
+fn unsupported_render_mode_error() -> ConfigError {
     ConfigError::new(
         ConfigErrorCode::UnsupportedRenderMode,
         "forced browser rendering is unavailable in this HTTP-only build",

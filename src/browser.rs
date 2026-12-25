@@ -43,123 +43,117 @@ async fn within<F: std::future::Future>(
         .map_err(|_| BrowserError::CaptureFailed(format!("{stage}: timed out after {bound:?}")))
 }
 
-struct BrowserState {
-    playwright: Option<Playwright>,
-    browser: Option<Browser>,
-    launch_error: Option<BrowserError>,
+/// Lifecycle of the run's single driver and browser process.
+enum State {
+    /// Nothing launched yet (or closed).
+    Idle,
+    /// Driver and browser are running and reused for each capture (boxed: the
+    /// Playwright handles are large and there is one per run).
+    Ready(Box<Running>),
+    /// Launch failed; later captures report the same error without retrying.
+    Failed(BrowserError),
+}
+
+struct Running {
+    playwright: Playwright,
+    browser: Browser,
 }
 
 /// Lazy, serialized Playwright backend: one driver/browser process reused per run,
 /// fresh context per capture.
 pub(crate) struct PlaywrightBackend {
-    serial: Mutex<()>,
-    state: Mutex<BrowserState>,
+    engine: BrowserEngine,
+    timeout: Duration,
+    /// Held for a whole capture, which serializes captures on the one browser.
+    state: Mutex<State>,
 }
 
 impl PlaywrightBackend {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(engine: BrowserEngine, timeout: Duration) -> Self {
         Self {
-            serial: Mutex::new(()),
-            state: Mutex::new(BrowserState {
-                playwright: None,
-                browser: None,
-                launch_error: None,
-            }),
-        }
-    }
-
-    async fn ensure_browser(&self, engine: BrowserEngine) -> Result<(), BrowserError> {
-        let mut state = self.state.lock().await;
-        if state.browser.is_some() {
-            return Ok(());
-        }
-        if let Some(err) = &state.launch_error {
-            return Err(err.clone());
-        }
-        if state.playwright.is_none() {
-            match within(
-                "start the Playwright driver",
-                LAUNCH_BOUND,
-                Playwright::launch(),
-            )
-            .await
-            {
-                Ok(Ok(playwright)) => state.playwright = Some(playwright),
-                Ok(Err(err)) => {
-                    let error = classify_driver_start_error(err);
-                    state.launch_error = Some(error.clone());
-                    return Err(error);
-                }
-                Err(error) => {
-                    state.launch_error = Some(error.clone());
-                    return Err(error);
-                }
-            }
-        }
-        let Some(playwright) = state.playwright.as_ref() else {
-            let error = BrowserError::CaptureFailed("Playwright driver is unavailable".to_string());
-            state.launch_error = Some(error.clone());
-            return Err(error);
-        };
-        let browser_type = select_browser_type(playwright, engine);
-        let launched = within("launch browser engine", LAUNCH_BOUND, browser_type.launch())
-            .await
-            .and_then(|result| result.map_err(|err| classify_launch_error(engine, err)));
-        match launched {
-            Ok(browser) => {
-                state.browser = Some(browser);
-                Ok(())
-            }
-            Err(error) => {
-                state.launch_error = Some(error.clone());
-                Err(error)
-            }
+            engine,
+            timeout,
+            state: Mutex::new(State::Idle),
         }
     }
 
     async fn capture_inner(
         &self,
         url: &Url,
-        engine: BrowserEngine,
-        timeout: Duration,
         scheduler: &Arc<Scheduler>,
     ) -> Result<BrowserCaptureData, BrowserError> {
         // Serialize browser captures; one browser process is reused sequentially.
-        let _serial = self.serial.lock().await;
+        let mut state = self.state.lock().await;
         // Launch lazily before acquiring a scheduler permit so launch time does not hold one.
-        self.ensure_browser(engine).await?;
+        let browser = match &*state {
+            State::Ready(running) => running.browser.clone(),
+            State::Failed(error) => return Err(error.clone()),
+            State::Idle => match launch(self.engine).await {
+                Ok((playwright, browser)) => {
+                    *state = State::Ready(Box::new(Running {
+                        playwright,
+                        browser: browser.clone(),
+                    }));
+                    browser
+                }
+                Err(error) => {
+                    *state = State::Failed(error.clone());
+                    return Err(error);
+                }
+            },
+        };
         // Hold one global permit and the source host gate from before navigation through DOM capture.
         let _permit = scheduler.acquire(url, RequestKind::Page).await;
-
-        let browser = {
-            let state = self.state.lock().await;
-            state
-                .browser
-                .clone()
-                .ok_or_else(|| BrowserError::CaptureFailed("browser is not launched".to_string()))?
-        };
         let context = within("create context", OPERATION_BOUND, browser.new_context())
             .await?
             .map_err(|err| capture_failed("create context", err))?;
-        let result = capture_in_context(&context, url, timeout).await;
+        let result = capture_in_context(&context, url, self.timeout).await;
         let _ = within("close context", OPERATION_BOUND, context.close()).await;
         result
     }
 
     async fn close_inner(&self) {
         let mut state = self.state.lock().await;
-        if let Some(browser) = state.browser.take() {
+        if let State::Ready(running) = std::mem::replace(&mut *state, State::Idle) {
+            let Running {
+                playwright,
+                browser,
+            } = *running;
             let _ = within("close browser", OPERATION_BOUND, browser.close()).await;
-        }
-        if let Some(playwright) = state.playwright.take() {
-            let _ = within(
-                "stop the Playwright driver",
-                OPERATION_BOUND,
-                playwright.shutdown(),
-            )
-            .await;
+            stop_driver(playwright).await;
         }
     }
+}
+
+/// Start the driver and launch `engine`, each under the launch bound.
+async fn launch(engine: BrowserEngine) -> Result<(Playwright, Browser), BrowserError> {
+    let playwright = within(
+        "start the Playwright driver",
+        LAUNCH_BOUND,
+        Playwright::launch(),
+    )
+    .await?
+    .map_err(classify_driver_start_error)?;
+    let browser_type = select_browser_type(&playwright, engine);
+    let launched = within("launch browser engine", LAUNCH_BOUND, browser_type.launch())
+        .await
+        .and_then(|result| result.map_err(|err| classify_launch_error(engine, err)));
+    match launched {
+        Ok(browser) => Ok((playwright, browser)),
+        Err(error) => {
+            stop_driver(playwright).await;
+            Err(error)
+        }
+    }
+}
+
+async fn stop_driver(playwright: Playwright) {
+    let _ = within(
+        "stop the Playwright driver",
+        OPERATION_BOUND,
+        playwright.shutdown(),
+    )
+    .await;
 }
 
 fn lock_navigation_responses(
@@ -403,24 +397,20 @@ async fn capture_in_context(
 }
 
 impl BrowserBackend for PlaywrightBackend {
+    fn engine(&self) -> BrowserEngine {
+        self.engine
+    }
+
     fn capture<'a>(
         &'a self,
         url: &'a Url,
-        engine: BrowserEngine,
-        timeout: Duration,
         scheduler: &'a Arc<Scheduler>,
     ) -> BrowserFuture<'a, Result<BrowserCaptureData, BrowserError>> {
-        Box::pin(async move { self.capture_inner(url, engine, timeout, scheduler).await })
+        Box::pin(self.capture_inner(url, scheduler))
     }
 
     fn close<'a>(&'a self) -> BrowserFuture<'a, ()> {
         Box::pin(async move { self.close_inner().await })
-    }
-}
-
-impl Default for PlaywrightBackend {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -655,7 +645,10 @@ mod tests {
             )
         }
 
-        let backend = Arc::new(PlaywrightBackend::new());
+        let backend = Arc::new(PlaywrightBackend::new(
+            BrowserEngine::Chromium,
+            Duration::from_secs(10),
+        ));
 
         // Host gate: with two global permits, a same-host acquire still waits for the capture.
         let scheduler = Arc::new(Scheduler::new(2, Duration::ZERO));
@@ -665,12 +658,7 @@ mod tests {
         let capture_url = url.clone();
         let capture = tokio::spawn(async move {
             capture_backend
-                .capture(
-                    &capture_url,
-                    BrowserEngine::Chromium,
-                    Duration::from_secs(10),
-                    &capture_scheduler,
-                )
+                .capture(&capture_url, &capture_scheduler)
                 .await
                 .map(|_| ())
                 .map_err(|err| format!("{err:?}"))
@@ -709,12 +697,7 @@ mod tests {
         let capture_url = url.clone();
         let capture = tokio::spawn(async move {
             capture_backend
-                .capture(
-                    &capture_url,
-                    BrowserEngine::Chromium,
-                    Duration::from_secs(10),
-                    &capture_scheduler,
-                )
+                .capture(&capture_url, &capture_scheduler)
                 .await
                 .map(|_| ())
                 .map_err(|err| format!("{err:?}"))

@@ -18,9 +18,6 @@ use crate::util::{is_html_media_type, media_type_essence};
 
 /// Maximum decoded HTML body bytes accepted from plain HTTP.
 pub(crate) const MAX_HTML_BYTES: usize = 8 * 1024 * 1024;
-/// Maximum serialized rendered DOM bytes accepted from a browser capture.
-#[cfg(feature = "browser")]
-pub(crate) const MAX_DOM_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum image bytes (HTTP or decoded `data:`) accepted for an asset.
 pub(crate) const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum redirect hops followed per attempt.
@@ -227,6 +224,15 @@ pub(crate) enum PageFetchError {
     BodyTooLarge,
 }
 
+impl From<UrlReject> for PageFetchError {
+    fn from(reject: UrlReject) -> Self {
+        match reject {
+            UrlReject::NotHttp => Self::NonHttpUrl,
+            UrlReject::Credentials => Self::CredentialsInUrl,
+        }
+    }
+}
+
 impl PageFetchError {
     pub(crate) fn to_entry_error(&self) -> EntryError {
         match self {
@@ -251,11 +257,11 @@ impl PageFetchError {
             ),
             Self::NonHttpUrl => EntryError::new(
                 EntryErrorCode::NonHttpUrl,
-                "redirect target is not an absolute HTTP(S) URL",
+                "redirect target or final URL is not an absolute HTTP(S) URL",
             ),
             Self::CredentialsInUrl => EntryError::new(
                 EntryErrorCode::CredentialsInUrl,
-                "redirect target contains embedded credentials",
+                "redirect target or final URL contains embedded credentials",
             ),
             Self::UnsupportedMediaType(detail) => EntryError::new(
                 EntryErrorCode::UnsupportedMediaType,
@@ -263,7 +269,7 @@ impl PageFetchError {
             ),
             Self::BodyTooLarge => EntryError::new(
                 EntryErrorCode::BodyTooLarge,
-                "response body exceeds the HTML size bound",
+                "response body or rendered DOM exceeds the HTML size bound",
             ),
         }
     }
@@ -473,8 +479,7 @@ impl HttpClient {
             };
             current = match naming::validate_http_url(joined) {
                 Ok(url) => url,
-                Err(UrlReject::NotHttp) => return terminal(PageFetchError::NonHttpUrl),
-                Err(UrlReject::Credentials) => return terminal(PageFetchError::CredentialsInUrl),
+                Err(reject) => return terminal(reject.into()),
             };
             redirects += 1;
             if redirects > MAX_REDIRECTS {

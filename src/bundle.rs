@@ -1,8 +1,11 @@
 //! Destination locking, exact-name orphan recovery, ownership checks, crash-safe
-//! staging/trash replacement, and bundle file writing.
+//! staging/trash replacement, bundle file writing, and bundle assembly.
 
+mod assemble;
 pub(crate) mod metadata;
 pub(crate) mod report;
+
+pub(crate) use assemble::{CapturedPage, assemble_bundle};
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -294,7 +297,7 @@ fn remove_dir_best_effort(path: &Path) {
 }
 
 /// Create a private staging directory with an exact reserved name.
-pub(crate) fn create_staging(destination: &Path, bundle_name: &str) -> Result<PathBuf, String> {
+fn create_staging(destination: &Path, bundle_name: &str) -> Result<PathBuf, String> {
     for _ in 0..8 {
         let nonce = naming::nonce16();
         let path = destination.join(naming::staging_name(bundle_name, &nonce));
@@ -346,7 +349,7 @@ fn write_synced_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 /// Write and flush all bundle files into staging. Assets are written only when non-empty.
-pub(crate) fn write_staging_bundle(
+fn write_staging_bundle(
     staging: &Path,
     index_md: &str,
     raw_html: &[u8],
@@ -382,7 +385,7 @@ pub(crate) fn write_staging_bundle(
 
 /// Outcome of attempting to install a staged bundle at its target path.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ReplaceOutcome {
+enum ReplaceOutcome {
     Committed,
     Collision,
     Failed(String),
@@ -407,7 +410,7 @@ fn unique_trash_path(destination: &Path, bundle_name: &str) -> PathBuf {
 }
 
 /// Revalidate ownership and atomically swap staging into the target bundle path.
-pub(crate) fn replace_staged_bundle(
+fn replace_staged_bundle(
     destination: &Path,
     bundle_name: &str,
     staging: &Path,
