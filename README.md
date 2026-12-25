@@ -17,7 +17,13 @@ The first source build downloads Playwright's driver (about 150 MB). `install-br
 
 ## Agent skill
 
-A portable Agent Skill lives in `skills/grubby-hands/` for Claude Code, OpenCode, and Cursor. See [INSTALL.md](INSTALL.md) for plugin and direct-download routes, or with a binary installed:
+A portable Agent Skill lives in `skills/grubby-hands/` for Claude Code, OpenCode, and Cursor. To install it with an agent, tell it:
+
+```text
+Fetch and follow instructions from https://raw.githubusercontent.com/mrckndt/grubby-hands/main/INSTALL.md
+```
+
+Or, with a binary installed:
 
 ```sh
 grubby-hands install-skill              # project scope
