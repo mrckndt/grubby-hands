@@ -2,8 +2,6 @@
 
 Instructions for Claude Code, OpenCode, Cursor agents, and humans.
 
-GitHub is the primary release host. The Forgejo mirror is available at `https://forge.spa5.dev/mrckndt/grubby-hands/raw/branch/main/INSTALL.md`; Forgejo release binaries are planned for later.
-
 Before running anything, ask the user these questions and wait for answers:
 
 1. **Scope:** project (`.agents/skills` in the current project, the default) or global (`~/.agents/skills`, all projects)? Never write to home directories without an explicit answer.
