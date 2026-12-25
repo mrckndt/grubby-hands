@@ -398,6 +398,20 @@ impl Drop for TestDir {
     }
 }
 
+/// A static article page that extraction keeps as main content: `title` is both the
+/// `<title>` and the `<h1>`, and `extra` (HTML, often images) sits between a lead and a
+/// trailing paragraph that together clear the usable-Markdown minimum.
+pub fn article_html(title: &str, extra: &str) -> String {
+    format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>{title}</title></head><body><main><article>\
+         <h1>{title}</h1>\
+         <p>This technical article has enough readable prose for readability extraction to keep it as the main content of the page.</p>\
+         {extra}\
+         <p>Trailing paragraph with additional words so the article is clearly the main content block.</p>\
+         </article></main></body></html>"
+    )
+}
+
 pub fn shell_usable_html() -> String {
     "<!DOCTYPE html><html><head><title>Shell With Fallback</title></head><body>\
      <div id=\"root\"></div><script src=\"/app.js\"></script>\
@@ -494,6 +508,26 @@ pub fn parse_index_md(text: &str) -> ParsedMarkdown {
         frontmatter_order,
         body: body.to_string(),
     }
+}
+
+/// Read a written bundle: `(index.md text, metadata.json, parsed index.md)`.
+pub fn read_bundle(bundle: &Path) -> (String, serde_json::Value, ParsedMarkdown) {
+    let metadata = read_json(&bundle.join("metadata.json"));
+    let index_text = fs::read_to_string(bundle.join("index.md"))
+        .unwrap_or_else(|err| panic!("read {}/index.md: {err}", bundle.display()));
+    let parsed = parse_index_md(&index_text);
+    (index_text, metadata, parsed)
+}
+
+/// Read the bundle of the first report entry, relative to `dest`.
+pub fn read_bundle_index(
+    dest: &Path,
+    report: &serde_json::Value,
+) -> (String, serde_json::Value, ParsedMarkdown) {
+    let bundle = report["entries"][0]["bundle"]
+        .as_str()
+        .unwrap_or_else(|| panic!("report has no first bundle: {report}"));
+    read_bundle(&dest.join(bundle))
 }
 
 pub fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {

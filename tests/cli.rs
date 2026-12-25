@@ -107,7 +107,7 @@ fn complete_http_capture_produces_bundle_and_json_report() {
     assert!(entry["error"].is_null());
     let bundle_name = entry["bundle"].as_str().unwrap().to_string();
     assert!(
-        bundle_name.starts_with(&format!("127.0.0.1-{}-page-", server_port(&url))),
+        bundle_name.starts_with(&format!("127.0.0.1-{}-page-", server.port())),
         "{bundle_name}"
     );
     assert_eq!(bundle_name.rsplit('-').next().unwrap().len(), 8);
@@ -124,7 +124,7 @@ fn complete_http_capture_produces_bundle_and_json_report() {
         html_bytes,
         "raw.html must be byte-exact decompressed HTTP body"
     );
-    let metadata = read_json(&bundle.join("metadata.json"));
+    let (_, metadata, parsed) = read_bundle(&bundle);
     assert_eq!(metadata["schema_version"], 1);
     assert_eq!(metadata["tool_version"], "0.1.0");
     assert_eq!(metadata["status"], "complete");
@@ -155,8 +155,6 @@ fn complete_http_capture_produces_bundle_and_json_report() {
     assert_eq!(metadata["warnings"], serde_json::json!([]));
 
     // index.md frontmatter and body.
-    let index_text = fs::read_to_string(bundle.join("index.md")).unwrap();
-    let parsed = parse_index_md(&index_text);
     assert_eq!(
         parsed.frontmatter.get("title").map(String::as_str),
         Some("Docs: \"Quoted\" #1 - [bracket] true null café")
@@ -293,9 +291,10 @@ fn human_summary_shows_partial_and_retained_failure_markers() {
     let server = Server::new(move |req| {
         let call = calls_for_server.fetch_add(1, Ordering::SeqCst);
         if call == 0 {
-            Response::html(
-                "<!DOCTYPE html><html><head><title>Human Page</title></head><body><main><article><h1>Human Page</h1><p>This article has enough readable prose for extraction and one image that will fail to download.</p><img src=\"/missing.png\" alt=\"missing\"><p>Another paragraph with technical detail for the extraction threshold.</p></article></main></body></html>",
-            )
+            Response::html(article_html(
+                "Human Page",
+                "<img src=\"/missing.png\" alt=\"missing\">",
+            ))
         } else {
             match req.path.as_str() {
                 "/missing.png" => Response::new(404).without_content_type(),
@@ -377,10 +376,4 @@ fn human_summary_shows_partial_and_retained_failure_markers() {
     let metadata = read_json(&dest.join(&bundle).join("metadata.json"));
     assert_eq!(metadata["status"], "partial");
     assert_eq!(metadata["warnings"].as_array().unwrap().len(), 1);
-}
-
-fn server_port(url: &str) -> u16 {
-    let after_scheme = url.split("://").nth(1).unwrap();
-    let authority = after_scheme.split('/').next().unwrap();
-    authority.rsplit(':').next().unwrap().parse().unwrap()
 }

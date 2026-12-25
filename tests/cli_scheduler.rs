@@ -6,21 +6,13 @@ use std::time::Duration;
 
 use common::*;
 
-fn plain_article() -> String {
-    "<!DOCTYPE html><html><head><title>Article</title></head><body><main><article><h1>Article</h1><p>This is an ordinary technical article with enough readable prose for readability extraction to keep it as the main content block of the page.</p></article></main></body></html>".to_string()
-}
-
-fn image_article(img: &str) -> String {
-    format!(
-        "<!DOCTYPE html><html><head><title>Article</title></head><body><main><article><h1>Article</h1><p>This technical article has enough readable prose for readability extraction and references one content image below.</p><img src=\"{img}\" alt=\"diagram\"><p>Trailing paragraph with more technical detail so the article is clearly the main content of this page.</p></article></main></body></html>"
-    )
-}
-
 #[test]
 fn global_concurrency_limits_parallel_hosts() {
     let servers: Vec<Server> = (0..4)
         .map(|_| {
-            Server::new(|_| Response::html(plain_article()).with_delay(Duration::from_millis(300)))
+            Server::new(|_| {
+                Response::html(article_html("Article", "")).with_delay(Duration::from_millis(300))
+            })
         })
         .collect();
     let dir = TestDir::new("global-concurrency");
@@ -67,9 +59,11 @@ fn global_concurrency_limits_parallel_hosts() {
 #[test]
 fn per_host_gate_serializes_pages_and_assets() {
     let server = Server::new(|req| match req.path.as_str() {
-        "/p1" | "/p2" => {
-            Response::html(image_article("/img.png")).with_delay(Duration::from_millis(150))
-        }
+        "/p1" | "/p2" => Response::html(article_html(
+            "Article",
+            "<img src=\"/img.png\" alt=\"diagram\">",
+        ))
+        .with_delay(Duration::from_millis(150)),
         "/img.png" => Response::new(200)
             .with_header("Content-Type", "image/png")
             .with_body(b"png-bytes".to_vec())
@@ -115,9 +109,12 @@ fn per_host_gate_serializes_pages_and_assets() {
 #[test]
 fn page_request_spacing_applies_to_pages_and_redirect_hops_but_not_assets() {
     let server = Server::new(|req| match req.path.as_str() {
-        "/one" | "/two" | "/r2" => Response::html(plain_article()),
+        "/one" | "/two" | "/r2" => Response::html(article_html("Article", "")),
         "/r1" => Response::redirect(302, "/r2"),
-        "/doc" => Response::html(image_article("/img.png")),
+        "/doc" => Response::html(article_html(
+            "Article",
+            "<img src=\"/img.png\" alt=\"diagram\">",
+        )),
         "/img.png" => Response::new(200)
             .with_header("Content-Type", "image/png")
             .with_body(b"png-bytes".to_vec()),
@@ -245,14 +242,16 @@ fn host_cooldown_blocks_host_requests_and_releases_global_permits() {
                     .with_header("Content-Type", "text/html")
                     .with_header("Retry-After", "1")
             } else {
-                Response::html(plain_article())
+                Response::html(article_html("Article", ""))
             }
         }
-        "/other" => Response::html(plain_article()),
+        "/other" => Response::html(article_html("Article", "")),
         _ => Response::new(404).without_content_type(),
     });
     let server_b = Server::new(|req| match req.path.as_str() {
-        "/slow" => Response::html(plain_article()).with_delay(Duration::from_millis(250)),
+        "/slow" => {
+            Response::html(article_html("Article", "")).with_delay(Duration::from_millis(250))
+        }
         _ => Response::new(404).without_content_type(),
     });
     let dir = TestDir::new("cooldown");
@@ -348,9 +347,7 @@ fn content_images_resolve_concurrently_with_preserved_first_appearance_order() {
             )
         })
         .collect::<String>();
-    let page_html = format!(
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Image Concurrency</title></head><body><main><article><h1>Image Concurrency</h1><p>This technical article has enough readable prose for readability extraction to keep it as the main content of the page.</p>{images}<p>Trailing paragraph with additional words so the article is clearly the main content block.</p></article></main></body></html>"
-    );
+    let page_html = article_html("Image Concurrency", &images);
     let page_server = Server::new(move |_| Response::html(page_html.clone()));
     let dir = TestDir::new("image-concurrency");
     let dest = dir.join("dest");
@@ -405,8 +402,9 @@ fn content_images_resolve_concurrently_with_preserved_first_appearance_order() {
 
 #[test]
 fn cross_host_redirects_serialize_on_the_target_host() {
-    let target =
-        Server::new(|_| Response::html(plain_article()).with_delay(Duration::from_millis(200)));
+    let target = Server::new(|_| {
+        Response::html(article_html("Article", "")).with_delay(Duration::from_millis(200))
+    });
     let target_base = target.base();
     let source = Server::new(move |req| match req.path.as_str() {
         "/redir1" | "/redir2" => Response::redirect(302, &format!("{target_base}/target")),
@@ -461,7 +459,7 @@ fn giving_up_on_retry_after_keeps_the_host_cooling_down() {
         "/limited" => Response::new(429)
             .with_header("Content-Type", "text/html")
             .with_header("Retry-After", "2"),
-        "/next" => Response::html(plain_article()),
+        "/next" => Response::html(article_html("Article", "")),
         _ => Response::new(404).without_content_type(),
     });
     let dir = TestDir::new("cooldown-after-give-up");

@@ -7,17 +7,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use common::*;
 
-fn article_html(title: &str, text: &str) -> String {
-    format!(
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>{title}</title></head><body><main><article><h1>{title}</h1><p>{text}</p></article></main></body></html>"
-    )
-}
-
 fn valid_page() -> String {
-    article_html(
-        "Sample Page",
-        "This is a sufficiently long technical article paragraph so that readability keeps it as the main content of the captured page.",
-    )
+    article_html("Sample Page", "")
 }
 
 #[test]
@@ -740,9 +731,10 @@ fn streaming_size_bounds_apply_to_chunked_and_compressed_bodies() {
         "/header-too-big" => {
             Response::html(valid_page()).with_header("Content-Length", "999999999")
         }
-        "/doc-img" => Response::html(
-            "<!DOCTYPE html><html><head><title>Image page</title></head><body><article><h1>Image page</h1><p>This page has enough technical prose for readability to keep the article as the main content of the document.</p><img src=\"/big.png\" alt=\"big image\"></article></body></html>",
-        ),
+        "/doc-img" => Response::html(article_html(
+            "Image page",
+            "<img src=\"/big.png\" alt=\"big image\">",
+        )),
         "/big.png" => {
             let mut body = Vec::with_capacity(MAX_IMAGE + 10);
             body.resize(MAX_IMAGE + 5, b'B');
@@ -835,7 +827,7 @@ fn streaming_size_bounds_apply_to_chunked_and_compressed_bodies() {
     assert_eq!(entry["warnings"], 1);
     assert!(entry["error"].is_null());
     let bundle = dest.join(entry["bundle"].as_str().unwrap());
-    let metadata = read_json(&bundle.join("metadata.json"));
+    let (index_text, metadata, _) = read_bundle(&bundle);
     assert_eq!(metadata["status"], "partial");
     assert_eq!(metadata["assets"], serde_json::json!([]));
     assert_eq!(metadata["warnings"][0]["code"], "image_too_large");
@@ -844,7 +836,6 @@ fn streaming_size_bounds_apply_to_chunked_and_compressed_bodies() {
         !bundle.join("assets").exists(),
         "no assets directory when nothing was saved"
     );
-    let index_text = fs::read_to_string(bundle.join("index.md")).unwrap();
     assert!(index_text.contains(&server.url("/big.png")), "{index_text}");
 }
 

@@ -7,17 +7,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use base64::Engine;
 use common::*;
 
-fn article_with_images(images_html: &str) -> String {
-    format!(
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Image Page</title></head><body><main><article>\
-         <h1>Image Page</h1>\
-         <p>This technical article has enough readable prose for readability extraction to keep it as the main content of the page.</p>\
-         {images_html}\
-         <p>Trailing paragraph with additional words so the article is clearly the main content block.</p>\
-         </article></main></body></html>"
-    )
-}
-
 fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
@@ -33,7 +22,7 @@ fn image_source_selection_dedupe_and_unused_candidates() {
         let host = req.header("host").unwrap_or("127.0.0.1").to_string();
         match path.as_str() {
             "/page" => {
-                let html = article_with_images(
+                let html = article_html("Image Page", 
                     r#"
                     <img src="/img/fallback.png" data-src="/img/lazy.png" alt="lazy">
                     <img src="/img/small.png" srcset="/img/small.png 320w, /img/large.png 1024w, /img/medium.png 640w" alt="widths">
@@ -104,9 +93,8 @@ fn image_source_selection_dedupe_and_unused_candidates() {
     let report = run.json();
     assert_eq!(report["entries"][0]["status"], "complete", "{report}");
     let bundle = dest.join(report["entries"][0]["bundle"].as_str().unwrap());
-    let metadata = read_json(&bundle.join("metadata.json"));
-    let index_text = fs::read_to_string(bundle.join("index.md")).unwrap();
-    let body = parse_index_md(&index_text).body;
+    let (_, metadata, parsed) = read_bundle(&bundle);
+    let body = parsed.body;
 
     let assets = metadata["assets"].as_array().unwrap();
     let selected = [
@@ -194,7 +182,8 @@ fn image_source_selection_dedupe_and_unused_candidates() {
 #[test]
 fn image_media_type_acceptance_extension_precedence_and_redirects() {
     let server = Server::new(|req| match req.path.as_str() {
-        "/page" => Response::html(article_with_images(
+        "/page" => Response::html(article_html(
+            "Image Page",
             r#"
             <img src="/img/octet.png" alt="octet">
             <img src="/img/no-type.jpg" alt="notype">
@@ -256,7 +245,7 @@ fn image_media_type_acceptance_extension_precedence_and_redirects() {
     assert_eq!(entry["retained"], false);
     assert_eq!(entry["warnings"], 3);
     let bundle = dest.join(entry["bundle"].as_str().unwrap());
-    let metadata = read_json(&bundle.join("metadata.json"));
+    let (_, metadata, parsed) = read_bundle(&bundle);
     assert_eq!(metadata["status"], "partial");
     let assets = metadata["assets"].as_array().unwrap();
     assert_eq!(assets.len(), 4, "{assets:#?}");
@@ -320,7 +309,7 @@ fn image_media_type_acceptance_extension_precedence_and_redirects() {
     for warning in warnings {
         assert!(warning.get("url").is_some(), "image warnings carry url");
     }
-    let body = parse_index_md(&fs::read_to_string(bundle.join("index.md")).unwrap()).body;
+    let body = parsed.body;
     assert!(!body.contains("assets/fake"), "{body}");
     assert!(body.contains(&server.url("/img/fake.png")), "{body}");
     assert!(body.contains(&server.url("/img/unknown.bin")), "{body}");
@@ -342,7 +331,8 @@ fn image_media_type_acceptance_extension_precedence_and_redirects() {
 fn page_text_matching_placeholder_token_is_not_rewritten() {
     let pixel = b"\x89PNG\r\n\x1a\nplaceholder-collision-pixel".to_vec();
     let server = Server::new(move |req| match req.path.as_str() {
-        "/page" => Response::html(article_with_images(
+        "/page" => Response::html(article_html(
+            "Image Page",
             r#"<p>Literal token: grubbyhandsassetplaceholder0x end.</p><img src="/img/pixel.png" alt="pixel">"#,
         )),
         "/img/pixel.png" => Response::new(200)
@@ -377,11 +367,10 @@ fn page_text_matching_placeholder_token_is_not_rewritten() {
     let entry = &report["entries"][0];
     assert_eq!(entry["status"], "complete", "{entry}");
     let bundle = dest.join(entry["bundle"].as_str().unwrap());
-    let metadata = read_json(&bundle.join("metadata.json"));
+    let (_, metadata, parsed) = read_bundle(&bundle);
     let assets = metadata["assets"].as_array().unwrap();
     assert_eq!(assets.len(), 1, "{assets:#?}");
     let rel = assets[0]["path"].as_str().unwrap();
-    let parsed = parse_index_md(&fs::read_to_string(bundle.join("index.md")).unwrap());
     assert!(
         parsed
             .body
@@ -401,7 +390,10 @@ fn page_text_matching_placeholder_token_is_not_rewritten() {
 fn data_uri_srcset_candidate_is_saved_and_recorded() {
     let png_data = b"\x89PNG\r\n\x1a\ndata-srcset-png".to_vec();
     let png_uri = format!("data:image/png;base64,{}", b64(&png_data));
-    let html = article_with_images(&format!(r#"<img srcset="{png_uri} 1x" alt="data srcset">"#));
+    let html = article_html(
+        "Image Page",
+        &format!(r#"<img srcset="{png_uri} 1x" alt="data srcset">"#),
+    );
     let server = Server::new(move |req| match req.path.as_str() {
         "/page" => Response::html(html.clone()),
         _ => Response::new(404).without_content_type(),
@@ -434,7 +426,7 @@ fn data_uri_srcset_candidate_is_saved_and_recorded() {
     assert_eq!(entry["status"], "complete", "{entry}");
     assert_eq!(entry["warnings"], 0);
     let bundle = dest.join(entry["bundle"].as_str().unwrap());
-    let metadata = read_json(&bundle.join("metadata.json"));
+    let (_, metadata, parsed) = read_bundle(&bundle);
     assert_eq!(metadata["status"], "complete");
     let assets = metadata["assets"].as_array().unwrap();
     assert_eq!(assets.len(), 1, "{assets:#?}");
@@ -450,7 +442,6 @@ fn data_uri_srcset_candidate_is_saved_and_recorded() {
     assert!(rel.starts_with("assets/image-"), "{rel}");
     assert!(rel.ends_with(".png"), "{rel}");
     assert_eq!(fs::read(bundle.join(rel)).unwrap(), png_data);
-    let parsed = parse_index_md(&fs::read_to_string(bundle.join("index.md")).unwrap());
     assert!(parsed.body.contains(rel), "{}", parsed.body);
     assert!(!parsed.body.contains(&png_uri), "data payload leaked");
     assert!(metadata["warnings"].as_array().unwrap().is_empty());
@@ -462,7 +453,10 @@ fn unpadded_base64_data_uri_is_decoded() {
     let encoded = b64(&data);
     assert!(encoded.ends_with('='), "fixture must need padding");
     let uri = format!("data:image/png;base64,{}", encoded.trim_end_matches('='));
-    let html = article_with_images(&format!(r#"<img src="{uri}" alt="unpadded">"#));
+    let html = article_html(
+        "Image Page",
+        &format!(r#"<img src="{uri}" alt="unpadded">"#),
+    );
     let server = Server::new(move |req| match req.path.as_str() {
         "/page" => Response::html(html.clone()),
         _ => Response::new(404).without_content_type(),
@@ -538,7 +532,7 @@ fn data_uris_blob_and_credentialed_sources_are_bounded_and_classified() {
     let server = Server::new(move |req| match req.path.as_str() {
         "/page" => {
             let host = req.header("host").unwrap();
-            let html = article_with_images(&page_template.replace("__HOST__", host));
+            let html = article_html("Image Page", &page_template.replace("__HOST__", host));
             Response::html(html)
         }
         "/img/ok.png" => Response::new(200)
@@ -577,7 +571,7 @@ fn data_uris_blob_and_credentialed_sources_are_bounded_and_classified() {
     assert_eq!(entry["status"], "partial", "{entry}");
     assert_eq!(entry["warnings"], 5);
     let bundle = dest.join(entry["bundle"].as_str().unwrap());
-    let metadata = read_json(&bundle.join("metadata.json"));
+    let (index_text, metadata, parsed) = read_bundle(&bundle);
     assert_eq!(metadata["status"], "partial");
     let assets = metadata["assets"].as_array().unwrap();
     assert_eq!(assets.len(), 3, "{assets:#?}");
@@ -640,8 +634,6 @@ fn data_uris_blob_and_credentialed_sources_are_bounded_and_classified() {
     assert_eq!(warnings[4]["code"], "image_unsupported_source");
     assert_eq!(warnings[4]["url"], cred_url);
 
-    let index_text = fs::read_to_string(bundle.join("index.md")).unwrap();
-    let parsed = parse_index_md(&index_text);
     let body = &parsed.body;
     let plain_marker = format!(
         "[image omitted: data:text/plain; sha256:{}]",
@@ -688,13 +680,16 @@ fn image_fetches_obey_retry_policy_and_redirect_limits() {
     let flaky = Arc::new(AtomicUsize::new(0));
     let flaky_for_handler = flaky.clone();
     let server = Server::new(move |req| match req.path.as_str() {
-        "/page-retry" => Response::html(article_with_images(
+        "/page-retry" => Response::html(article_html(
+            "Image Page",
             r#"<img src="/img/flaky.png" alt="flaky">"#,
         )),
-        "/page-fail" => Response::html(article_with_images(
+        "/page-fail" => Response::html(article_html(
+            "Image Page",
             r#"<img src="/img/always503.png" alt="always failing">"#,
         )),
-        "/page-loop" => Response::html(article_with_images(
+        "/page-loop" => Response::html(article_html(
+            "Image Page",
             r#"<img src="/img/loop.png" alt="loop">"#,
         )),
         "/img/flaky.png" => {
@@ -818,7 +813,8 @@ fn image_fetches_obey_retry_policy_and_redirect_limits() {
 #[test]
 fn non_ascii_image_sources_are_resolved_without_panicking() {
     let server = Server::new(|req| match req.path.as_str() {
-        "/page" => Response::html(article_with_images(
+        "/page" => Response::html(article_html(
+            "Image Page",
             r#"<p><img src="图片.png" alt="unicode"></p>"#,
         )),
         _ => Response::new(200)
@@ -851,7 +847,7 @@ fn non_ascii_image_sources_are_resolved_without_panicking() {
     let report = run.json();
     assert_eq!(report["entries"][0]["status"], "complete", "{report}");
     let bundle = dest.join(report["entries"][0]["bundle"].as_str().unwrap());
-    let metadata = read_json(&bundle.join("metadata.json"));
+    let (index_text, metadata, _) = read_bundle(&bundle);
     let assets = metadata["assets"].as_array().unwrap();
     assert_eq!(assets.len(), 1, "{assets:#?}");
     let asset_url = assets[0]["url"].as_str().unwrap();
@@ -859,7 +855,6 @@ fn non_ascii_image_sources_are_resolved_without_panicking() {
         asset_url.starts_with(&server.base()) && asset_url.contains("%E5%9B%BE%E7%89%87.png"),
         "{asset_url}"
     );
-    let index_text = fs::read_to_string(bundle.join("index.md")).unwrap();
     assert!(index_text.contains(assets[0]["path"].as_str().unwrap()));
 }
 
@@ -869,10 +864,10 @@ fn oversized_data_image_is_bounded_in_outputs() {
     let uri = format!("data:image/png;base64,{}", b64(&big));
     let uri_for_handler = uri.clone();
     let server = Server::new(move |req| match req.path.as_str() {
-        "/page" => Response::html(article_with_images(&format!(
-            r#"<img src="{}" alt="huge inline">"#,
-            uri_for_handler
-        ))),
+        "/page" => Response::html(article_html(
+            "Image Page",
+            &format!(r#"<img src="{}" alt="huge inline">"#, uri_for_handler),
+        )),
         _ => Response::new(404).without_content_type(),
     });
     let dir = TestDir::new("oversized-data");
@@ -903,7 +898,7 @@ fn oversized_data_image_is_bounded_in_outputs() {
     assert_eq!(entry["status"], "partial", "{entry}");
     assert_eq!(entry["warnings"], 1);
     let bundle = dest.join(entry["bundle"].as_str().unwrap());
-    let metadata = read_json(&bundle.join("metadata.json"));
+    let (index_text, metadata, _) = read_bundle(&bundle);
     assert_eq!(metadata["assets"], serde_json::json!([]));
     assert!(!bundle.join("assets").exists());
     let bounded_id = format!(
@@ -912,7 +907,6 @@ fn oversized_data_image_is_bounded_in_outputs() {
     );
     assert_eq!(metadata["warnings"][0]["code"], "image_too_large");
     assert_eq!(metadata["warnings"][0]["url"], bounded_id);
-    let index_text = fs::read_to_string(bundle.join("index.md")).unwrap();
     let marker = format!(
         "[image omitted: data:image/png; sha256:{}]",
         &sha256_hex(uri.as_bytes())[..16]
@@ -954,11 +948,14 @@ fn capture_page(server: &Server, dir: &TestDir) -> (CliRun, std::path::PathBuf) 
 #[test]
 fn image_media_type_aliases_are_accepted_and_canonicalized() {
     let jpg_data_uri = format!("data:image/jpg;base64,{}", b64(b"data-jpg-bytes"));
-    let page = article_with_images(&format!(
-        r#"<img src="/img/a" alt="jpg"><img src="/img/b" alt="pjpeg">
+    let page = article_html(
+        "Image Page",
+        &format!(
+            r#"<img src="/img/a" alt="jpg"><img src="/img/b" alt="pjpeg">
            <img src="/img/c" alt="x-png"><img src="/img/d" alt="svg">
            <img src="{jpg_data_uri}" alt="data jpg">"#
-    ));
+        ),
+    );
     let server = Server::new(move |req| {
         let (media_type, body): (&str, &[u8]) = match req.path.as_str() {
             "/page" => return Response::html(page.clone()),
@@ -1014,11 +1011,14 @@ fn image_media_type_aliases_are_accepted_and_canonicalized() {
 fn failed_destinations_are_wrapped_and_data_links_are_bounded() {
     let link_payload = b64(b"secret linked data payload that must not be copied");
     let data_link = format!("data:text/plain;base64,{link_payload}");
-    let page = article_with_images(&format!(
-        r#"<img src="blob:https://example.com/odd id) (1" alt="blob">
+    let page = article_html(
+        "Image Page",
+        &format!(
+            r#"<img src="blob:https://example.com/odd id) (1" alt="blob">
            <img src="ftp://example.com/odd)name.png" alt="ftp">
            <p>Download the <a href="{data_link}">attached notes</a> for details.</p>"#
-    ));
+        ),
+    );
     let server = Server::new(move |req| match req.path.as_str() {
         "/page" => Response::html(page.clone()),
         _ => Response::new(404).without_content_type(),
@@ -1032,9 +1032,8 @@ fn failed_destinations_are_wrapped_and_data_links_are_bounded() {
         run.stdout,
         run.stderr
     );
-    let metadata = read_json(&bundle.join("metadata.json"));
-    let index_text = fs::read_to_string(bundle.join("index.md")).unwrap();
-    let body = parse_index_md(&index_text).body;
+    let (index_text, metadata, parsed) = read_bundle(&bundle);
+    let body = parsed.body;
     let warnings = metadata["warnings"].as_array().unwrap();
     assert_eq!(warnings.len(), 2, "{warnings:#?}");
     for warning in warnings {

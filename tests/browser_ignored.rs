@@ -15,10 +15,6 @@ use std::time::{Duration, Instant};
 
 use common::*;
 
-fn rendered_article_html() -> String {
-    "<!DOCTYPE html><html><head><title>Static</title></head><body><main><article><h1>Static Page</h1><p>This static HTML article has enough technical prose for readability extraction to keep it as the main content block of the browser capture.</p></article></main></body></html>".to_string()
-}
-
 #[test]
 #[ignore = "requires installed Playwright chromium; run `grubby-hands install-browser chromium` first"]
 fn auto_js_shell_fallback_captures_rendered_dom_and_content_image() {
@@ -71,7 +67,7 @@ fn auto_js_shell_fallback_captures_rendered_dom_and_content_image() {
     assert_eq!(entry["status"], "complete", "{entry}");
     assert_eq!(entry["retained"], false);
     let bundle = dest.join(entry["bundle"].as_str().unwrap());
-    let metadata = read_json(&bundle.join("metadata.json"));
+    let (index_text, metadata, _) = read_bundle(&bundle);
     assert_eq!(metadata["fetch"]["mode"], "browser");
     assert_eq!(metadata["fetch"]["browser"], "chromium");
     assert_eq!(metadata["fetch"]["render_reason"], "js_shell");
@@ -84,7 +80,6 @@ fn auto_js_shell_fallback_captures_rendered_dom_and_content_image() {
         raw.contains(r#"<div id="root"><article>"#),
         "raw.html must contain the rendered DOM inside #root: {raw}"
     );
-    let index_text = fs::read_to_string(bundle.join("index.md")).unwrap();
     assert!(
         index_text.contains("Rendered App") || index_text.contains("Rendered client-side"),
         "{index_text}"
@@ -107,7 +102,7 @@ fn auto_js_shell_fallback_captures_rendered_dom_and_content_image() {
 #[ignore = "requires installed Playwright chromium; run `grubby-hands install-browser chromium` first"]
 fn forced_render_skips_http_prefetch_and_records_forced() {
     let server = Server::new(|req| match req.path.as_str() {
-        "/page" => Response::html(rendered_article_html()),
+        "/page" => Response::html(article_html("Static Page", "")),
         _ => Response::new(404).without_content_type(),
     });
     let dir = TestDir::new("real-browser-forced");
@@ -458,7 +453,7 @@ fn forced_render_credential_bearing_final_url_fails_credentials_in_url() {
             let host = req.header("host").unwrap_or("127.0.0.1").to_string();
             Response::redirect(302, &format!("http://user:pass@{host}/final"))
         }
-        "/final" => Response::html(rendered_article_html()),
+        "/final" => Response::html(article_html("Static Page", "")),
         _ => Response::new(404).without_content_type(),
     });
     let dir = TestDir::new("real-browser-credentials");
@@ -501,7 +496,7 @@ fn forced_render_failure_retains_prior_bundle_without_http_fallback() {
         "/retain" => {
             let n = call_for_server.fetch_add(1, Ordering::SeqCst);
             if n == 0 {
-                Response::html(rendered_article_html())
+                Response::html(article_html("Static Page", ""))
             } else {
                 Response::new(404)
                     .with_header("Content-Type", "text/html")
@@ -581,7 +576,9 @@ fn forced_render_failure_retains_prior_bundle_without_http_fallback() {
 #[ignore = "requires installed Playwright chromium; run `grubby-hands install-browser chromium` first"]
 fn navigation_timeout_fails_while_settle_expiry_captures_current_dom() {
     let server = Server::new(|req| match req.path.as_str() {
-        "/hang" => Response::html(rendered_article_html()).with_delay(Duration::from_secs(5)),
+        "/hang" => {
+            Response::html(article_html("Static Page", "")).with_delay(Duration::from_secs(5))
+        }
         "/settle" => Response::html(
             r#"<!DOCTYPE html><html><head><title>Settle</title></head><body><main><article><h1>Settle Page</h1>
             <p>Initial rendered content with enough technical prose for extraction while a timer keeps changing the DOM.</p>
@@ -924,7 +921,7 @@ fn browser_captures_use_fresh_contexts_sequentially() {
 #[test]
 #[ignore = "opt-in: requires installed firefox; run `grubby-hands install-browser firefox` first"]
 fn forced_render_firefox_records_engine() {
-    let server = Server::new(|_| Response::html(rendered_article_html()));
+    let server = Server::new(|_| Response::html(article_html("Static Page", "")));
     let dir = TestDir::new("real-browser-firefox");
     let dest = dir.join("dest");
     let run = run_cli(
@@ -963,7 +960,7 @@ fn forced_render_firefox_records_engine() {
 #[test]
 #[ignore = "opt-in: requires installed webkit; run `grubby-hands install-browser webkit` first"]
 fn forced_render_webkit_records_engine() {
-    let server = Server::new(|_| Response::html(rendered_article_html()));
+    let server = Server::new(|_| Response::html(article_html("Static Page", "")));
     let dir = TestDir::new("real-browser-webkit");
     let dest = dir.join("dest");
     let run = run_cli(
@@ -1023,7 +1020,7 @@ fn install_browser_cli_succeeds_and_smoke_tests() {
 #[test]
 #[ignore = "requires installed Playwright browsers"]
 fn missing_engine_outcome_uses_empty_browser_cache() {
-    let server = Server::new(|_| Response::html(rendered_article_html()));
+    let server = Server::new(|_| Response::html(article_html("Static Page", "")));
     let dir = TestDir::new("real-browser-missing");
     let cache = dir.join("empty-browsers");
     fs::create_dir_all(&cache).unwrap();

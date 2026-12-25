@@ -4,17 +4,6 @@ use std::fs;
 
 use common::*;
 
-fn read_bundle_index(
-    dest: &std::path::Path,
-    report: &serde_json::Value,
-) -> (String, serde_json::Value, ParsedMarkdown) {
-    let bundle = dest.join(report["entries"][0]["bundle"].as_str().unwrap());
-    let metadata = read_json(&bundle.join("metadata.json"));
-    let index_text = fs::read_to_string(bundle.join("index.md")).unwrap();
-    let parsed = parse_index_md(&index_text);
-    (index_text, metadata, parsed)
-}
-
 #[test]
 fn full_mode_keeps_body_ui_but_strips_non_content_and_inline_hidden() {
     let html = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Full Capture</title></head><body>

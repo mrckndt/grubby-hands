@@ -10,12 +10,6 @@ use grubby_hands::{
     EntryErrorCode, EntryStatus, RenderMode, RunErrorCode, RunErrorInfo,
 };
 
-fn article_html(title: &str) -> String {
-    format!(
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>{title}</title></head><body><main><article><h1>{title}</h1><p>This is a technical library fixture article with enough readable prose for readability extraction to keep it as the main content block.</p></article></main></body></html>"
-    )
-}
-
 fn quiet_config(dest: &Path) -> CaptureConfig {
     CaptureConfig::new(dest)
         .with_render_mode(RenderMode::Never)
@@ -91,7 +85,7 @@ async fn async_capture_writes_bundle_and_returns_report() {
     let bundle = dest.join(&bundle_name);
     let raw = fs::read(bundle.join("raw.html")).unwrap();
     assert!(raw.starts_with(b"<!DOCTYPE html>"));
-    let metadata = read_json(&bundle.join("metadata.json"));
+    let (_, metadata, parsed) = read_bundle(&bundle);
     assert_eq!(metadata["schema_version"], 1);
     assert_eq!(metadata["status"], "complete");
     assert_eq!(metadata["source_url"], url);
@@ -109,8 +103,6 @@ async fn async_capture_writes_bundle_and_returns_report() {
         fs::read(bundle.join(assets[0]["path"].as_str().unwrap())).unwrap(),
         png
     );
-    let index_text = fs::read_to_string(bundle.join("index.md")).unwrap();
-    let parsed = parse_index_md(&index_text);
     assert_eq!(
         parsed.frontmatter.get("title").map(String::as_str),
         Some("Library Page")
@@ -120,7 +112,7 @@ async fn async_capture_writes_bundle_and_returns_report() {
 
 #[tokio::test]
 async fn relative_destination_display_is_lexically_normalized() {
-    let server = Server::new(|_| Response::html(article_html("Relative")));
+    let server = Server::new(|_| Response::html(article_html("Relative", "")));
     let dir = TestDir::new("library-relative-dest");
     let raw_dest = dir.join("nested/../dest/./sub");
     let config = quiet_config(&raw_dest);
@@ -137,8 +129,8 @@ async fn relative_destination_display_is_lexically_normalized() {
 #[tokio::test]
 async fn capture_one_returns_single_entry_report_without_writing_root_manifest() {
     let server = Server::new(|req| match req.path.as_str() {
-        "/one" => Response::html(article_html("One")),
-        "/two" => Response::html(article_html("Two")),
+        "/one" => Response::html(article_html("One", "")),
+        "/two" => Response::html(article_html("Two", "")),
         _ => Response::new(404).without_content_type(),
     });
     let dir = TestDir::new("library-one");
@@ -167,7 +159,7 @@ async fn capture_one_returns_single_entry_report_without_writing_root_manifest()
 
 #[test]
 fn blocking_facade_works_from_synchronous_code() {
-    let server = Server::new(|_| Response::html(article_html("Sync")));
+    let server = Server::new(|_| Response::html(article_html("Sync", "")));
     let dir = TestDir::new("library-blocking-sync");
     let dest = dir.join("dest");
     let config = quiet_config(&dest);
@@ -180,13 +172,13 @@ fn blocking_facade_works_from_synchronous_code() {
     assert!(bundle.join("index.md").is_file());
     assert_eq!(
         fs::read(bundle.join("raw.html")).unwrap(),
-        article_html("Sync").into_bytes()
+        article_html("Sync", "").into_bytes()
     );
 }
 
 #[tokio::test]
 async fn blocking_facade_works_inside_active_tokio_runtime_without_panicking() {
-    let server = Server::new(|_| Response::html(article_html("InRuntime")));
+    let server = Server::new(|_| Response::html(article_html("InRuntime", "")));
     let dir = TestDir::new("library-blocking-runtime");
     let dest = dir.join("dest");
     let config = quiet_config(&dest);
@@ -202,7 +194,7 @@ async fn blocking_facade_works_inside_active_tokio_runtime_without_panicking() {
 
 #[tokio::test]
 async fn config_and_input_errors_are_typed_and_have_no_side_effects() {
-    let server = Server::new(|_| Response::html(article_html("Unused")));
+    let server = Server::new(|_| Response::html(article_html("Unused", "")));
     let dir = TestDir::new("library-config-errors");
     let dest = dir.join("dest");
     let server_url = server.url("/x");
@@ -270,7 +262,7 @@ async fn config_and_input_errors_are_typed_and_have_no_side_effects() {
 #[tokio::test]
 async fn per_url_failures_are_entries_and_run_level_errors_carry_partial_reports() {
     let server = Server::new(|req| match req.path.as_str() {
-        "/good" => Response::html(article_html("Good")),
+        "/good" => Response::html(article_html("Good", "")),
         "/missing" => Response::new(404).with_header("Content-Type", "text/html"),
         _ => Response::new(404).without_content_type(),
     });
@@ -320,7 +312,7 @@ async fn per_url_failures_are_entries_and_run_level_errors_carry_partial_reports
 async fn runs_sharing_destination_serialize_and_different_destinations_run_concurrently() {
     let server = Server::new(|req| match req.path.as_str() {
         "/a" | "/b" | "/c" | "/d" => {
-            Response::html(article_html("Concurrency")).with_delay(Duration::from_millis(220))
+            Response::html(article_html("Concurrency", "")).with_delay(Duration::from_millis(220))
         }
         _ => Response::new(404).without_content_type(),
     });
@@ -528,7 +520,7 @@ async fn http_only_build_auto_behaves_http_only_and_selection_is_inert() {
     let server = Server::new(move |req| match req.path.as_str() {
         "/shell-usable" => Response::html(shell_usable),
         "/shell-unusable" => Response::html(shell_unusable),
-        "/plain" => Response::html(article_html("Plain")),
+        "/plain" => Response::html(article_html("Plain", "")),
         _ => Response::new(404).without_content_type(),
     });
     let dir = TestDir::new("library-http-only");

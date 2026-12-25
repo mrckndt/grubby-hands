@@ -10,10 +10,6 @@ use std::time::{Duration, Instant};
 
 use common::*;
 
-fn article_html() -> String {
-    "<!DOCTYPE html><html><head><title>Bundle Page</title></head><body><main><article><h1>Bundle Page</h1><p>This technical article has enough readable prose for readability extraction to keep it as the main content of the captured bundle page.</p></article></main></body></html>".to_string()
-}
-
 fn bundle_name_for(server: &Server, path: &str) -> String {
     let url = server.url(path);
     let slug = path
@@ -94,9 +90,9 @@ fn write_foreign_bundle_with_metadata(
 #[test]
 fn foreign_collision_at_preflight_fails_without_requests_and_leaves_targets_untouched() {
     let server = Server::new(|req| match req.path.as_str() {
-        "/good" => Response::html(article_html()),
+        "/good" => Response::html(article_html("Bundle Page", "")),
         "/page" | "/other" | "/missing-files" | "/schema" | "/wrong-url" | "/bad-json"
-        | "/bad-asset" => Response::html(article_html()),
+        | "/bad-asset" => Response::html(article_html("Bundle Page", "")),
         _ => Response::new(404).without_content_type(),
     });
     let dir = TestDir::new("collisions");
@@ -294,7 +290,7 @@ fn revalidation_collision_when_target_changes_mid_run() {
     let server = Server::new(move |_req| {
         let call = state_for_server.fetch_add(1, Ordering::SeqCst);
         if call == 0 {
-            Response::html(article_html())
+            Response::html(article_html("Bundle Page", ""))
         } else {
             let (dest, bundle) = context_for_server.lock().unwrap().clone().unwrap();
             let target = dest.join(&bundle);
@@ -304,7 +300,7 @@ fn revalidation_collision_when_target_changes_mid_run() {
             )
             .unwrap();
             fs::write(target.join("tamper.txt"), b"tampered").unwrap();
-            Response::html(article_html().replace("Bundle Page", "Updated Page"))
+            Response::html(article_html("Updated Page", ""))
         }
     });
     let url = server.url("/page");
@@ -386,7 +382,7 @@ fn revalidation_collision_when_target_changes_mid_run() {
 
 #[test]
 fn orphan_recovery_restores_removes_and_leaves_other_entries_untouched() {
-    let server = Server::new(|_| Response::html(article_html()));
+    let server = Server::new(|_| Response::html(article_html("Bundle Page", "")));
     let dir = TestDir::new("orphans-cli");
     let dest = dir.join("dest");
     fs::create_dir_all(&dest).unwrap();
@@ -501,7 +497,7 @@ fn orphan_recovery_restores_removes_and_leaves_other_entries_untouched() {
 
 #[test]
 fn destination_lock_contention_waits_then_succeeds() {
-    let server = Server::new(|_| Response::html(article_html()));
+    let server = Server::new(|_| Response::html(article_html("Bundle Page", "")));
     let dir = TestDir::new("lock-contention");
     let dest = dir.join("dest");
     fs::create_dir_all(&dest).unwrap();
@@ -569,7 +565,7 @@ fn destination_lock_contention_waits_then_succeeds() {
 
 #[test]
 fn root_manifest_named_directory_is_untouched_and_run_succeeds() {
-    let server = Server::new(|_| Response::html(article_html()));
+    let server = Server::new(|_| Response::html(article_html("Bundle Page", "")));
     let dir = TestDir::new("manifest-named-dir");
     let dest = dir.join("dest");
     fs::create_dir_all(&dest).unwrap();
@@ -617,7 +613,7 @@ fn root_manifest_named_directory_is_untouched_and_run_succeeds() {
 #[test]
 fn bundle_failures_on_read_only_destination_preserve_legacy_manifest_file() {
     use std::os::unix::fs::PermissionsExt;
-    let server = Server::new(|_| Response::html(article_html()));
+    let server = Server::new(|_| Response::html(article_html("Bundle Page", "")));
     let dir = TestDir::new("readonly-dest");
     let dest = dir.join("dest");
     fs::create_dir_all(&dest).unwrap();
@@ -677,11 +673,12 @@ fn retention_keeps_last_good_bundle_and_partial_replaces_it() {
             // 1: retryable failure exhausted immediately
             1 => Response::new(503).with_header("Content-Type", "text/html"),
             // 2: valid plain article
-            2 => Response::html(article_html()),
+            2 => Response::html(article_html("Bundle Page", "")),
             // 3: article with a failing image -> partial replacement
-            3 => Response::html(
-                "<!DOCTYPE html><html><head><title>Image Page</title></head><body><main><article><h1>Image Page</h1><p>This technical article has enough readable prose for readability extraction and references one missing image.</p><img src=\"/missing.png\" alt=\"missing\"><p>Trailing paragraph with enough words for the article extraction.</p></article></main></body></html>",
-            ),
+            3 => Response::html(article_html(
+                "Image Page",
+                "<img src=\"/missing.png\" alt=\"missing\">",
+            )),
             // 4: unusable non-shell page
             _ => Response::html(
                 "<!DOCTYPE html><html><head><title>Empty</title></head><body></body></html>",
@@ -886,7 +883,7 @@ fn missing_browser_engine_is_auto_fallback_and_forced_render_failure() {
 
     let usable = shell_usable_html();
     let unusable = shell_unusable_html();
-    let plain = article_html();
+    let plain = article_html("Bundle Page", "");
     let server = Server::new(move |req| match req.path.as_str() {
         "/plain" => Response::html(plain.clone()),
         "/shell-usable" => Response::html(usable.clone()),
