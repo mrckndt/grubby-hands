@@ -46,21 +46,14 @@ pub(crate) enum RequestKind {
     Asset,
 }
 
-impl RequestKind {
-    fn is_page(self) -> bool {
-        matches!(self, Self::Page)
-    }
-}
-
 #[derive(Debug, Default)]
 struct HostState {
     cooldown_until: Option<Instant>,
     next_page_start: Option<Instant>,
 }
 
-struct HostSched {
-    gate: Arc<tokio::sync::Mutex<HostState>>,
-}
+/// Capacity-one per-host gate guarding that host's cooldown and page spacing.
+type HostGate = Arc<tokio::sync::Mutex<HostState>>;
 
 /// A held scheduler slot: one global permit plus the capacity-one host gate.
 pub(crate) struct RequestPermit {
@@ -83,7 +76,7 @@ impl RequestPermit {
 
 impl Drop for RequestPermit {
     fn drop(&mut self) {
-        if self.kind.is_page() {
+        if self.kind == RequestKind::Page {
             self.gate.next_page_start = Some(Instant::now() + self.delay);
         }
     }
@@ -92,7 +85,7 @@ impl Drop for RequestPermit {
 /// Shared scheduler with global permits and capacity-one per-host gates.
 pub(crate) struct Scheduler {
     global: Arc<Semaphore>,
-    hosts: Mutex<HashMap<String, Arc<HostSched>>>,
+    hosts: Mutex<HashMap<String, HostGate>>,
     delay: Duration,
     concurrency: usize,
 }
@@ -113,31 +106,24 @@ impl Scheduler {
         self.concurrency
     }
 
-    fn host_for(&self, key: &str) -> Arc<HostSched> {
+    fn host_gate(&self, key: &str) -> HostGate {
         let mut hosts = match self.hosts.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        hosts
-            .entry(key.to_string())
-            .or_insert_with(|| {
-                Arc::new(HostSched {
-                    gate: Arc::new(tokio::sync::Mutex::new(HostState::default())),
-                })
-            })
-            .clone()
+        hosts.entry(key.to_string()).or_default().clone()
     }
 
     /// Acquire the global permit and host gate, waiting for host cooldown and
     /// (for page requests) completion-to-start page spacing without holding permits.
     pub(crate) async fn acquire(self: &Arc<Self>, url: &Url, kind: RequestKind) -> RequestPermit {
-        let host = self.host_for(&host_key(url));
+        let host = self.host_gate(&host_key(url));
         loop {
-            let gate = host.gate.clone().lock_owned().await;
+            let gate = host.clone().lock_owned().await;
             let now = Instant::now();
             let ready_at = {
                 let mut at = gate.cooldown_until;
-                if kind.is_page()
+                if kind == RequestKind::Page
                     && let Some(page_at) = gate.next_page_start
                 {
                     at = Some(match at {
@@ -185,10 +171,6 @@ pub(crate) fn parse_retry_after_at(value: &str, now: SystemTime) -> Option<Durat
     }
 }
 
-fn parse_retry_after_header(value: &str) -> Option<Duration> {
-    parse_retry_after_at(value, SystemTime::now())
-}
-
 /// Backoff before the first retry when the server sent no `Retry-After`.
 pub(crate) const BACKOFF_BASE: Duration = Duration::from_secs(1);
 /// Upper bound for any jittered backoff delay.
@@ -204,14 +186,6 @@ pub(crate) fn backoff_delay(failed_attempt: u32) -> Duration {
     (exponential.min(BACKOFF_CAP).saturating_mul(jitter_pct) / 100).min(BACKOFF_CAP)
 }
 
-/// Keep the host cooling down for the server's `Retry-After` (capped) when the run
-/// gives up on a retryable response, so later same-host requests do not fire at once.
-fn cool_down_after_give_up(permit: &mut RequestPermit, retry_after: Option<Duration>) {
-    if let Some(delay) = retry_after {
-        permit.set_cooldown(delay.min(MAX_RETRY_AFTER));
-    }
-}
-
 fn next_retry_delay(attempt: u32, retry_after: Option<Duration>) -> Option<Duration> {
     match retry_after {
         Some(delay) if delay > MAX_RETRY_AFTER => None,
@@ -220,7 +194,7 @@ fn next_retry_delay(attempt: u32, retry_after: Option<Duration>) -> Option<Durat
     }
 }
 
-/// A fully fetched HTML page.
+/// A fully fetched HTTP response.
 #[derive(Debug, Clone)]
 pub(crate) struct PageResponse {
     /// Final URL after manual redirects (fragment removed).
@@ -233,14 +207,14 @@ pub(crate) struct PageResponse {
     pub body: Vec<u8>,
 }
 
-/// Failure of a plain HTTP page fetch, with the final URL when one was reached.
+/// Failure of a plain HTTP fetch, with the final URL when one was reached.
 #[derive(Debug, Clone)]
 pub(crate) struct PageFetchFailure {
     pub error: PageFetchError,
     pub final_url: Option<String>,
 }
 
-/// Failure of a plain HTTP page fetch.
+/// Failure of a plain HTTP fetch.
 #[derive(Debug, Clone)]
 pub(crate) enum PageFetchError {
     HttpStatus { status: u16, reason: String },
@@ -310,6 +284,28 @@ pub(crate) enum ImageFetchError {
     TooLarge,
 }
 
+impl From<PageFetchError> for ImageFetchError {
+    fn from(error: PageFetchError) -> Self {
+        match error {
+            PageFetchError::BodyTooLarge => Self::TooLarge,
+            PageFetchError::UnsupportedMediaType(detail) => Self::DownloadFailed(format!(
+                "image response has non-image media type ({detail})"
+            )),
+            other => Self::DownloadFailed(other.to_entry_error().message),
+        }
+    }
+}
+
+/// What one fetch accepts: its scheduler kind, its body bound, and a media type rule
+/// that maps the final URL and media type essence to accepted metadata.
+struct FetchRule<A> {
+    kind: RequestKind,
+    limit: usize,
+    accept: fn(&Url, &str) -> Option<A>,
+}
+
+type Fetched<A> = Result<(PageResponse, A), PageFetchFailure>;
+
 #[derive(Debug, Clone)]
 struct RetryableFailure {
     status: Option<u16>,
@@ -319,52 +315,24 @@ struct RetryableFailure {
 }
 
 impl RetryableFailure {
-    fn request_failed(reason: String, final_url: Option<String>) -> Self {
+    fn request_failed(reason: String) -> Self {
         Self {
             status: None,
             reason,
             retry_after: None,
-            final_url,
+            final_url: None,
         }
     }
 }
 
-enum Hop {
+enum Hop<A> {
     Redirect(String),
-    Complete {
-        status: u16,
-        content_type: Option<String>,
-        body: Vec<u8>,
-    },
+    Done(Fetched<A>),
     Retryable(RetryableFailure),
-    Terminal {
-        error: PageFetchError,
-        final_url: Option<String>,
-    },
 }
 
-enum AttemptOutcome {
-    Complete(PageResponse),
-    Terminal {
-        error: PageFetchError,
-        final_url: Option<String>,
-    },
-    Retryable {
-        failure: RetryableFailure,
-        permit: RequestPermit,
-    },
-}
-
-enum ImageHop {
-    Redirect(String),
-    Complete(ImageData),
-    Retryable(RetryableFailure),
-    Terminal(ImageFetchError),
-}
-
-enum ImageAttemptOutcome {
-    Complete(ImageData),
-    Terminal(ImageFetchError),
+enum AttemptOutcome<A> {
+    Done(Fetched<A>),
     Retryable {
         failure: RetryableFailure,
         permit: RequestPermit,
@@ -399,123 +367,135 @@ impl HttpClient {
         scheduler: &Arc<Scheduler>,
         source_url: &Url,
     ) -> Result<PageResponse, PageFetchFailure> {
-        let mut attempt: u32 = 0;
-        loop {
-            match self.fetch_page_attempt(scheduler, source_url).await {
-                AttemptOutcome::Complete(page) => return Ok(page),
-                AttemptOutcome::Terminal { error, final_url } => {
-                    return Err(PageFetchFailure { error, final_url });
-                }
-                AttemptOutcome::Retryable {
-                    failure,
-                    mut permit,
-                } => {
-                    if attempt >= self.retries {
-                        let final_url = failure.final_url.clone();
-                        cool_down_after_give_up(&mut permit, failure.retry_after);
-                        drop(permit);
-                        return Err(PageFetchFailure {
-                            error: retryable_to_terminal(failure),
-                            final_url,
-                        });
-                    }
-                    let Some(delay) = next_retry_delay(attempt, failure.retry_after) else {
-                        let final_url = failure.final_url.clone();
-                        cool_down_after_give_up(&mut permit, failure.retry_after);
-                        drop(permit);
-                        return Err(PageFetchFailure {
-                            error: PageFetchError::RetryAfterTooLong {
-                                status: failure.status.unwrap_or(0),
-                            },
-                            final_url,
-                        });
-                    };
-                    permit.set_cooldown(delay);
-                    drop(permit);
-                    // Wait out the retry delay before restarting from the original URL,
-                    // which may be a different host than the failed final redirect hop.
-                    tokio::time::sleep(delay).await;
-                    attempt += 1;
-                }
-            }
-        }
+        let rule = FetchRule {
+            kind: RequestKind::Page,
+            limit: MAX_HTML_BYTES,
+            accept: |_, essence| is_html_media_type(essence).then_some(()),
+        };
+        let (page, ()) = self.fetch(scheduler, source_url, &rule).await?;
+        Ok(page)
     }
 
-    async fn fetch_page_attempt(
+    /// Fetch a content image under the same redirect, retry, timeout and size policy
+    /// as pages, through the shared scheduler gates.
+    pub(crate) async fn fetch_image(
         &self,
         scheduler: &Arc<Scheduler>,
         source_url: &Url,
-    ) -> AttemptOutcome {
+    ) -> Result<ImageData, ImageFetchError> {
+        let rule = FetchRule {
+            kind: RequestKind::Asset,
+            limit: MAX_IMAGE_BYTES,
+            accept: image_type,
+        };
+        let (response, (media_type, extension)) = self
+            .fetch(scheduler, source_url, &rule)
+            .await
+            .map_err(|failure| ImageFetchError::from(failure.error))?;
+        Ok(ImageData {
+            bytes: response.body,
+            media_type,
+            extension,
+        })
+    }
+
+    /// Retry loop: restart from the original URL after each retryable attempt.
+    async fn fetch<A>(
+        &self,
+        scheduler: &Arc<Scheduler>,
+        source_url: &Url,
+        rule: &FetchRule<A>,
+    ) -> Fetched<A> {
+        let mut attempt: u32 = 0;
+        loop {
+            let (failure, mut permit) = match self.attempt(scheduler, source_url, rule).await {
+                AttemptOutcome::Done(result) => return result,
+                AttemptOutcome::Retryable { failure, permit } => (failure, permit),
+            };
+            let RetryableFailure {
+                status,
+                reason,
+                retry_after,
+                final_url,
+            } = failure;
+            let error = if attempt >= self.retries {
+                match status {
+                    Some(status) => PageFetchError::HttpStatus { status, reason },
+                    None => PageFetchError::RequestFailed(reason),
+                }
+            } else if let Some(delay) = next_retry_delay(attempt, retry_after) {
+                permit.set_cooldown(delay);
+                drop(permit);
+                // Wait out the retry delay before restarting from the original URL,
+                // which may be a different host than the failed final redirect hop.
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+                continue;
+            } else {
+                PageFetchError::RetryAfterTooLong {
+                    status: status.unwrap_or(0),
+                }
+            };
+            // Giving up: keep the host cooling down for the server's Retry-After
+            // (capped) so later same-host requests do not fire at once.
+            if let Some(delay) = retry_after {
+                permit.set_cooldown(delay.min(MAX_RETRY_AFTER));
+            }
+            return Err(PageFetchFailure { error, final_url });
+        }
+    }
+
+    /// One attempt: follow manual redirects hop by hop, each under its own permit.
+    async fn attempt<A>(
+        &self,
+        scheduler: &Arc<Scheduler>,
+        source_url: &Url,
+        rule: &FetchRule<A>,
+    ) -> AttemptOutcome<A> {
+        let terminal = |error| {
+            AttemptOutcome::Done(Err(PageFetchFailure {
+                error,
+                final_url: None,
+            }))
+        };
         let mut current = source_url.clone();
         current.set_fragment(None);
         let mut redirects: u32 = 0;
         loop {
-            let permit = scheduler.acquire(&current, RequestKind::Page).await;
-            let hop = self.perform_page_hop(&current).await;
-            match hop {
-                Hop::Complete {
-                    status,
-                    content_type,
-                    body,
-                } => {
-                    drop(permit);
-                    return AttemptOutcome::Complete(PageResponse {
-                        final_url: current.clone(),
-                        status,
-                        content_type,
-                        body,
-                    });
-                }
-                Hop::Retryable(failure) => {
-                    return AttemptOutcome::Retryable { failure, permit };
-                }
-                Hop::Terminal { error, final_url } => {
-                    drop(permit);
-                    return AttemptOutcome::Terminal { error, final_url };
-                }
-                Hop::Redirect(location) => {
-                    drop(permit);
-                    let Ok(joined) = current.join(&location) else {
-                        return AttemptOutcome::Terminal {
-                            error: PageFetchError::NonHttpUrl,
-                            final_url: None,
-                        };
-                    };
-                    let validated = match naming::validate_http_url(joined) {
-                        Ok(url) => url,
-                        Err(UrlReject::NotHttp) => {
-                            return AttemptOutcome::Terminal {
-                                error: PageFetchError::NonHttpUrl,
-                                final_url: None,
-                            };
-                        }
-                        Err(UrlReject::Credentials) => {
-                            return AttemptOutcome::Terminal {
-                                error: PageFetchError::CredentialsInUrl,
-                                final_url: None,
-                            };
-                        }
-                    };
-                    redirects += 1;
-                    if redirects > MAX_REDIRECTS {
-                        return AttemptOutcome::Terminal {
-                            error: PageFetchError::TooManyRedirects,
-                            final_url: None,
-                        };
-                    }
-                    let mut next = validated;
-                    next.set_fragment(None);
-                    current = next;
-                }
+            let permit = scheduler.acquire(&current, rule.kind).await;
+            let location = match self.hop(&current, rule).await {
+                Hop::Redirect(location) => location,
+                Hop::Done(result) => return AttemptOutcome::Done(result),
+                Hop::Retryable(failure) => return AttemptOutcome::Retryable { failure, permit },
+            };
+            let Ok(joined) = current.join(&location) else {
+                return terminal(PageFetchError::NonHttpUrl);
+            };
+            current = match naming::validate_http_url(joined) {
+                Ok(url) => url,
+                Err(UrlReject::NotHttp) => return terminal(PageFetchError::NonHttpUrl),
+                Err(UrlReject::Credentials) => return terminal(PageFetchError::CredentialsInUrl),
+            };
+            redirects += 1;
+            if redirects > MAX_REDIRECTS {
+                return terminal(PageFetchError::TooManyRedirects);
             }
+            current.set_fragment(None);
         }
     }
 
-    async fn perform_page_hop(&self, url: &Url) -> Hop {
-        let client = &self.client;
+    /// One bounded request to `url`.
+    async fn hop<A>(&self, url: &Url, rule: &FetchRule<A>) -> Hop<A> {
         let current_final = naming::normalized_url_string(url);
-        let future = async move {
-            let resp = client
+        let terminal = |error| {
+            Ok(Hop::Done(Err(PageFetchFailure {
+                error,
+                final_url: Some(current_final.clone()),
+            })))
+        };
+        let future = async {
+            let resp = self
+                .client
                 .get(url.as_str())
                 .send()
                 .await
@@ -531,254 +511,74 @@ impl HttpClient {
                 let reason = resp.status().canonical_reason().unwrap_or("").to_string();
                 if is_retryable_status(status) {
                     let retry_after = header_str(&headers, "retry-after")
-                        .and_then(|value| parse_retry_after_header(&value));
+                        .and_then(|value| parse_retry_after_at(&value, SystemTime::now()));
                     return Ok(Hop::Retryable(RetryableFailure {
                         status: Some(status),
                         reason,
                         retry_after,
-                        final_url: Some(current_final),
+                        final_url: Some(current_final.clone()),
                     }));
                 }
-                return Ok(Hop::Terminal {
-                    error: PageFetchError::HttpStatus { status, reason },
-                    final_url: Some(current_final),
-                });
+                return terminal(PageFetchError::HttpStatus { status, reason });
             }
             let content_type = header_str(&headers, "content-type");
             let essence = content_type
                 .as_deref()
                 .map(media_type_essence)
                 .unwrap_or_default();
-            if !is_html_media_type(&essence) {
+            let Some(accepted) = (rule.accept)(url, &essence) else {
                 let detail = if essence.is_empty() {
                     "missing Content-Type".to_string()
                 } else {
                     essence
                 };
-                return Ok(Hop::Terminal {
-                    error: PageFetchError::UnsupportedMediaType(detail),
-                    final_url: Some(current_final),
-                });
-            }
+                return terminal(PageFetchError::UnsupportedMediaType(detail));
+            };
             if !headers.contains_key(CONTENT_ENCODING)
                 && let Some(len) = header_str(&headers, "content-length")
                     .and_then(|v| v.trim().parse::<u64>().ok())
-                && len > MAX_HTML_BYTES as u64
+                && len > rule.limit as u64
             {
-                return Ok(Hop::Terminal {
-                    error: PageFetchError::BodyTooLarge,
-                    final_url: Some(current_final),
-                });
+                return terminal(PageFetchError::BodyTooLarge);
             }
-            let body = match read_body_limited(resp, MAX_HTML_BYTES, "HTTP").await {
+            let body = match read_body_limited(resp, rule.limit).await {
                 Ok(body) => body,
-                Err(BodyReadError::TooLarge) => {
-                    return Ok(Hop::Terminal {
-                        error: PageFetchError::BodyTooLarge,
-                        final_url: Some(current_final),
-                    });
-                }
+                Err(BodyReadError::TooLarge) => return terminal(PageFetchError::BodyTooLarge),
                 Err(BodyReadError::Failed(message)) => return Err(message),
             };
-            Ok(Hop::Complete {
+            let response = PageResponse {
+                final_url: url.clone(),
                 status,
                 content_type,
                 body,
-            })
+            };
+            Ok(Hop::Done(Ok((response, accepted))))
         };
         match tokio::time::timeout(self.timeout, future).await {
             Ok(Ok(hop)) => hop,
-            Ok(Err(message)) => Hop::Retryable(RetryableFailure::request_failed(message, None)),
-            Err(_) => Hop::Retryable(RetryableFailure::request_failed(
-                format!("HTTP request timed out after {:?}", self.timeout),
-                None,
-            )),
+            Ok(Err(message)) => Hop::Retryable(RetryableFailure::request_failed(message)),
+            Err(_) => Hop::Retryable(RetryableFailure::request_failed(format!(
+                "HTTP request timed out after {:?}",
+                self.timeout
+            ))),
         }
     }
+}
 
-    /// Fetch a content image over HTTP(S) through the shared scheduler gates.
-    pub(crate) async fn fetch_image(
-        &self,
-        scheduler: &Arc<Scheduler>,
-        source_url: &Url,
-    ) -> Result<ImageData, ImageFetchError> {
-        let mut attempt: u32 = 0;
-        loop {
-            match self.fetch_image_attempt(scheduler, source_url).await {
-                ImageAttemptOutcome::Complete(data) => return Ok(data),
-                ImageAttemptOutcome::Terminal(err) => return Err(err),
-                ImageAttemptOutcome::Retryable {
-                    failure,
-                    mut permit,
-                } => {
-                    if attempt >= self.retries {
-                        cool_down_after_give_up(&mut permit, failure.retry_after);
-                        drop(permit);
-                        return Err(image_retryable_terminal(failure));
-                    }
-                    let Some(delay) = next_retry_delay(attempt, failure.retry_after) else {
-                        cool_down_after_give_up(&mut permit, failure.retry_after);
-                        drop(permit);
-                        return Err(ImageFetchError::DownloadFailed(
-                            "Retry-After longer than 60 seconds".to_string(),
-                        ));
-                    };
-                    permit.set_cooldown(delay);
-                    drop(permit);
-                    // Wait out the retry delay before restarting from the original URL,
-                    // which may be a different host than the failed final redirect hop.
-                    tokio::time::sleep(delay).await;
-                    attempt += 1;
-                }
-            }
-        }
+/// Image media type rule: a recognized image media type, or an image file extension
+/// when the server sent no specific type.
+fn image_type(url: &Url, essence: &str) -> Option<(String, String)> {
+    if let Some(media_type) = naming::recognized_image_media_type(essence) {
+        let extension = naming::image_extension_for_media_type(&media_type).unwrap_or("img");
+        return Some((media_type, extension.to_string()));
     }
-
-    async fn fetch_image_attempt(
-        &self,
-        scheduler: &Arc<Scheduler>,
-        source_url: &Url,
-    ) -> ImageAttemptOutcome {
-        let mut current = source_url.clone();
-        current.set_fragment(None);
-        let mut redirects: u32 = 0;
-        loop {
-            let permit = scheduler.acquire(&current, RequestKind::Asset).await;
-            let hop = self.perform_image_hop(&current).await;
-            match hop {
-                ImageHop::Complete(data) => {
-                    drop(permit);
-                    return ImageAttemptOutcome::Complete(data);
-                }
-                ImageHop::Retryable(failure) => {
-                    return ImageAttemptOutcome::Retryable { failure, permit };
-                }
-                ImageHop::Terminal(err) => {
-                    drop(permit);
-                    return ImageAttemptOutcome::Terminal(err);
-                }
-                ImageHop::Redirect(location) => {
-                    drop(permit);
-                    let Ok(joined) = current.join(&location) else {
-                        return ImageAttemptOutcome::Terminal(ImageFetchError::DownloadFailed(
-                            "image redirect target is not a valid URL".to_string(),
-                        ));
-                    };
-                    let validated = match naming::validate_http_url(joined) {
-                        Ok(url) => url,
-                        Err(UrlReject::NotHttp) => {
-                            return ImageAttemptOutcome::Terminal(ImageFetchError::DownloadFailed(
-                                "image redirect target is not HTTP(S)".to_string(),
-                            ));
-                        }
-                        Err(UrlReject::Credentials) => {
-                            return ImageAttemptOutcome::Terminal(ImageFetchError::DownloadFailed(
-                                "image redirect target contains embedded credentials".to_string(),
-                            ));
-                        }
-                    };
-                    redirects += 1;
-                    if redirects > MAX_REDIRECTS {
-                        return ImageAttemptOutcome::Terminal(ImageFetchError::DownloadFailed(
-                            "image redirect chain exceeded 10 hops".to_string(),
-                        ));
-                    }
-                    let mut next = validated;
-                    next.set_fragment(None);
-                    current = next;
-                }
-            }
-        }
+    if !(essence.is_empty() || essence == "application/octet-stream") {
+        return None;
     }
-
-    async fn perform_image_hop(&self, url: &Url) -> ImageHop {
-        let client = &self.client;
-        let future = async move {
-            let resp = client
-                .get(url.as_str())
-                .send()
-                .await
-                .map_err(|err| format!("image request failed: {err}"))?;
-            let status = resp.status().as_u16();
-            let headers = resp.headers().clone();
-            if is_redirect_status(status)
-                && let Some(location) = header_str(&headers, "location")
-            {
-                return Ok(ImageHop::Redirect(location));
-            }
-            if !(200..=299).contains(&status) {
-                if is_retryable_status(status) {
-                    let retry_after = header_str(&headers, "retry-after")
-                        .and_then(|value| parse_retry_after_header(&value));
-                    return Ok(ImageHop::Retryable(RetryableFailure {
-                        status: Some(status),
-                        reason: format!("HTTP {status}"),
-                        retry_after,
-                        final_url: None,
-                    }));
-                }
-                return Ok(ImageHop::Terminal(ImageFetchError::DownloadFailed(
-                    format!("image request returned HTTP {status}"),
-                )));
-            }
-            let content_type = header_str(&headers, "content-type");
-            let essence = content_type
-                .as_deref()
-                .map(media_type_essence)
-                .unwrap_or_default();
-            let recognized = naming::recognized_image_media_type(&essence);
-            let (media_type, extension) = if let Some(media_type) = recognized {
-                let ext = naming::image_extension_for_media_type(&media_type)
-                    .unwrap_or("img")
-                    .to_string();
-                (media_type, ext)
-            } else if essence.is_empty() || essence == "application/octet-stream" {
-                match url_path_image_type(url) {
-                    Some((media_type, ext)) => (media_type.to_string(), ext.to_string()),
-                    None => {
-                        return Ok(ImageHop::Terminal(ImageFetchError::DownloadFailed(
-                            format!(
-                                "image response has non-image media type or extension ({essence})"
-                            ),
-                        )));
-                    }
-                }
-            } else {
-                return Ok(ImageHop::Terminal(ImageFetchError::DownloadFailed(
-                    format!("image response has non-image media type {essence}"),
-                )));
-            };
-            if !headers.contains_key(CONTENT_ENCODING)
-                && let Some(len) = header_str(&headers, "content-length")
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                && len > MAX_IMAGE_BYTES as u64
-            {
-                return Ok(ImageHop::Terminal(ImageFetchError::TooLarge));
-            }
-            let bytes = match read_body_limited(resp, MAX_IMAGE_BYTES, "image").await {
-                Ok(bytes) => bytes,
-                Err(BodyReadError::TooLarge) => {
-                    return Ok(ImageHop::Terminal(ImageFetchError::TooLarge));
-                }
-                Err(BodyReadError::Failed(message)) => return Err(message),
-            };
-            Ok(ImageHop::Complete(ImageData {
-                bytes,
-                media_type,
-                extension,
-            }))
-        };
-        match tokio::time::timeout(self.timeout, future).await {
-            Ok(Ok(hop)) => hop,
-            Ok(Err(message)) => {
-                ImageHop::Retryable(RetryableFailure::request_failed(message, None))
-            }
-            Err(_) => ImageHop::Retryable(RetryableFailure::request_failed(
-                format!("image request timed out after {:?}", self.timeout),
-                None,
-            )),
-        }
-    }
+    let segment = url.path().rsplit('/').next().unwrap_or("");
+    let (_, ext) = segment.rsplit_once('.')?;
+    let (media_type, extension) = naming::image_type_for_extension(ext)?;
+    Some((media_type.to_string(), extension.to_string()))
 }
 
 enum BodyReadError {
@@ -789,13 +589,12 @@ enum BodyReadError {
 async fn read_body_limited(
     mut response: reqwest::Response,
     limit: usize,
-    label: &str,
 ) -> Result<Vec<u8>, BodyReadError> {
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|err| BodyReadError::Failed(format!("{label} body read failed: {err}")))?
+        .map_err(|err| BodyReadError::Failed(format!("HTTP body read failed: {err}")))?
     {
         if body.len().saturating_add(chunk.len()) > limit {
             return Err(BodyReadError::TooLarge);
@@ -814,27 +613,6 @@ fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
         .get(name)
         .and_then(|value| value.to_str().ok())
         .map(|s| s.trim().to_string())
-}
-
-fn url_path_image_type(url: &Url) -> Option<(&'static str, &'static str)> {
-    let path = url.path();
-    let segment = path.rsplit('/').next().unwrap_or("");
-    let (_, ext) = segment.rsplit_once('.')?;
-    naming::image_type_for_extension(ext)
-}
-
-fn retryable_to_terminal(failure: RetryableFailure) -> PageFetchError {
-    match failure.status {
-        Some(status) => PageFetchError::HttpStatus {
-            status,
-            reason: failure.reason,
-        },
-        None => PageFetchError::RequestFailed(failure.reason),
-    }
-}
-
-fn image_retryable_terminal(failure: RetryableFailure) -> ImageFetchError {
-    ImageFetchError::DownloadFailed(failure.reason)
 }
 
 fn decode_with(encoding: &'static Encoding, bytes: &[u8]) -> String {
