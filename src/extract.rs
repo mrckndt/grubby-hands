@@ -545,12 +545,9 @@ fn data_language_hint(node: &NodeRef<'_>) -> Option<String> {
     None
 }
 
-fn class_attr_hint(node: &NodeRef<'_>) -> Option<String> {
-    node.attr("class")
-        .and_then(|class| class_attr_language_hint(&class))
-}
-
-fn class_attr_language_hint(class_attr: &str) -> Option<String> {
+/// The language hint in `node`'s `class` attribute, if any.
+fn class_attr_language_hint(node: &NodeRef<'_>) -> Option<String> {
+    let class_attr = node.attr("class")?;
     let tokens: Vec<&str> = class_attr.split_whitespace().collect();
     for (idx, token) in tokens.iter().enumerate() {
         let lower = token.to_ascii_lowercase();
@@ -597,12 +594,13 @@ fn marked_language(token: &str) -> Option<String> {
 const LANGUAGE_HINT_ANCESTOR_LEVELS: usize = 2;
 
 fn detect_language_hint(pre: &NodeRef<'_>) -> Option<String> {
-    if let Some(lang) = data_language_hint(pre).or_else(|| class_attr_hint(pre)) {
+    if let Some(lang) = data_language_hint(pre).or_else(|| class_attr_language_hint(pre)) {
         return Some(lang);
     }
     for code in pre.element_children() {
         if code.has_name("code")
-            && let Some(lang) = data_language_hint(&code).or_else(|| class_attr_hint(&code))
+            && let Some(lang) =
+                data_language_hint(&code).or_else(|| class_attr_language_hint(&code))
         {
             return Some(lang);
         }
@@ -623,7 +621,7 @@ fn detect_language_hint(pre: &NodeRef<'_>) -> Option<String> {
         {
             return Some(lang);
         }
-        if let Some(lang) = class_attr_hint(&node) {
+        if let Some(lang) = class_attr_language_hint(&node) {
             return Some(lang);
         }
         ancestor = node.parent();
@@ -1112,8 +1110,10 @@ mod tests {
             ("language-", None),
             ("codeblock plain", None),
         ] {
+            let doc = dom::parse_html(&format!("<code class=\"{class}\"></code>"));
+            let node = doc.select("code").nodes().first().copied().expect("code");
             assert_eq!(
-                class_attr_language_hint(class).as_deref(),
+                class_attr_language_hint(&node).as_deref(),
                 expected,
                 "{class}"
             );

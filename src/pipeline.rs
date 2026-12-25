@@ -216,25 +216,18 @@ impl Job {
     /// Bundle source Markdown served by the site.
     async fn markdown_page(&self, page: PageResponse) -> CaptureEntry {
         let source = decode_markdown(&page.body, page.content_type.as_deref());
+        let unusable = EntryError::new(
+            EntryErrorCode::NoUsableContent,
+            "the served Markdown has no usable content",
+        );
         let extracted = extract_markdown(&source, &page.final_url);
-        if !extracted.usable {
-            return self.failure(
-                Some(naming::normalized_url_string(&page.final_url)),
-                EntryError::new(
-                    EntryErrorCode::NoUsableContent,
-                    "the served Markdown has no usable content",
-                ),
-            );
+        match self.require_usable(extracted, &page.final_url, unusable) {
+            Ok(extracted) => {
+                self.http_bundle(page, RawArtifact::markdown, extracted, Vec::new())
+                    .await
+            }
+            Err(entry) => entry,
         }
-        self.bundle(CapturedPage {
-            final_url: naming::normalized_url_string(&page.final_url),
-            fetch: FetchInfo::http(),
-            http_status: Some(page.status),
-            raw: RawArtifact::markdown(page.body),
-            extracted,
-            warnings: Vec::new(),
-        })
-        .await
     }
 
     async fn http_only(&self) -> CaptureEntry {
@@ -299,7 +292,10 @@ impl Job {
             "extraction produced no usable Markdown content",
         );
         match self.extract(decoded, &page.final_url, unusable) {
-            Ok(extracted) => self.http_bundle(page, extracted, Vec::new()).await,
+            Ok(extracted) => {
+                self.http_bundle(page, RawArtifact::html, extracted, Vec::new())
+                    .await
+            }
             Err(entry) => entry,
         }
     }
@@ -314,14 +310,19 @@ impl Job {
         warning: Warning,
     ) -> CaptureEntry {
         match self.extract(decoded, &page.final_url, error) {
-            Ok(extracted) => self.http_bundle(page, extracted, vec![warning]).await,
+            Ok(extracted) => {
+                self.http_bundle(page, RawArtifact::html, extracted, vec![warning])
+                    .await
+            }
             Err(entry) => entry,
         }
     }
 
+    /// Bundle an HTTP response, saving its body through `raw`.
     async fn http_bundle(
         &self,
         page: PageResponse,
+        raw: fn(Vec<u8>) -> RawArtifact,
         extracted: ExtractedContent,
         warnings: Vec<Warning>,
     ) -> CaptureEntry {
@@ -329,7 +330,7 @@ impl Job {
             final_url: naming::normalized_url_string(&page.final_url),
             fetch: FetchInfo::http(),
             http_status: Some(page.status),
-            raw: RawArtifact::html(page.body),
+            raw: raw(page.body),
             extracted,
             warnings,
         })
@@ -382,7 +383,20 @@ impl Job {
         final_url: &Url,
         unusable: EntryError,
     ) -> Result<ExtractedContent, CaptureEntry> {
-        let extracted = extract_content(html, final_url, self.ctx.full);
+        self.require_usable(
+            extract_content(html, final_url, self.ctx.full),
+            final_url,
+            unusable,
+        )
+    }
+
+    /// `extracted` when it is usable, or the entry failed at `final_url` with `unusable`.
+    fn require_usable(
+        &self,
+        extracted: ExtractedContent,
+        final_url: &Url,
+        unusable: EntryError,
+    ) -> Result<ExtractedContent, CaptureEntry> {
         if extracted.usable {
             Ok(extracted)
         } else {

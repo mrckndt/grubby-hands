@@ -429,9 +429,7 @@ impl ContentMarkdown {
             sources,
         }
     }
-}
 
-impl ContentMarkdown {
     /// Source Markdown as served, with relative link destinations resolved against
     /// `base_url`, `data:` link destinations bounded, and image destinations pointed at
     /// placeholders. Every other byte of the source stays as it was.
