@@ -33,3 +33,15 @@ The result of one Run: destination, start and finish timestamps, an optional run
 ## Capture Entry
 
 One URL's outcome inside a Capture Report: the requested source URL, the final URL when known, its status (`complete`, `partial`, or `failed`), the referenced bundle when one exists, whether a failed rerun retained the prior bundle, its warning count, and its error when failed.
+
+## Agent Skill
+
+A portable instructions package, identified by a `SKILL.md` file, that a coding agent can load when a task matches its description. The grubby-hands Agent Skill teaches agents when to capture explicit pages and how to use the resulting bundles.
+
+## Skill Install
+
+A copy of the grubby-hands Agent Skill placed where coding agents discover it: the standard skill directories or a plugin marketplace. A Skill Install is independent of any Bundle produced by later captures.
+
+## Release Archive
+
+One target platform's packaged grubby-hands binary, published with a checksum so the skill and users can install it without compiling. A Release Archive contains the browser-enabled build for its target.

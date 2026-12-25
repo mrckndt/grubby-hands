@@ -17,6 +17,19 @@ grubby-hands install-browser chromium   # only needed for JavaScript pages and -
 - `install-browser` accepts `chromium` (default), `firefox`, or `webkit`. It installs into Playwright's user cache (`PLAYWRIGHT_BROWSERS_PATH` overrides it) and does not install Linux system libraries.
 - For an HTTP-only build with no browser support or `install-browser` command: `cargo install --path . --no-default-features`.
 
+Prebuilt browser-enabled binaries for macOS arm64 and Linux x86_64/aarch64 are published on GitHub and Forgejo Releases.
+
+## Agent skill
+
+A portable Agent Skill lives in `skills/grubby-hands/` for Claude Code, OpenCode, and Cursor. Install it using the plugin manifests in this repo, by following [INSTALL.md](INSTALL.md), or with:
+
+```sh
+grubby-hands install-skill              # project scope: .agents/skills + .claude/skills symlink
+grubby-hands install-skill --global     # user home directories
+```
+
+The skill invokes `grubby-hands --json`, reads the generated `index.md`, and can install the binary from release archives through `skills/grubby-hands/scripts/install.sh` after consent.
+
 ## Quick start
 
 ```sh
@@ -37,6 +50,7 @@ Feed the generated `index.md` files to your model.
 ```text
 grubby-hands [OPTIONS] <URL>...
 grubby-hands install-browser [chromium|firefox|webkit]
+grubby-hands install-skill [--project|--global]
 ```
 
 | Option | Default | Meaning |

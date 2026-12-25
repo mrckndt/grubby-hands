@@ -1,0 +1,96 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Playwright driver
+        uses: actions/cache@v4
+        with:
+          path: .playwright-driver
+          key: playwright-driver-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+      - name: Build release binary
+        env:
+          PLAYWRIGHT_DRIVER_CACHE_DIR: ${{ github.workspace }}/.playwright-driver
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p dist
+          cp "target/${TARGET}/release/grubby-hands" "dist/grubby-hands"
+          chmod 755 "dist/grubby-hands"
+          tar -czf "dist/grubby-hands-${version}-${TARGET}.tar.gz" -C dist grubby-hands
+          rm "dist/grubby-hands"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/grubby-hands-*.tar.gz
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum grubby-hands-*.tar.gz | sort -k2 > SHA256SUMS
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes
+      - name: Publish Forgejo Release
+        env:
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+          FORGEJO_URL: https://forge.spa5.dev
+          FORGEJO_REPO: mrckndt/grubby-hands
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          release_json=$(curl -fsS -X POST \
+            -H "Authorization: token ${FORGEJO_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "{\"tag_name\":\"${tag}\",\"name\":\"${tag}\"}" \
+            "${FORGEJO_URL}/api/v1/repos/${FORGEJO_REPO}/releases")
+          release_id=$(printf '%s' "$release_json" | python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])')
+          for file in dist/*; do
+            name=$(basename "$file")
+            curl -fsS -X POST \
+              -H "Authorization: token ${FORGEJO_TOKEN}" \
+              -F "attachment=@${file}" \
+              "${FORGEJO_URL}/api/v1/repos/${FORGEJO_REPO}/releases/${release_id}/assets?name=${name}" \
+              >/dev/null
+          done

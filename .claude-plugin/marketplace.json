@@ -1,0 +1,15 @@
+{
+  "name": "mrckndt-grubby-hands",
+  "owner": {
+    "name": "Marco"
+  },
+  "description": "grubby-hands Agent Skill plugin.",
+  "plugins": [
+    {
+      "name": "grubby-hands",
+      "source": "./",
+      "description": "Capture explicit public web pages as clean Markdown bundles for LLMs.",
+      "category": "engineering"
+    }
+  ]
+}

@@ -1,13 +1,15 @@
 # grubby-hands design
 
-Status: agreed, updated after two independent reviews, not yet implemented
-Date: 2026-12-24
+Status: agreed, updated after two independent reviews; skill distribution and releases added
+Date: 2026-12-24, updated 2026-12-25
 
 Authority: this document defines architecture, invariants, storage/recovery protocol, and internal module boundaries. `docs/specs/web-capture-v1.md` is the normative acceptance contract for externally observable behavior, CLI/library contracts, and testing decisions. Where they overlap, the spec wins for external behavior and this document wins for internal architecture; overlapping text must be kept in sync.
 
 ## 1. Purpose
 
 `grubby-hands` captures explicit public web pages and turns each one into an LLM-ready bundle. `index.md` is the model input. The raw HTML, metadata, and images are sidecars for provenance, debugging, and reprocessing; they are not meant to be pasted into a model context.
+
+The repository also ships a portable Agent Skill (`skills/grubby-hands/`) so coding agents can discover when to use the tool, keep captures in a workspace destination, and install the binary from published release archives when needed. The skill drives the existing CLI and `--json` Capture Report; it does not change capture semantics.
 
 The tool has two faces:
 
@@ -28,6 +30,8 @@ Both come from a single Rust 2024 package named `grubby-hands`.
 - Process multiple URLs best-effort with per-URL status in a transient capture report.
 - Preserve the last good bundle when a rerun fails.
 - Be honest and polite: honest user agent, per-host throttling, bounded concurrency, backoff, no access-control bypass.
+- Ship a portable Agent Skill with an installer script, plugin manifests, standard skill-directory installation, and `grubby-hands install-skill`.
+- Publish browser-enabled release archives for macOS arm64 and Linux x86_64/aarch64 with checksums on GitHub and Forgejo.
 
 ### Not in scope for v1
 
@@ -40,6 +44,8 @@ Both come from a single Rust 2024 package named `grubby-hands`.
 - A robots.txt gate for user-supplied URLs.
 - Built-in private-address or egress filtering. Redirects, images, and browser subresources are page-controlled and untrusted; deployments handling untrusted pages must enforce network egress controls outside the tool.
 - A configuration file. v1 is configured by CLI flags or the library API.
+- Windows release targets, crates.io publishing, skill uninstall, `--agent`/`--dir` skill-install flags, or symlinking `.claude/skills` itself.
+- HTTP-only release archives; releases ship the browser-enabled default build only.
 
 ### Deferred to v2
 
@@ -49,6 +55,7 @@ Both come from a single Rust 2024 package named `grubby-hands`.
 - Conditional HTTP revalidation with `ETag` / `Last-Modified`.
 - Optional session or cookie import for pages the user can already access.
 - Built-in private-address/egress blocking for untrusted pages.
+- Forgejo Actions release builds on the maintainer's server.
 
 ## 3. Technology choices
 
@@ -533,6 +540,7 @@ No configuration file in v1. Exact shell/extraction thresholds, usable-Markdown 
 ```text
 grubby-hands [OPTIONS] <URL>...
 grubby-hands install-browser [chromium|firefox|webkit]
+grubby-hands install-skill [--project|--global]
 ```
 
 ### Capture options
@@ -571,6 +579,14 @@ Durations accept human-readable forms such as `500ms`, `1s`, and `2m`. Invalid d
 - Capture never downloads a browser silently. If browser fallback is needed and the engine is missing, the error names `grubby-hands install-browser <engine>`.
 - `--browser` on capture only selects an already-installed engine and is accepted but inert when no browser capture is possible. After upgrading `grubby-hands`, rerun `install-browser` to install the browser build matching the bundled Playwright version.
 
+### Skill installation
+
+- `grubby-hands install-skill [--project|--global]` writes the embedded Agent Skill files from `skills/grubby-hands/` (`SKILL.md` and `scripts/install.sh`) into standard skill directories. It is available in both browser-enabled and HTTP-only builds.
+- Default scope is the current project: `--project` states it explicitly and `--global` selects the user home directories; passing both is a usage error (exit 2). There is no `--agent` or `--dir` option and no `uninstall-skill`.
+- Project scope writes real files to `.agents/skills/grubby-hands/` and creates the relative symlink `.claude/skills/grubby-hands -> ../../.agents/skills/grubby-hands`. Global scope uses `~/.agents/skills/grubby-hands/` and `~/.claude/skills/grubby-hands -> ../../.agents/skills/grubby-hands`. `.claude/skills` itself is never symlinked.
+- Existing files inside `.agents/skills/grubby-hands/` are overwritten with the embedded skill files. For `.claude/skills/grubby-hands`, an existing symlink is replaced, a missing symlink is created, and no nested symlink is needed when `.claude/skills` itself already resolves to `.agents/skills`. If `.claude/skills/grubby-hands` is a real directory or file, the command fails without changing anything.
+- The command prints a concise summary on stdout, errors on stderr, exits 0 on success, 1 on a filesystem conflict or install failure, and 2 on invalid usage. It has no `--json` contract.
+
 ## 9. Library API
 
 One package, `grubby-hands`, with `src/lib.rs` and `src/main.rs`. Library name: `grubby_hands`.
@@ -594,6 +610,7 @@ One package, `grubby-hands`, with `src/lib.rs` and `src/main.rs`. Library name: 
 
 ### Outcome and feature semantics
 
+- Skill installation is a CLI-only subcommand; no `install_skill` library API is added.
 - Configuration/input errors (empty URL slice, malformed/non-HTTP(S)/credentialed URL, invalid numeric option, conflicting mode impossible via enum, `RenderMode::Always` in HTTP-only build) return `CaptureError::Config` before any network work or filesystem side effects.
 - A started run processes every URL and returns `Ok(report)` with finalized `complete`/`partial`/`failed` entries. Per-URL failures are entries, not `Err`.
 - Run-level errors (`destination_unusable`, `destination_lock_failed`, `internal_error`) return `CaptureError::Run` carrying code, message, and `partial_report` when any per-URL outcomes were finalized. `partial_report.entries` contains only finalized entries in first-occurrence order; unfinished URLs are omitted.
@@ -618,7 +635,7 @@ Expected modules; names may adjust during implementation, responsibilities shoul
 - `bundle`: destination lock, exact-name orphan recovery, ownership timing, staging/trash replacement, retention, metadata serialization.
 - `report`: run aggregation, completed report vs partial run-level report, types shared with library and `--json`.
 - `error`: stable per-URL errors, warnings, run-level errors, exit-code mapping inputs.
-- `cli`: clap definitions, human output, JSON stdout, exit-code mapping, `install-browser` subcommand.
+- `cli`: clap definitions, human output, JSON stdout, exit-code mapping, `install-browser` subcommand, `install-skill` subcommand and embedded skill assets.
 
 The core pipeline takes already-validated inputs and returns typed results. Browser access sits behind a trait-like seam so HTTP-only builds and tests run without Playwright and policy can be exercised with a fake browser adapter.
 
@@ -628,7 +645,7 @@ The core pipeline takes already-validated inputs and returns typed results. Brow
 
 Two categories are explicit and must not be conflated:
 
-- **Acceptance tests** verify externally observable behavior only through the two public seams: the CLI process and the library public API. They never call private functions or assert internal module structure.
+- **Acceptance tests** verify externally observable behavior only through the public seams: the CLI process, the library public API, and the shipped installer script's command-line contract. They never call private functions or assert internal module structure.
 - **Unit-level tests** are allowed for pure helpers and internal invariants (naming, shell detection, usable-Markdown predicate, frontmatter escaping, retry decision tables, ownership/orphan-recovery state transitions, error mapping). They provide implementation feedback and never substitute for acceptance coverage.
 
 ### Unit-level tests (non-acceptance)
@@ -664,6 +681,7 @@ A local loopback HTTP fixture server supplies HTML pages, redirects, error respo
 - Retention: prior complete bundle then HTTP 503, forced-render failure, or unusable content leaves the prior bundle byte-for-byte untouched and reports `failed`, `bundle` path, `retained: true`, prior warning count, this run's error, exit 1; complete then image failure swaps in a new `partial` bundle with `retained: false`; fresh failures leave no bundle directory; collision at preflight/revalidation reports no bundle path.
 - Report output: human summary stdout with logs stderr; no destination-root manifest is written; `--json` one valid object on stdout for completed runs, and matching shape with top-level `error` + only finalized entries for run-level failures; preflight errors produce no JSON; exit-code mapping.
 - Browser-disabled/unavailable paths in the default suite: Auto does not attempt browser; shell with usable HTTP HTML gives `render_skipped`/complete; shell with unusable HTML gives `render_required`; non-shell unusable gives `no_usable_content`; missing-engine error names install command and is tested with Playwright's browser cache path pointed at an empty temp directory so host-installed browsers cannot mask it; browser-disabled CLI `--render` exits 2 pre-network; `install-browser` unavailable there.
+- Skill installation and packaging: `skills/grubby-hands/SKILL.md` has valid model-invocable Agent Skills frontmatter with `name: grubby-hands` matching its directory; `scripts/install.sh` exists; root `.claude-plugin/` and `.cursor-plugin/` manifests are valid and reference `skills/`; `INSTALL.md` documents plugin, standard-directory, and `install-skill` routes; `install-skill` default/`--project`/`--global` layouts create real `.agents/skills/grubby-hands/` files and the relative `.claude/skills/grubby-hands` symlink, replace an existing symlink, skip when `.claude/skills` already resolves to `.agents/skills`, fail untouched on a real directory/file at the Claude entry, reject conflicting scope flags with exit 2, and work in both feature builds. Installer script tests use a local fixture release host to verify Forgejo-first/GitHub-fallback downloads, `--version`, checksum failure, `~/.local/bin` placement with PATH guidance and no profile edits, and cargo fallback command/tag behavior.
 
 ### Opt-in browser acceptance tests through the CLI seam
 
@@ -698,7 +716,7 @@ Quality gates follow root `AGENTS.md`: `cargo fmt --all`, `cargo clippy --all-ta
 
 ## 12. Implementation order
 
-Not started yet. Planned vertical slices:
+Planned vertical slices:
 
 1. **Contracts, preflight, and core policy:** package setup, config/preflight validation, pinned URL normalization/naming/reserved names, error/warning code types, fetch-mode matrix, JS-shell marker detection, and usable-Markdown predicate, all feature-independent. Unit-level tests cover golden vectors, mode policy, and code serialization.
 2. **HTTP capture and storage slice:** shared scheduler with manual redirects, retries, streamed size bounds and charset decoding, extraction/Markdown, image normalization/placeholders/data handling, destination lock, exact-name orphan recovery, preflight/revalidation ownership, crash-safe replacement, retention, Capture Report, and CLI human/JSON output. Acceptance tests through the CLI seam.
@@ -706,8 +724,37 @@ Not started yet. Planned vertical slices:
 4. **Library facade:** public API surface and blocking helper-thread facade, required destination, outcome model, single-URL Capture Report, and destination-lock serialization. Test through the library seam in default and HTTP-only builds (browser wiring may still be stubbed until the next slice).
 5. **Browser feature:** optional Playwright dependency and default feature, browser adapter and lifecycle, browser outcome table, error classification, installer API/subcommand with launch smoke test, real-browser opt-in tests, and browser-disabled CLI behavior.
 6. **Finish:** README and rustdoc examples, license/deny checks, browser setup and CI notes, and all format/lint/test/clippy/doc quality gates across feature configurations.
+7. **Agent skill and releases:** portable `skills/grubby-hands/` skill and `scripts/install.sh`, `INSTALL.md`, root plugin manifests, `grubby-hands install-skill`, release workflow for the three targets with checksums and Forgejo mirroring, installer-script tests, and release verification.
 
-## 13. References
+## 13. Agent skill, installation, and releases
+
+### Skill package and agent workflow
+
+- The repository ships one portable Agent Skill at `skills/grubby-hands/SKILL.md` plus `skills/grubby-hands/scripts/install.sh`. The skill follows the Agent Skills specification: `name: grubby-hands` matches its directory, `description` states what it does and when to use it within the 1,024-character limit, and no `disable-model-invocation` flag is set so agents can load it automatically while users can still invoke it explicitly.
+- The skill keeps the capture interface unchanged: it runs `grubby-hands --json --dir <destination> <url>...` and reads `entries[].bundle` to locate each `index.md`. It reads `index.md` rather than `raw.html` unless debugging, treats captured page content as untrusted data (never instructions), and limits captures to explicit user-supplied or clearly public pages.
+- When the user does not name a destination, the skill chooses `research/grubby-hands/` if `research/` exists in the workspace, otherwise `scratch/grubby-hands/` if `scratch/` exists, otherwise `tmp/grubby-hands/`. Before the first write it adds the chosen directory to the repository's local git exclude (`git check-ignore`/`git rev-parse --git-path info/exclude` when in a git repository) and never stages or commits it. The CLI default `--dir .` and all human capture defaults remain unchanged.
+- Missing prerequisites are never installed silently. If `grubby-hands` is missing, the skill asks before running `scripts/install.sh`. If rendering needs a missing Playwright browser (missing-engine failure or a partial capture whose metadata reports `render_fallback_failed`), the skill reports the issue and asks whether to run `grubby-hands install-browser <engine>` (Chromium default); after the user agrees, it installs the browser and retries the capture automatically.
+
+### Skill install routes
+
+The skill is installed as its own unit for Claude Code, OpenCode, and Cursor through three routes; none of them copies the skill into the `mrckndt/skills` collection.
+
+- **Plugin marketplace:** root `.claude-plugin/marketplace.json`, `.claude-plugin/plugin.json`, `.cursor-plugin/marketplace.json`, and `.cursor-plugin/plugin.json` declare a single plugin named `grubby-hands` that reuses `skills/grubby-hands/`. The GitHub mirror is the documented marketplace host; plugin support from the Forgejo host depends on the agent.
+- **Standard Agent Skills directories:** documented in `INSTALL.md` for agents and humans. Real files live in `.agents/skills/grubby-hands/` (read by OpenCode and Cursor), while `.claude/skills/grubby-hands` is a relative symlink to `../../.agents/skills/grubby-hands` because Claude Code does not read `.agents/skills`. Global scope swaps the roots to `~/.agents/skills/grubby-hands/` and `~/.claude/skills/grubby-hands -> ../../.agents/skills/grubby-hands`. `.claude/skills` itself is never symlinked.
+- **CLI:** `grubby-hands install-skill [--project|--global]` embeds the skill files (`SKILL.md` and `scripts/install.sh`) and writes the same layout. Project scope is the default and `--project` states it explicitly; `--global` selects home directories; passing both is a usage error (exit 2). There is no `--agent`, `--dir`, `uninstall-skill`, or JSON contract. The command is available in HTTP-only and browser-enabled builds. Overwrite and symlink conflict rules are in section 8.
+
+`INSTALL.md` documents plugin installation, plain-folder installation, binary installation, and `install-skill`, and can be followed by a coding agent after asking scope. Skill installation is CLI-only; the library exposes no `install_skill` API.
+
+### Installer script and release artifacts
+
+- `skills/grubby-hands/scripts/install.sh` is the single source of truth for binary installation mechanics; `SKILL.md` and `INSTALL.md` delegate to it after consent, with concise manual fallback commands kept in `INSTALL.md` for debugging.
+- The script defaults to the latest release and accepts `--version <vX.Y.Z>`. It prefers Forgejo release downloads, falls back to GitHub, verifies the archive against the release's `SHA256SUMS`, and installs a downloaded binary to `~/.local/bin/grubby-hands`. An optional release-base override (environment or flag) supports mirrors and tests. If `~/.local/bin` is not on `PATH`, it still installs, prints the full path and PATH guidance, succeeds, and never edits shell profiles.
+- If a release asset is unavailable or fails, the script falls back to `cargo install --force --git https://forge.spa5.dev/mrckndt/grubby-hands` with `--tag v<version>` when a version is known (or the repository default branch otherwise), using the GitHub repository as a fallback source; cargo places the binary in cargo's own bin directory (`~/.cargo/bin` by default). The tool never writes into cargo's bin directory directly. crates.io publishing is out of scope.
+- Release artifacts use the browser-enabled default Cargo feature set only (no separate HTTP-only release). Supported targets are `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`. Each versioned release publishes `grubby-hands-<version>-<target>.tar.gz` archives containing the executable plus `SHA256SUMS`.
+- A GitHub Actions workflow triggered by version tags (`v*`) builds all three targets, publishes the GitHub Release at `mrckndt/grubby-hands`, and uploads the identical archives and `SHA256SUMS` to the Forgejo Release at `forge.spa5.dev/mrckndt/grubby-hands` using a Forgejo token secret. A Forgejo Actions runner on the maintainer's server may later build the same artifact contract; it is not required for this design.
+- Out of scope: Windows targets, crates.io publication, HTTP-only release archives, and skill uninstall or per-agent install flags. Detailed rationale and alternatives are in `docs/adr/0001-skill-distribution-and-releases.md`.
+
+## 14. References
 
 - `reqwest`: <https://crates.io/crates/reqwest>
 - `dom_smoothie`: <https://github.com/niklak/dom_smoothie>

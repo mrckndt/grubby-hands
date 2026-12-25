@@ -3,7 +3,9 @@
 //! This module belongs to the binary only. It maps library results to stdout/stderr and
 //! exit codes and never influences library behavior.
 
-use std::path::{Component, Path};
+use std::env;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -11,6 +13,16 @@ use grubby_hands::{
     BrowserEngine, CaptureConfig, CaptureEntry, CaptureError, CaptureReport, EntryStatus,
     RenderMode, RunErrorInfo,
 };
+
+const SKILL_NAME: &str = "grubby-hands";
+const SKILL_FILES: &[(&str, &str)] = &[
+    ("SKILL.md", include_str!("../skills/grubby-hands/SKILL.md")),
+    (
+        "scripts/install.sh",
+        include_str!("../skills/grubby-hands/scripts/install.sh"),
+    ),
+];
+const CLAUDE_SKILL_LINK_TARGET: &str = "../../.agents/skills/grubby-hands";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum BrowserArg {
@@ -115,6 +127,16 @@ enum Command {
         #[arg(value_enum, default_value_t = BrowserArg::Chromium)]
         _engine: BrowserArg,
     },
+    /// Install the grubby-hands Agent Skill into standard skill directories
+    #[command(name = "install-skill")]
+    InstallSkill {
+        /// Install into the current project's skill directories
+        #[arg(long, conflicts_with = "global")]
+        project: bool,
+        /// Install into the user's home skill directories
+        #[arg(long, conflicts_with = "project")]
+        global: bool,
+    },
 }
 
 /// Run the CLI and return the process exit code.
@@ -136,6 +158,7 @@ pub fn run() -> i32 {
             );
             2
         }
+        Some(Command::InstallSkill { global, .. }) => run_install_skill(global),
         None => run_capture(cli.capture),
     }
 }
@@ -162,6 +185,269 @@ fn run_install(engine: BrowserEngine) -> i32 {
             1
         }
     }
+}
+
+fn run_install_skill(global: bool) -> i32 {
+    let root = if global {
+        match env::var_os("HOME") {
+            Some(home) if !home.is_empty() => PathBuf::from(home),
+            _ => {
+                eprintln!("error: HOME is not set; cannot install the skill globally");
+                return 1;
+            }
+        }
+    } else {
+        match env::current_dir() {
+            Ok(dir) => dir,
+            Err(err) => {
+                eprintln!("error: failed to determine current directory: {err}");
+                return 1;
+            }
+        }
+    };
+    match install_skill(&root, global) {
+        Ok(summary) => {
+            println!("{summary}");
+            0
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            1
+        }
+    }
+}
+
+fn install_skill(root: &Path, global: bool) -> Result<String, String> {
+    let agents_skills = root.join(".agents/skills");
+    let agents_skill = agents_skills.join(SKILL_NAME);
+    let claude_skills = root.join(".claude/skills");
+    let claude_entry = claude_skills.join(SKILL_NAME);
+
+    check_parent_directories(root, &agents_skills)?;
+    check_agents_target(&agents_skill)?;
+    let skip_claude_link = paths_resolve_to_same_dir(&claude_skills, &agents_skills);
+    if !skip_claude_link {
+        check_claude_entry(&claude_skills, &claude_entry)?;
+    }
+
+    for (relative, content) in SKILL_FILES {
+        let destination = agents_skill.join(relative);
+        write_skill_file(&destination, content, *relative == "scripts/install.sh")?;
+    }
+
+    if !skip_claude_link {
+        ensure_claude_link(&claude_skills, &claude_entry)?;
+    }
+
+    let scope = if global { "global" } else { "project" };
+    let agents_display = if global {
+        "~/.agents/skills/grubby-hands"
+    } else {
+        ".agents/skills/grubby-hands"
+    };
+    if skip_claude_link {
+        Ok(format!(
+            "installed grubby-hands skill ({scope}) at {agents_display}; .claude/skills already resolves to .agents/skills"
+        ))
+    } else {
+        let claude_display = if global {
+            "~/.claude/skills/grubby-hands"
+        } else {
+            ".claude/skills/grubby-hands"
+        };
+        Ok(format!(
+            "installed grubby-hands skill ({scope}) at {agents_display} (claude: {claude_display})"
+        ))
+    }
+}
+
+fn check_parent_directories(root: &Path, agents_skills: &Path) -> Result<(), String> {
+    for parent in [
+        root.join(".agents"),
+        agents_skills.to_path_buf(),
+        root.join(".claude"),
+    ] {
+        match fs::metadata(&parent) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "{} exists but is not a directory",
+                    parent.display()
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!("failed to inspect {}: {err}", parent.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_agents_target(agents_skill: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(agents_skill) {
+        Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => Ok(()),
+        Ok(_) => Err(format!(
+            "{} exists but is not a real directory",
+            agents_skill.display()
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!(
+            "failed to inspect {}: {err}",
+            agents_skill.display()
+        )),
+    }
+}
+
+fn check_claude_entry(claude_skills: &Path, claude_entry: &Path) -> Result<(), String> {
+    match fs::metadata(claude_skills) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "{} exists but is not a directory",
+                claude_skills.display()
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "failed to inspect {}: {err}",
+                claude_skills.display()
+            ));
+        }
+    }
+    match fs::symlink_metadata(claude_entry) {
+        Ok(meta) if meta.file_type().is_symlink() => Ok(()),
+        Ok(_) => Err(format!(
+            "{} is a real file or directory; refusing to replace it",
+            claude_entry.display()
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!(
+            "failed to inspect {}: {err}",
+            claude_entry.display()
+        )),
+    }
+}
+
+fn write_skill_file(path: &Path, content: &str, executable: bool) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+    }
+    fs::write(path, content).map_err(|err| format!("failed to write {}: {err}", path.display()))?;
+    if executable {
+        set_executable(path)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_executable(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut permissions = fs::metadata(path)
+        .map_err(|err| format!("failed to inspect {}: {err}", path.display()))?
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(path, permissions)
+        .map_err(|err| format!("failed to set permissions on {}: {err}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn set_executable(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+fn ensure_claude_link(claude_skills: &Path, claude_entry: &Path) -> Result<(), String> {
+    fs::create_dir_all(claude_skills)
+        .map_err(|err| format!("failed to create {}: {err}", claude_skills.display()))?;
+    match fs::symlink_metadata(claude_entry) {
+        Ok(meta) if meta.file_type().is_symlink() => fs::remove_file(claude_entry)
+            .map_err(|err| format!("failed to replace {}: {err}", claude_entry.display()))?,
+        Ok(_) => {
+            return Err(format!(
+                "{} is a real file or directory; refusing to replace it",
+                claude_entry.display()
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "failed to inspect {}: {err}",
+                claude_entry.display()
+            ));
+        }
+    }
+    create_symlink(Path::new(CLAUDE_SKILL_LINK_TARGET), claude_entry)
+}
+
+#[cfg(unix)]
+fn create_symlink(target: &Path, link: &Path) -> Result<(), String> {
+    std::os::unix::fs::symlink(target, link)
+        .map_err(|err| format!("failed to create symlink {}: {err}", link.display()))
+}
+
+#[cfg(not(unix))]
+fn create_symlink(_target: &Path, link: &Path) -> Result<(), String> {
+    Err(format!(
+        "cannot create symlink {}: symlinks are not supported on this platform",
+        link.display()
+    ))
+}
+
+fn paths_resolve_to_same_dir(first: &Path, second: &Path) -> bool {
+    if let (Ok(first_canonical), Ok(second_canonical)) =
+        (fs::canonicalize(first), fs::canonicalize(second))
+        && first_canonical == second_canonical
+    {
+        return true;
+    }
+    let Ok(meta) = fs::symlink_metadata(first) else {
+        return false;
+    };
+    if !meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(target) = fs::read_link(first) else {
+        return false;
+    };
+    let resolved = if target.is_absolute() {
+        target
+    } else {
+        let parent = first.parent().unwrap_or_else(|| Path::new("."));
+        parent.join(target)
+    };
+    if let (Ok(resolved_canonical), Ok(second_canonical)) =
+        (fs::canonicalize(&resolved), fs::canonicalize(second))
+    {
+        return resolved_canonical == second_canonical;
+    }
+    match (absolute_lexical(&resolved), absolute_lexical(second)) {
+        (Some(resolved), Some(second)) => resolved == second,
+        _ => false,
+    }
+}
+
+fn absolute_lexical(path: &Path) -> Option<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir().ok()?.join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                normalized.push(component.as_os_str());
+            }
+        }
+    }
+    Some(normalized)
 }
 
 fn run_capture(args: CaptureArgs) -> i32 {

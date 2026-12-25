@@ -1,0 +1,13 @@
+{
+  "name": "grubby-hands",
+  "displayName": "grubby-hands",
+  "version": "0.1.0",
+  "description": "Capture explicit public web pages as clean Markdown bundles for LLMs.",
+  "author": {
+    "name": "Marco"
+  },
+  "homepage": "https://github.com/mrckndt/grubby-hands",
+  "repository": "https://github.com/mrckndt/grubby-hands",
+  "keywords": ["web", "markdown", "llm", "capture", "documentation"],
+  "skills": "./skills/"
+}
