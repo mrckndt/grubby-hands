@@ -454,3 +454,53 @@ fn cross_host_redirects_serialize_on_the_target_host() {
     );
     assert_eq!(max_overlap(&source.logs()), 1);
 }
+
+#[test]
+fn giving_up_on_retry_after_keeps_the_host_cooling_down() {
+    let server = Server::new(|req| match req.path.as_str() {
+        "/limited" => Response::new(429)
+            .with_header("Content-Type", "text/html")
+            .with_header("Retry-After", "2"),
+        "/next" => Response::html(plain_article()),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("cooldown-after-give-up");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--concurrency",
+            "1",
+            "--no-render",
+            &server.url("/limited"),
+            &server.url("/next"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        1,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    assert_eq!(report["entries"][0]["error"]["code"], "http_status");
+    assert_eq!(report["entries"][1]["status"], "complete");
+    let logs = server.logs();
+    let limited = logs.iter().find(|l| l.path == "/limited").unwrap();
+    let next = logs.iter().find(|l| l.path == "/next").unwrap();
+    let gap = next
+        .started
+        .saturating_duration_since(limited.finished.unwrap());
+    assert!(
+        gap >= Duration::from_millis(1_800),
+        "same-host request must wait out the Retry-After the run gave up on; gap was {gap:?}"
+    );
+}

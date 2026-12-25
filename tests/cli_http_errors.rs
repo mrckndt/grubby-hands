@@ -1249,9 +1249,12 @@ fn retry_policy_retry_after_and_transport_failures() {
     let c_slow = count_slow.clone();
     let server = Server::new(move |req| {
         let path = req.path.as_str();
+        // `Retry-After: 0` keeps retry-count checks fast; backoff without the header is
+        // exercised by the transport-failure and cross-host cases below.
         let html_fail = || {
             Response::new(503)
                 .with_header("Content-Type", "text/html")
+                .with_header("Retry-After", "0")
                 .with_body(b"<html><body>unavailable</body></html>".to_vec())
         };
         match path {
@@ -1266,7 +1269,9 @@ fn retry_policy_retry_after_and_transport_failures() {
             "/retry429" => {
                 let n = c429.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
-                    Response::new(429).with_header("Content-Type", "text/html")
+                    Response::new(429)
+                        .with_header("Content-Type", "text/html")
+                        .with_header("Retry-After", "0")
                 } else {
                     Response::html(valid_page())
                 }
@@ -1274,7 +1279,7 @@ fn retry_policy_retry_after_and_transport_failures() {
             "/retry502" => {
                 let n = c502.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
-                    Response::new(502)
+                    Response::new(502).with_header("Retry-After", "0")
                 } else {
                     Response::html(valid_page())
                 }
@@ -1282,7 +1287,7 @@ fn retry_policy_retry_after_and_transport_failures() {
             "/retry504" => {
                 let n = c504.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
-                    Response::new(504)
+                    Response::new(504).with_header("Retry-After", "0")
                 } else {
                     Response::html(valid_page())
                 }
@@ -1292,7 +1297,9 @@ fn retry_policy_retry_after_and_transport_failures() {
             "/always401" => Response::new(401).with_header("Content-Type", "text/html"),
             "/always429" => {
                 c_always_429.fetch_add(1, Ordering::SeqCst);
-                Response::new(429).with_header("Content-Type", "text/html")
+                Response::new(429)
+                    .with_header("Content-Type", "text/html")
+                    .with_header("Retry-After", "0")
             }
             "/zero429" => {
                 c_zero.fetch_add(1, Ordering::SeqCst);
@@ -1340,7 +1347,9 @@ fn retry_policy_retry_after_and_transport_failures() {
             "/chain-b" => {
                 let n = c_chain_b.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
-                    Response::new(503).with_header("Content-Type", "text/html")
+                    Response::new(503)
+                        .with_header("Content-Type", "text/html")
+                        .with_header("Retry-After", "0")
                 } else {
                     Response::html(valid_page())
                 }

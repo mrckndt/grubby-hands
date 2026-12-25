@@ -149,27 +149,25 @@ fn metadata_only(html: &str, final_url: &Url) -> PageMetadata {
     }
 }
 
-/// Resolve the document base URL from the first `<base href>` (resolved against final URL).
+/// Resolve the document base URL from the first `<base href>` (resolved against the
+/// final URL). As in browsers only the first `<base>` with an `href` counts; when it is
+/// empty, unparseable, or not HTTP(S), the final URL is the base.
 fn document_base_url(html: &str, final_url: &Url) -> Url {
     let dom = dom::parse_document_html(html);
-    let mut stack = vec![dom.document.clone()];
-    while let Some(node) = stack.pop() {
-        if is_element(&node, "base")
-            && let Some(href) = get_attr(&node, "href")
-        {
-            let trimmed = href.trim();
-            if !trimmed.is_empty()
-                && let Ok(base) = final_url.join(trimmed)
-            {
-                return base;
-            }
-        }
-        let children = node.children.borrow();
-        for child in children.iter().rev() {
-            stack.push(child.clone());
-        }
-    }
-    final_url.clone()
+    let first_href = descendants(&dom.document)
+        .into_iter()
+        .filter(|node| is_element(node, "base"))
+        .find_map(|node| get_attr(&node, "href"));
+    first_href
+        .map(|href| href.trim().to_string())
+        .filter(|href| !href.is_empty())
+        .and_then(|href| final_url.join(&href).ok())
+        .filter(|base| matches!(base.scheme(), "http" | "https"))
+        .unwrap_or_else(|| final_url.clone())
+}
+
+fn is_heading_tag(tag: &str) -> bool {
+    matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
 }
 
 fn is_non_content_tag(tag: &str) -> bool {
@@ -219,21 +217,23 @@ fn is_layout_modifier_token(token: &str) -> bool {
         .any(|prefix| normalized.starts_with(prefix) || normalized.contains(&format!("-{prefix}")))
 }
 
+/// Whether `marker` occurs in a class token as a whole word: preceded by the token start
+/// or a non-alphanumeric separator, and followed by the token end or a separator
+/// (an optional plural `s` is allowed, as in `cookies-banner`).
 fn token_contains_marker(token: &str, marker: &str) -> bool {
-    let marker_starts_word = marker
-        .chars()
-        .next()
-        .is_some_and(|ch| ch.is_ascii_alphanumeric());
+    let is_word_char = |ch: char| ch.is_ascii_alphanumeric();
     let mut offset = 0usize;
-    while offset < token.len() {
-        let Some(found) = token[offset..].find(marker) else {
-            return false;
-        };
+    while let Some(found) = token[offset..].find(marker) {
         let start = offset + found;
         let end = start + marker.len();
-        let before = token[..start].chars().next_back();
-        let before_ok = !marker_starts_word || before.is_none_or(|ch| !ch.is_ascii_alphanumeric());
-        if before_ok {
+        let before_ok = token[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !is_word_char(ch));
+        let rest = &token[end..];
+        let rest = rest.strip_prefix('s').unwrap_or(rest);
+        let after_ok = rest.chars().next().is_none_or(|ch| !is_word_char(ch));
+        if before_ok && after_ok {
             return true;
         }
         offset = end;
@@ -241,9 +241,9 @@ fn token_contains_marker(token: &str, marker: &str) -> bool {
     false
 }
 
-fn matched_boilerplate_markers(tokens: &[String]) -> Vec<&'static str> {
+fn matched_boilerplate_markers(class_tokens: &[String], id: Option<&str>) -> Vec<&'static str> {
     let mut matched = Vec::new();
-    for token in tokens {
+    for token in class_tokens {
         if is_layout_modifier_token(token) {
             continue;
         }
@@ -252,6 +252,14 @@ fn matched_boilerplate_markers(tokens: &[String]) -> Vec<&'static str> {
                 matched.push(marker);
             }
         }
+    }
+    // Ids name document sections (`cookie-settings`, `subscribe-to-events`), so only an
+    // id that is exactly a marker identifies a boilerplate region.
+    if let Some(id) = id
+        && let Some(&marker) = BOILERPLATE_MARKERS.iter().find(|marker| **marker == id)
+        && !matched.contains(&marker)
+    {
+        matched.push(marker);
     }
     matched
 }
@@ -273,6 +281,9 @@ fn is_main_cleanup_target(node: &Handle) -> bool {
     if is_non_content_tag(&tag) || matches!(tag.as_str(), "nav" | "aside" | "footer" | "dialog") {
         return true;
     }
+    if is_heading_tag(&tag) {
+        return false;
+    }
     if let Some(role) = get_attr(node, "role")
         && matches!(
             role.trim().to_ascii_lowercase().as_str(),
@@ -288,18 +299,16 @@ fn is_main_cleanup_target(node: &Handle) -> bool {
     {
         return true;
     }
-    let mut tokens: Vec<String> = Vec::new();
-    if let Some(class) = get_attr(node, "class") {
-        tokens.extend(
+    let class_tokens: Vec<String> = get_attr(node, "class")
+        .map(|class| {
             class
                 .split_whitespace()
-                .map(|token| token.to_ascii_lowercase()),
-        );
-    }
-    if let Some(id) = get_attr(node, "id") {
-        tokens.push(id.to_ascii_lowercase());
-    }
-    let matched = matched_boilerplate_markers(&tokens);
+                .map(|token| token.to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+    let id = get_attr(node, "id").map(|id| id.trim().to_ascii_lowercase());
+    let matched = matched_boilerplate_markers(&class_tokens, id.as_deref());
     if matched.is_empty() {
         return false;
     }
@@ -318,17 +327,86 @@ fn is_empty_anchor(node: &Handle) -> bool {
         && dom::text_collect(node).trim().is_empty()
 }
 
-fn normalize_heading_buttons(root: &Handle) {
-    let headings: Vec<Handle> = descendants(root)
+/// Whether `href` points at a fragment of the captured page itself.
+fn is_same_page_fragment(href: &str, base_url: &Url, page_url: &Url) -> bool {
+    let trimmed = href.trim();
+    if trimmed.starts_with('#') {
+        return true;
+    }
+    let Ok(mut resolved) = base_url.join(trimmed) else {
+        return false;
+    };
+    if resolved.fragment().is_none() {
+        return false;
+    }
+    resolved.set_fragment(None);
+    let mut page = page_url.clone();
+    page.set_fragment(None);
+    resolved == page
+}
+
+fn is_same_page_anchor(node: &Handle, base_url: &Url, page_url: &Url) -> bool {
+    is_element(node, "a")
+        && get_attr(node, "href")
+            .is_some_and(|href| is_same_page_fragment(&href, base_url, page_url))
+}
+
+/// Permalink glyphs that carry no content once a heading anchor is gone.
+fn is_permalink_glyph(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '#' | '\u{00B6}' | '\u{00A7}' | '\u{1F517}' | '\u{200B}'
+                ..='\u{200D}' | '\u{2060}' | '\u{FEFF}'
+        )
+}
+
+/// Same-page permalink anchors such as `<a href="#x">¶</a>` or icon-only
+/// `<a href="#x"><svg>...</svg></a>` that would render as noise links.
+fn is_decorative_fragment_anchor(node: &Handle, base_url: &Url, page_url: &Url) -> bool {
+    is_same_page_anchor(node, base_url, page_url)
+        && dom::text_collect(node).chars().all(is_permalink_glyph)
+        && !descendants(node)
+            .iter()
+            .any(|child| is_element(child, "img"))
+}
+
+fn is_ignorable_child(node: &Handle) -> bool {
+    match &node.data {
+        markup5ever_rcdom::NodeData::Text { contents } => contents.borrow().trim().is_empty(),
+        markup5ever_rcdom::NodeData::Comment { .. } => true,
+        _ => false,
+    }
+}
+
+fn heading_elements(root: &Handle) -> Vec<Handle> {
+    descendants(root)
         .into_iter()
-        .filter(|node| {
-            matches!(
-                dom::element_name(node).as_deref(),
-                Some("h1" | "h2" | "h3" | "h4" | "h5" | "h6")
-            )
-        })
-        .collect();
-    for heading in headings {
+        .filter(|node| dom::element_name(node).is_some_and(|tag| is_heading_tag(&tag)))
+        .collect()
+}
+
+/// Headings whose only content is a link to their own fragment, such as
+/// `<h2><a href="#sign-in">Sign in</a></h2>`, become plain heading text.
+fn unwrap_heading_self_links(root: &Handle, base_url: &Url, page_url: &Url) {
+    for heading in heading_elements(root) {
+        let content: Vec<Handle> = heading
+            .children
+            .borrow()
+            .iter()
+            .filter(|child| !is_ignorable_child(child))
+            .cloned()
+            .collect();
+        if let [only] = content.as_slice()
+            && is_same_page_anchor(only, base_url, page_url)
+        {
+            dom::unwrap(only);
+        }
+    }
+}
+
+fn normalize_heading_buttons(root: &Handle) {
+    for heading in heading_elements(root) {
         let buttons: Vec<Handle> = descendants(&heading)
             .into_iter()
             .filter(|node| is_element(node, "button"))
@@ -587,6 +665,9 @@ fn class_attr_language_hint(class_attr: &str) -> Option<String> {
     None
 }
 
+/// How many ancestors of a `pre` are searched for highlighter class hints.
+const LANGUAGE_HINT_ANCESTOR_LEVELS: usize = 2;
+
 fn detect_language_hint(pre: &Handle) -> Option<String> {
     if let Some(lang) = data_language_hint(pre) {
         return Some(lang);
@@ -608,12 +689,20 @@ fn detect_language_hint(pre: &Handle) -> Option<String> {
             }
         }
     }
+    // Wrappers carry highlighter classes (`highlight-python3 > highlight > pre`), but
+    // `data-lang` far up the tree is usually an i18n marker, so data attributes are only
+    // read from the direct parent and classes from at most two ancestor levels.
     let mut ancestor = dom::parent_of(pre);
-    while let Some(node) = ancestor {
+    for level in 0..LANGUAGE_HINT_ANCESTOR_LEVELS {
+        let Some(node) = ancestor else {
+            break;
+        };
         if is_element(&node, "body") || is_element(&node, "html") {
             break;
         }
-        if let Some(lang) = data_language_hint(&node) {
+        if level == 0
+            && let Some(lang) = data_language_hint(&node)
+        {
             return Some(lang);
         }
         if let Some(class) = get_attr(&node, "class")
@@ -779,37 +868,47 @@ fn normalize_tables(root: &Handle) {
     }
 }
 
-fn clean_body(body: &Handle, base_url: &Url, should_remove: impl Fn(&Handle) -> bool) {
+fn clean_body(
+    body: &Handle,
+    base_url: &Url,
+    page_url: &Url,
+    should_remove: impl Fn(&Handle) -> bool,
+) {
     let targets: Vec<Handle> = descendants(body)
         .into_iter()
-        .filter(|node| should_remove(node) || is_empty_anchor(node))
+        .filter(|node| {
+            should_remove(node)
+                || is_empty_anchor(node)
+                || is_decorative_fragment_anchor(node, base_url, page_url)
+        })
         .collect();
     for target in targets {
         detach(&target);
     }
     normalize_heading_buttons(body);
+    unwrap_heading_self_links(body, base_url, page_url);
     annotate_code_languages(body);
     resolve_anchors(body, base_url);
 }
 
 /// Remove UI boilerplate from the original document body while keeping the head
 /// (title/meta/base) intact for Readability metadata and base-URL handling.
-fn preclean_main_document(html: &str, base_url: &Url) -> String {
+fn preclean_main_document(html: &str, base_url: &Url, page_url: &Url) -> String {
     let dom = dom::parse_document_html(html);
     let body = dom::body_handle(&dom);
-    clean_body(&body, base_url, is_main_cleanup_target);
+    clean_body(&body, base_url, page_url, is_main_cleanup_target);
     sanitize_readability_classes(&body);
     serialize_children(&dom.document)
 }
 
-fn clean_html(html: &str, base_url: &Url, full: bool) -> String {
+fn clean_html(html: &str, base_url: &Url, page_url: &Url, full: bool) -> String {
     let dom = if full {
         dom::parse_document_html(html)
     } else {
         dom::parse_fragment_html(html)
     };
     let body = dom::body_handle(&dom);
-    clean_body(&body, base_url, |node| {
+    clean_body(&body, base_url, page_url, |node| {
         if full {
             is_full_cleanup_target(node)
         } else {
@@ -819,6 +918,23 @@ fn clean_html(html: &str, base_url: &Url, full: bool) -> String {
     restore_code_placeholders(&body);
     normalize_tables(&body);
     serialize_children(&body)
+}
+
+/// Main-content text below this many non-whitespace characters counts as "too little"
+/// when the whole body holds much more (see [`FALLBACK_FULL_TEXT_RATIO`]).
+const MIN_MAIN_TEXT_CHARS: usize = 200;
+
+/// The whole body must hold at least this many times the main-content text before a
+/// too-short main extraction is replaced by whole-body conversion.
+const FALLBACK_FULL_TEXT_RATIO: usize = 5;
+
+/// Visible text size of cleaned HTML, counted in non-whitespace characters.
+fn text_chars(cleaned_html: &str) -> usize {
+    let dom = dom::parse_fragment_html(cleaned_html);
+    dom::text_collect(&dom::body_handle(&dom))
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .count()
 }
 
 fn extraction_fallback_warning() -> Warning {
@@ -831,10 +947,11 @@ fn extraction_fallback_warning() -> Warning {
 fn full_body_extraction(
     html: &str,
     base_url: &Url,
+    page_url: &Url,
     metadata: PageMetadata,
     mode: ExtractionMode,
 ) -> ExtractedContent {
-    let cleaned_html = clean_html(html, base_url, true);
+    let cleaned_html = clean_html(html, base_url, page_url, true);
     let markdown = markdown::html_to_markdown(&cleaned_html);
     let usable = policy::has_usable_markdown(&markdown);
     let warnings = match mode {
@@ -859,6 +976,7 @@ pub(crate) fn extract_content(html: &str, final_url: &Url, full: bool) -> Extrac
         return full_body_extraction(
             html,
             &base_url,
+            final_url,
             metadata_only(html, final_url),
             ExtractionMode::Full,
         );
@@ -868,7 +986,7 @@ pub(crate) fn extract_content(html: &str, final_url: &Url, full: bool) -> Extrac
         keep_classes: true,
         ..Config::default()
     };
-    let precleaned = preclean_main_document(html, &base_url);
+    let precleaned = preclean_main_document(html, &base_url, final_url);
     let readability = Readability::new(
         precleaned.as_str(),
         Some(final_url.as_str()),
@@ -879,7 +997,7 @@ pub(crate) fn extract_content(html: &str, final_url: &Url, full: bool) -> Extrac
             Ok(article) => {
                 let metadata = metadata_from_article(&article);
                 let content = article.content.to_string();
-                let cleaned = clean_html(&content, &base_url, false);
+                let cleaned = clean_html(&content, &base_url, final_url, false);
                 Some((metadata, cleaned))
             }
             Err(_) => None,
@@ -887,27 +1005,48 @@ pub(crate) fn extract_content(html: &str, final_url: &Url, full: bool) -> Extrac
         Err(_) => None,
     };
 
-    if let Some((metadata, cleaned)) = main_attempt {
-        let markdown = markdown::html_to_markdown(&cleaned);
-        if policy::has_usable_markdown(&markdown) {
-            return ExtractedContent {
-                mode: ExtractionMode::Main,
-                cleaned_html: cleaned,
-                base_url,
-                metadata,
-                warnings: Vec::new(),
-                usable: true,
-            };
-        }
-        return full_body_extraction(html, &base_url, metadata, ExtractionMode::FallbackFull);
+    let Some((metadata, cleaned)) = main_attempt else {
+        return full_body_extraction(
+            html,
+            &base_url,
+            final_url,
+            metadata_only(html, final_url),
+            ExtractionMode::FallbackFull,
+        );
+    };
+    let markdown = markdown::html_to_markdown(&cleaned);
+    if !policy::has_usable_markdown(&markdown) {
+        return full_body_extraction(
+            html,
+            &base_url,
+            final_url,
+            metadata,
+            ExtractionMode::FallbackFull,
+        );
     }
-
-    full_body_extraction(
-        html,
-        &base_url,
-        metadata_only(html, final_url),
-        ExtractionMode::FallbackFull,
-    )
+    let main_chars = text_chars(&cleaned);
+    if main_chars < MIN_MAIN_TEXT_CHARS {
+        let fallback = full_body_extraction(
+            html,
+            &base_url,
+            final_url,
+            metadata.clone(),
+            ExtractionMode::FallbackFull,
+        );
+        if fallback.usable
+            && text_chars(&fallback.cleaned_html) >= main_chars.max(1) * FALLBACK_FULL_TEXT_RATIO
+        {
+            return fallback;
+        }
+    }
+    ExtractedContent {
+        mode: ExtractionMode::Main,
+        cleaned_html: cleaned,
+        base_url,
+        metadata,
+        warnings: Vec::new(),
+        usable: true,
+    }
 }
 
 #[cfg(test)]

@@ -189,12 +189,27 @@ fn parse_retry_after_header(value: &str) -> Option<Duration> {
     parse_retry_after_at(value, SystemTime::now())
 }
 
-/// Exponential backoff with jitter for a zero-based failed attempt index.
+/// Backoff before the first retry when the server sent no `Retry-After`.
+pub(crate) const BACKOFF_BASE: Duration = Duration::from_secs(1);
+/// Upper bound for any jittered backoff delay.
+pub(crate) const BACKOFF_CAP: Duration = Duration::from_secs(10);
+/// Jitter range applied to the exponential backoff, in percent of the base delay.
+pub(crate) const BACKOFF_JITTER_PERCENT: std::ops::RangeInclusive<u32> = 80..=120;
+
+/// Exponential backoff with jitter for a zero-based failed attempt index. Pages and
+/// assets share this policy.
 pub(crate) fn backoff_delay(failed_attempt: u32) -> Duration {
-    let shift = failed_attempt.min(5);
-    let base_ms = 200u64.saturating_mul(1u64 << shift).min(5_000);
-    let jitter_pct = 80 + fastrand::u64(0..=40); // 80%..=120%
-    Duration::from_millis(base_ms.saturating_mul(jitter_pct) / 100)
+    let exponential = BACKOFF_BASE.saturating_mul(1u32 << failed_attempt.min(8));
+    let jitter_pct = fastrand::u32(BACKOFF_JITTER_PERCENT);
+    (exponential.min(BACKOFF_CAP).saturating_mul(jitter_pct) / 100).min(BACKOFF_CAP)
+}
+
+/// Keep the host cooling down for the server's `Retry-After` (capped) when the run
+/// gives up on a retryable response, so later same-host requests do not fire at once.
+fn cool_down_after_give_up(permit: &mut RequestPermit, retry_after: Option<Duration>) {
+    if let Some(delay) = retry_after {
+        permit.set_cooldown(delay.min(MAX_RETRY_AFTER));
+    }
 }
 
 fn next_retry_delay(attempt: u32, retry_after: Option<Duration>) -> Option<Duration> {
@@ -397,6 +412,7 @@ impl HttpClient {
                 } => {
                     if attempt >= self.retries {
                         let final_url = failure.final_url.clone();
+                        cool_down_after_give_up(&mut permit, failure.retry_after);
                         drop(permit);
                         return Err(PageFetchFailure {
                             error: retryable_to_terminal(failure),
@@ -405,6 +421,7 @@ impl HttpClient {
                     }
                     let Some(delay) = next_retry_delay(attempt, failure.retry_after) else {
                         let final_url = failure.final_url.clone();
+                        cool_down_after_give_up(&mut permit, failure.retry_after);
                         drop(permit);
                         return Err(PageFetchFailure {
                             error: PageFetchError::RetryAfterTooLong {
@@ -595,10 +612,12 @@ impl HttpClient {
                     mut permit,
                 } => {
                     if attempt >= self.retries {
+                        cool_down_after_give_up(&mut permit, failure.retry_after);
                         drop(permit);
                         return Err(image_retryable_terminal(failure));
                     }
                     let Some(delay) = next_retry_delay(attempt, failure.retry_after) else {
+                        cool_down_after_give_up(&mut permit, failure.retry_after);
                         drop(permit);
                         return Err(ImageFetchError::DownloadFailed(
                             "Retry-After longer than 60 seconds".to_string(),
@@ -1006,18 +1025,27 @@ mod tests {
 
     #[test]
     fn backoff_is_exponential_and_jittered() {
-        let first = backoff_delay(0);
-        assert!(
-            first >= Duration::from_millis(160) && first <= Duration::from_millis(240),
-            "{first:?}"
-        );
-        let third = backoff_delay(2);
-        assert!(
-            third >= Duration::from_millis(640) && third <= Duration::from_millis(960),
-            "{third:?}"
-        );
-        let capped = backoff_delay(10);
-        assert!(capped <= Duration::from_millis(6_000));
+        // Policy: 1s base, doubling per failed attempt, +-20% jitter, 10s cap.
+        assert_eq!(BACKOFF_BASE, Duration::from_secs(1));
+        assert_eq!(BACKOFF_CAP, Duration::from_secs(10));
+        for _ in 0..50 {
+            let first = backoff_delay(0);
+            assert!(
+                first >= Duration::from_millis(800) && first <= Duration::from_millis(1_200),
+                "{first:?}"
+            );
+            let third = backoff_delay(2);
+            assert!(
+                third >= Duration::from_millis(3_200) && third <= Duration::from_millis(4_800),
+                "{third:?}"
+            );
+            let capped = backoff_delay(10);
+            assert!(
+                capped >= Duration::from_secs(8) && capped <= Duration::from_secs(10),
+                "{capped:?}"
+            );
+            assert!(backoff_delay(u32::MAX) <= Duration::from_secs(10));
+        }
     }
 
     #[test]

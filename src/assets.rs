@@ -293,6 +293,24 @@ fn unwrap_picture_for_img(img: &Handle) {
     img.parent.set(Some(Rc::downgrade(&grand)));
 }
 
+/// Replace `data:` link targets with their bounded identifier so payloads never
+/// reach `index.md`.
+fn bound_data_links(root: &Handle) {
+    for link in descendants(root) {
+        if !(is_element(&link, "a") || is_element(&link, "area")) {
+            continue;
+        }
+        let Some(href) = get_attr(&link, "href") else {
+            continue;
+        };
+        let trimmed = href.trim();
+        if is_data_uri(trimmed) {
+            let identifier = naming::data_identifier(trimmed, &data_uri_normalized_media(trimmed));
+            set_attr(&link, "href", &identifier);
+        }
+    }
+}
+
 fn normalize_content_images(
     cleaned_html: &str,
     base_url: &Url,
@@ -322,6 +340,7 @@ fn normalize_content_images(
         remove_attr(&img, "data-lazy-src");
         unwrap_picture_for_img(&img);
     }
+    bound_data_links(&body);
     (serialize_children(&body), sources)
 }
 
@@ -464,10 +483,30 @@ fn data_failure_outcome(
     })
 }
 
+/// Markdown pointy-bracket destination (`<...>`), so raw sources with spaces or
+/// parentheses keep the image syntax intact.
+fn markdown_angle_destination(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('<');
+    for ch in raw.chars() {
+        match ch {
+            '<' | '>' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\n' => out.push_str("%0A"),
+            '\r' => out.push_str("%0D"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('>');
+    out
+}
+
 fn plain_failure_outcome(source_uri: &str, code: WarningCode, message: String) -> SourceOutcome {
     SourceOutcome::Failure(SourceFailure {
         warning: Warning::with_url(code, message, source_uri.to_string()),
-        replacement: source_uri.to_string(),
+        replacement: markdown_angle_destination(source_uri),
     })
 }
 
@@ -507,10 +546,12 @@ async fn resolve_source_uri(
         return match decode_data_uri_payload(source_uri) {
             DataUriDecode::Bytes(bytes) => {
                 let identifier = naming::data_identifier(source_uri, &normalized);
+                let media_type = naming::canonical_image_media_type(&normalized)
+                    .map_or_else(|| normalized.clone(), str::to_string);
                 SourceOutcome::Success(SourceSuccess {
                     source_uri: source_uri.to_string(),
                     asset_url: identifier,
-                    media_type: normalized,
+                    media_type,
                     extension: extension.to_string(),
                     bytes,
                     is_data: true,

@@ -1594,3 +1594,215 @@ fn full_mode_keeps_heading_text_inside_button_with_svg_span() {
         parsed.body
     );
 }
+
+/// Capture one page in default (main) mode over HTTP only and return its metadata and index.md.
+fn capture_main_page(label: &str, path: &str, html: String) -> (serde_json::Value, ParsedMarkdown) {
+    let server = Server::new(move |_| Response::html(html.clone()));
+    let dir = TestDir::new(label);
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url(path),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let (_, metadata, parsed) = read_bundle_index(&dest, &report);
+    (metadata, parsed)
+}
+
+#[test]
+fn main_extraction_keeps_sections_whose_ids_resemble_boilerplate_markers() {
+    let prose = "This documentation section explains the configuration option in detail with enough technical prose for extraction. ".repeat(3);
+    let html = format!(
+        r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Settings Guide</title></head><body>
+        <main><article>
+          <h1>Settings Guide</h1>
+          <p>{prose}</p>
+          <h2 id="cookie-settings">Cookie settings</h2>
+          <p>Cookie settings section body explains how the session cookie lifetime is configured. {prose}</p>
+          <section id="subscribe-to-events">
+            <h2>Subscribe to events</h2>
+            <p>Event subscription section body explains webhook delivery and retries. {prose}</p>
+          </section>
+          <h2 id="modal">Modal</h2>
+          <p>Modal heading section body explains the modal component API. {prose}</p>
+        </article></main>
+        <div class="cookie-banner">We use cookies banner text.</div>
+        </body></html>"#
+    );
+    let (metadata, parsed) = capture_main_page("boilerplate-like-ids", "/settings", html);
+    assert_eq!(metadata["extraction"]["mode"], "main", "{metadata}");
+    let body = &parsed.body;
+    for kept in [
+        "## Cookie settings",
+        "Cookie settings section body",
+        "## Subscribe to events",
+        "Event subscription section body",
+        "## Modal",
+        "Modal heading section body",
+    ] {
+        assert!(body.contains(kept), "missing {kept:?}:\n{body}");
+    }
+    assert!(!body.contains("We use cookies banner text"), "{body}");
+}
+
+#[test]
+fn main_extraction_falls_back_when_main_text_is_tiny_and_body_is_much_larger() {
+    let callout = "This callout carries the actual reference content of the page, with option names, defaults and caveats spelled out. ".repeat(4);
+    let html = format!(
+        r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Tiny Main</title></head><body>
+        <main><article><h1>Tiny Main</h1><p>Short teaser sentence.</p></article></main>
+        <aside><h2>First reference block</h2><p>{callout}</p></aside>
+        <aside><h2>Second reference block</h2><p>{callout}</p></aside>
+        <aside><h2>Third reference block</h2><p>{callout}</p></aside>
+        </body></html>"#
+    );
+    let (metadata, parsed) = capture_main_page("tiny-main-fallback", "/tiny", html);
+    assert_eq!(
+        metadata["extraction"]["mode"], "fallback_full",
+        "{metadata}"
+    );
+    let codes: Vec<&str> = metadata["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, ["extraction_fallback"], "{metadata}");
+    assert!(
+        parsed.body.contains("Third reference block"),
+        "{}",
+        parsed.body
+    );
+    assert!(
+        parsed.body.contains("Short teaser sentence."),
+        "{}",
+        parsed.body
+    );
+}
+
+#[test]
+fn heading_permalink_anchors_are_dropped_or_unwrapped() {
+    let prose = "This paragraph carries enough technical prose so readability keeps the article as the main content of the page. ".repeat(2);
+    let html = format!(
+        r##"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Anchors</title></head><body>
+        <main><article>
+          <h1>Anchors</h1>
+          <p>{prose}</p>
+          <h2 id="sign-in"><a class="text-gray-700 hover:underline" href="#sign-in">Sign in</a></h2>
+          <p>{prose}</p>
+          <h2 id="install"><a class="anchor" href="#install" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M0 0h16v16H0z"></path></svg></a>Install the agent</h2>
+          <p>{prose}</p>
+          <h3 id="pilcrow">Pilcrow topic<a class="headerlink" href="#pilcrow" title="Link to this heading">&para;</a></h3>
+          <p>{prose}</p>
+          <h3 id="emoji">Emoji topic <a href="#emoji"> &#x1F517;&#x200B; </a></h3>
+          <p>{prose} See <a href="#install">the install section</a>.</p>
+        </article></main>
+        </body></html>"##
+    );
+    let (metadata, parsed) = capture_main_page("heading-permalinks", "/anchors", html);
+    assert_eq!(metadata["extraction"]["mode"], "main", "{metadata}");
+    let headings: Vec<&str> = parsed
+        .body
+        .lines()
+        .filter(|line| line.starts_with('#'))
+        .map(str::trim)
+        .collect();
+    for expected in [
+        "## Sign in",
+        "## Install the agent",
+        "### Pilcrow topic",
+        "### Emoji topic",
+    ] {
+        assert!(
+            headings.contains(&expected),
+            "missing {expected:?}: {headings:?}\n{}",
+            parsed.body
+        );
+    }
+    assert!(
+        parsed.body.contains("[the install section]("),
+        "in-text fragment links must stay links:\n{}",
+        parsed.body
+    );
+}
+
+#[test]
+fn code_fence_language_ignores_distant_i18n_data_lang_wrappers() {
+    let prose = "This paragraph carries enough technical prose so readability keeps the article as the main content of the page. ".repeat(2);
+    let html = format!(
+        r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Output</title></head><body>
+        <div data-lang="en"><main><article>
+          <h1>Output</h1>
+          <p>{prose}</p>
+          <section><div class="example"><pre>plain command output line</pre></div></section>
+          <p>{prose}</p>
+        </article></main></div>
+        </body></html>"#
+    );
+    let (_, parsed) = capture_main_page("i18n-data-lang", "/output", html);
+    let blocks = fenced_blocks(&parsed.body);
+    assert!(
+        blocks
+            .iter()
+            .any(|(lang, body)| lang.is_empty() && body.contains("plain command output line")),
+        "fence must have no language: {blocks:?}\n{}",
+        parsed.body
+    );
+}
+
+#[test]
+fn first_base_href_wins_and_non_http_base_falls_back_to_page_url() {
+    let prose = "This paragraph carries enough technical prose so readability keeps the article as the main content of the page. ".repeat(2);
+    let html = format!(
+        r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Bases</title>
+        <base href="javascript:void(0)"><base href="/second-base/"></head><body>
+        <main><article><h1>Bases</h1><p>{prose} Read the <a href="guide.html">guide page</a>.</p><p>{prose}</p></article></main>
+        </body></html>"#
+    );
+    let server_html = html.clone();
+    let server = Server::new(move |_| Response::html(server_html.clone()));
+    let dir = TestDir::new("first-base-wins");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/docs/page"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let (_, _, parsed) = read_bundle_index(&dest, &report);
+    let expected = format!("[guide page]({})", server.url("/docs/guide.html"));
+    assert!(parsed.body.contains(&expected), "{}", parsed.body);
+}

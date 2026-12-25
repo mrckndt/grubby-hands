@@ -372,7 +372,11 @@ pub(crate) fn write_staging_bundle(
             }
             write_synced_file(&target, &file.bytes)?;
         }
+        sync_dir(&assets_dir)
+            .map_err(|err| format!("failed to sync {}: {err}", assets_dir.display()))?;
     }
+    // Persist the directory entries themselves before staging is renamed into place.
+    sync_dir(staging).map_err(|err| format!("failed to sync {}: {err}", staging.display()))?;
     Ok(())
 }
 
@@ -424,14 +428,17 @@ pub(crate) fn replace_staged_bundle(
                 ));
             }
             if let Err(err) = sync_dir(destination) {
-                // Roll back the fresh install so no un-synced bundle is reported.
-                if fs::rename(&target, staging).is_ok() {
+                // Roll back the fresh install so no un-synced bundle is reported. If the
+                // rollback rename fails too, the target is left alone: it holds a complete
+                // bundle, and deleting a path in an unknown state is never safe.
+                let detail = if fs::rename(&target, staging).is_ok() {
                     remove_dir_best_effort(staging);
+                    "new bundle rolled back"
                 } else {
-                    remove_dir_best_effort(&target);
-                }
+                    "new bundle left in place"
+                };
                 return ReplaceOutcome::Failed(format!(
-                    "failed to sync destination after bundle rename: {err}"
+                    "failed to sync destination after bundle rename: {err} ({detail})"
                 ));
             }
             ReplaceOutcome::Committed
@@ -453,13 +460,16 @@ pub(crate) fn replace_staged_bundle(
                 ));
             }
             if let Err(err) = sync_dir(destination) {
-                // Try to restore the previous bundle.
-                if fs::rename(&target, staging).is_err() {
-                    remove_dir_best_effort(&target);
-                }
-                let restored = fs::rename(&trash, &target).is_ok();
-                remove_dir_best_effort(staging);
-                let detail = trash_restore_detail(restored);
+                // Try to restore the previous bundle. If the new bundle cannot be moved
+                // out of the way, it stays at the target (never deleted) and the previous
+                // bundle stays in trash, which next-run recovery then discards.
+                let detail = if fs::rename(&target, staging).is_ok() {
+                    let restored = fs::rename(&trash, &target).is_ok();
+                    remove_dir_best_effort(staging);
+                    trash_restore_detail(restored)
+                } else {
+                    "new bundle left in place; previous bundle remains in trash"
+                };
                 return ReplaceOutcome::Failed(format!(
                     "failed to sync destination after bundle swap: {err} ({detail})"
                 ));

@@ -25,6 +25,23 @@ use crate::http::{RequestKind, Scheduler};
 const SETTLE_BOUND: Duration = Duration::from_millis(2_000);
 /// DOM stability polling interval within the settle bound.
 const SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Fixed internal bound for starting the driver and launching the browser engine.
+const LAUNCH_BOUND: Duration = Duration::from_secs(60);
+/// Fixed internal bound for each non-navigation driver call (context/page creation,
+/// DOM serialization, context and browser shutdown), so a hung renderer cannot hold
+/// the capture lock, scheduler permit, and host gate forever.
+const OPERATION_BOUND: Duration = Duration::from_secs(30);
+
+/// Run a driver call under a time bound; expiry is a capture failure for `stage`.
+async fn within<F: std::future::Future>(
+    stage: &str,
+    bound: Duration,
+    call: F,
+) -> Result<F::Output, BrowserError> {
+    tokio::time::timeout(bound, call)
+        .await
+        .map_err(|_| BrowserError::CaptureFailed(format!("{stage}: timed out after {bound:?}")))
+}
 
 struct BrowserState {
     playwright: Option<Playwright>,
@@ -60,10 +77,20 @@ impl PlaywrightBackend {
             return Err(err.clone());
         }
         if state.playwright.is_none() {
-            match Playwright::launch().await {
-                Ok(playwright) => state.playwright = Some(playwright),
-                Err(err) => {
+            match within(
+                "start the Playwright driver",
+                LAUNCH_BOUND,
+                Playwright::launch(),
+            )
+            .await
+            {
+                Ok(Ok(playwright)) => state.playwright = Some(playwright),
+                Ok(Err(err)) => {
                     let error = classify_driver_start_error(err);
+                    state.launch_error = Some(error.clone());
+                    return Err(error);
+                }
+                Err(error) => {
                     state.launch_error = Some(error.clone());
                     return Err(error);
                 }
@@ -75,13 +102,15 @@ impl PlaywrightBackend {
             return Err(error);
         };
         let browser_type = select_browser_type(playwright, engine);
-        match browser_type.launch().await {
+        let launched = within("launch browser engine", LAUNCH_BOUND, browser_type.launch())
+            .await
+            .and_then(|result| result.map_err(|err| classify_launch_error(engine, err)));
+        match launched {
             Ok(browser) => {
                 state.browser = Some(browser);
                 Ok(())
             }
-            Err(err) => {
-                let error = classify_launch_error(engine, err);
+            Err(error) => {
                 state.launch_error = Some(error.clone());
                 Err(error)
             }
@@ -109,22 +138,26 @@ impl PlaywrightBackend {
                 .clone()
                 .ok_or_else(|| BrowserError::CaptureFailed("browser is not launched".to_string()))?
         };
-        let context = browser
-            .new_context()
-            .await
+        let context = within("create context", OPERATION_BOUND, browser.new_context())
+            .await?
             .map_err(|err| capture_failed("create context", err))?;
         let result = capture_in_context(&context, url, timeout).await;
-        let _ = context.close().await;
+        let _ = within("close context", OPERATION_BOUND, context.close()).await;
         result
     }
 
     async fn close_inner(&self) {
         let mut state = self.state.lock().await;
         if let Some(browser) = state.browser.take() {
-            let _ = browser.close().await;
+            let _ = within("close browser", OPERATION_BOUND, browser.close()).await;
         }
         if let Some(playwright) = state.playwright.take() {
-            let _ = playwright.shutdown().await;
+            let _ = within(
+                "stop the Playwright driver",
+                OPERATION_BOUND,
+                playwright.shutdown(),
+            )
+            .await;
         }
     }
 }
@@ -265,9 +298,8 @@ async fn capture_in_context(
     url: &Url,
     timeout: Duration,
 ) -> Result<BrowserCaptureData, BrowserError> {
-    let page = context
-        .new_page()
-        .await
+    let page = within("create page", OPERATION_BOUND, context.new_page())
+        .await?
         .map_err(|err| capture_failed("create page", err))?;
 
     // Track main-frame document responses across the initial navigation and any
@@ -317,10 +349,9 @@ async fn capture_in_context(
         )
         .await;
     }
-    let mut dom = match page.content().await {
-        Ok(dom) => dom,
-        Err(err) => return Err(capture_failed("serialize rendered DOM", err)),
-    };
+    let mut dom = within("serialize rendered DOM", OPERATION_BOUND, page.content())
+        .await?
+        .map_err(|err| capture_failed("serialize rendered DOM", err))?;
     loop {
         let now = Instant::now();
         if now >= deadline {
@@ -330,19 +361,21 @@ async fn capture_in_context(
         tokio::time::sleep(sleep_for).await;
         if Instant::now() >= deadline {
             // Capture the current DOM one last time before continuing.
-            if let Ok(latest) = page.content().await {
+            if let Ok(Ok(latest)) =
+                within("serialize rendered DOM", OPERATION_BOUND, page.content()).await
+            {
                 dom = latest;
             }
             break;
         }
-        match page.content().await {
-            Ok(next) => {
+        match within("serialize rendered DOM", OPERATION_BOUND, page.content()).await {
+            Ok(Ok(next)) => {
                 if next == dom {
                     break;
                 }
                 dom = next;
             }
-            Err(_) => {
+            Ok(Err(_)) | Err(_) => {
                 // A DOM was already available; keep the last captured DOM.
                 break;
             }
@@ -487,6 +520,25 @@ mod tests {
                 panic!("a driver that exists but fails to start is a capture failure")
             }
         }
+    }
+
+    #[tokio::test]
+    async fn bounded_driver_calls_fail_instead_of_hanging() {
+        let hung = within(
+            "serialize rendered DOM",
+            Duration::from_millis(20),
+            std::future::pending::<()>(),
+        )
+        .await;
+        match hung {
+            Err(BrowserError::CaptureFailed(message)) => {
+                assert!(message.contains("serialize rendered DOM"), "{message}");
+                assert!(message.contains("timed out"), "{message}");
+            }
+            other => panic!("expected a bounded capture failure, got {other:?}"),
+        }
+        let ready = within("create page", Duration::from_secs(1), async { 7 }).await;
+        assert!(matches!(ready, Ok(7)));
     }
 
     #[test]

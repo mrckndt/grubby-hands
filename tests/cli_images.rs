@@ -707,7 +707,9 @@ fn image_fetches_obey_retry_policy_and_redirect_limits() {
                     .with_body(b"flaky-image-bytes".to_vec())
             }
         }
-        "/img/always503.png" => Response::new(503).with_header("Content-Type", "text/html"),
+        "/img/always503.png" => Response::new(503)
+            .with_header("Content-Type", "text/html")
+            .with_header("Retry-After", "0"),
         "/img/loop.png" => Response::redirect(302, "/img/hop0"),
         "/img/hop0" => Response::redirect(302, "/img/hop1"),
         "/img/hop1" => Response::redirect(302, "/img/hop2"),
@@ -925,4 +927,133 @@ fn oversized_data_image_is_bounded_in_outputs() {
     assert!(!metadata_text.contains(&uri));
     assert!(!dest.join("grubby-hands-manifest.json").exists());
     assert!(!index_text.contains(&b64(&big[..128])));
+}
+
+/// Capture `/page` over HTTP only and return the run plus bundle directory.
+fn capture_page(server: &Server, dir: &TestDir) -> (CliRun, std::path::PathBuf) {
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--no-render",
+            &server.url("/page"),
+        ],
+        dir.path(),
+    );
+    let report = run.json();
+    let bundle = dest.join(report["entries"][0]["bundle"].as_str().unwrap());
+    (run, bundle)
+}
+
+#[test]
+fn image_media_type_aliases_are_accepted_and_canonicalized() {
+    let jpg_data_uri = format!("data:image/jpg;base64,{}", b64(b"data-jpg-bytes"));
+    let page = article_with_images(&format!(
+        r#"<img src="/img/a" alt="jpg"><img src="/img/b" alt="pjpeg">
+           <img src="/img/c" alt="x-png"><img src="/img/d" alt="svg">
+           <img src="{jpg_data_uri}" alt="data jpg">"#
+    ));
+    let server = Server::new(move |req| {
+        let (media_type, body): (&str, &[u8]) = match req.path.as_str() {
+            "/page" => return Response::html(page.clone()),
+            "/img/a" => ("image/jpg", b"jpg-bytes"),
+            "/img/b" => ("image/pjpeg; charset=binary", b"pjpeg-bytes"),
+            "/img/c" => ("IMAGE/X-PNG", b"x-png-bytes"),
+            "/img/d" => ("image/svg", b"<svg></svg>"),
+            _ => return Response::new(404).without_content_type(),
+        };
+        Response::new(200)
+            .with_header("Content-Type", media_type)
+            .with_body(body.to_vec())
+    });
+    let dir = TestDir::new("image-media-aliases");
+    let (run, bundle) = capture_page(&server, &dir);
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let metadata = read_json(&bundle.join("metadata.json"));
+    assert_eq!(metadata["status"], "complete", "{metadata}");
+    let assets = metadata["assets"].as_array().unwrap();
+    let observed: Vec<(&str, &str)> = assets
+        .iter()
+        .map(|asset| {
+            let path = asset["path"].as_str().unwrap();
+            let ext = path.rsplit('.').next().unwrap();
+            (asset["media_type"].as_str().unwrap(), ext)
+        })
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            ("image/jpeg", "jpg"),
+            ("image/jpeg", "jpg"),
+            ("image/png", "png"),
+            ("image/svg+xml", "svg"),
+            ("image/jpeg", "jpg"),
+        ],
+        "{metadata}"
+    );
+    let data_id = format!(
+        "data:image/jpg;sha256:{}",
+        &sha256_hex(jpg_data_uri.as_bytes())[..16]
+    );
+    assert_eq!(assets[4]["url"], data_id);
+}
+
+#[test]
+fn failed_destinations_are_wrapped_and_data_links_are_bounded() {
+    let link_payload = b64(b"secret linked data payload that must not be copied");
+    let data_link = format!("data:text/plain;base64,{link_payload}");
+    let page = article_with_images(&format!(
+        r#"<img src="blob:https://example.com/odd id) (1" alt="blob">
+           <img src="ftp://example.com/odd)name.png" alt="ftp">
+           <p>Download the <a href="{data_link}">attached notes</a> for details.</p>"#
+    ));
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/page" => Response::html(page.clone()),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("wrapped-failure-destinations");
+    let (run, bundle) = capture_page(&server, &dir);
+    assert_eq!(
+        run.code(),
+        1,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let metadata = read_json(&bundle.join("metadata.json"));
+    let index_text = fs::read_to_string(bundle.join("index.md")).unwrap();
+    let body = parse_index_md(&index_text).body;
+    let warnings = metadata["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 2, "{warnings:#?}");
+    for warning in warnings {
+        let url = warning["url"].as_str().unwrap();
+        assert!(
+            body.contains(&format!("](<{url}>)")),
+            "failure destination {url:?} not wrapped:\n{body}"
+        );
+    }
+    let link_id = format!(
+        "data:text/plain;sha256:{}",
+        &sha256_hex(data_link.as_bytes())[..16]
+    );
+    assert!(
+        body.contains(&format!("[attached notes]({link_id})")),
+        "data link not bounded:\n{body}"
+    );
+    assert!(
+        !index_text.contains(&link_payload),
+        "payload leaked:\n{index_text}"
+    );
 }

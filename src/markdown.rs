@@ -24,9 +24,27 @@ pub(crate) struct Frontmatter<'a> {
     pub fetch_mode: &'a str,
 }
 
+/// Characters YAML 1.2 does not allow unescaped (DEL, C1 controls) or treats as line
+/// breaks (U+2028, U+2029); JSON escaping leaves them raw, so they get `\uXXXX`.
+fn needs_yaml_escape(ch: char) -> bool {
+    matches!(ch, '\u{7F}'..='\u{9F}' | '\u{2028}' | '\u{2029}')
+}
+
 /// Quote a scalar as a YAML double-quoted string (JSON-compatible escaping).
 pub(crate) fn yaml_quoted(value: &str) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
+    let json = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string());
+    if !json.chars().any(needs_yaml_escape) {
+        return json;
+    }
+    let mut out = String::with_capacity(json.len() + 16);
+    for ch in json.chars() {
+        if needs_yaml_escape(ch) {
+            out.push_str(&format!("\\u{:04X}", u32::from(ch)));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn push_yaml_field(out: &mut String, key: &str, value: &str) {
@@ -94,6 +112,7 @@ mod tests {
             "null",
             "Unicode café 日本語 🚀",
             "Backslash \\ path",
+            "Controls \u{7F} del \u{80} c1 \u{9F} end \u{2028} ls \u{2029} ps",
             "",
         ];
         for title in titles {
@@ -111,6 +130,12 @@ mod tests {
             let rest = &rendered[4..];
             let end = rest.find("\n---\n").unwrap();
             let frontmatter = &rest[..end];
+            assert!(
+                !frontmatter
+                    .chars()
+                    .any(|ch| matches!(ch, '\u{7F}'..='\u{9F}' | '\u{2028}' | '\u{2029}')),
+                "raw DEL, C1 or line separator in frontmatter: {frontmatter:?}"
+            );
             let mut fields = std::collections::HashMap::new();
             for line in frontmatter.lines() {
                 let (key, value) = line.split_once(": ").unwrap();

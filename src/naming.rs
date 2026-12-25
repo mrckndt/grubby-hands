@@ -250,9 +250,28 @@ pub(crate) fn destination_display(path: &Path) -> String {
     }
 }
 
-/// Recognized image media types mapped to extensions.
-pub(crate) fn image_extension_for_media_type(media_type: &str) -> Option<&'static str> {
+/// Canonical form of a recognized image media type essence. Common non-standard
+/// aliases servers still send (`image/jpg`, `image/pjpeg`, `image/x-png`, `image/svg`)
+/// map to their registered type.
+pub(crate) fn canonical_image_media_type(media_type: &str) -> Option<&'static str> {
     match media_type {
+        "image/png" | "image/x-png" => Some("image/png"),
+        "image/jpeg" | "image/jpg" | "image/pjpeg" => Some("image/jpeg"),
+        "image/gif" => Some("image/gif"),
+        "image/webp" => Some("image/webp"),
+        "image/svg+xml" | "image/svg" => Some("image/svg+xml"),
+        "image/avif" => Some("image/avif"),
+        "image/bmp" => Some("image/bmp"),
+        "image/x-icon" => Some("image/x-icon"),
+        "image/vnd.microsoft.icon" => Some("image/vnd.microsoft.icon"),
+        "image/tiff" => Some("image/tiff"),
+        _ => None,
+    }
+}
+
+/// Recognized image media types (including aliases) mapped to extensions.
+pub(crate) fn image_extension_for_media_type(media_type: &str) -> Option<&'static str> {
+    match canonical_image_media_type(media_type)? {
         "image/png" => Some("png"),
         "image/jpeg" => Some("jpg"),
         "image/gif" => Some("gif"),
@@ -266,10 +285,9 @@ pub(crate) fn image_extension_for_media_type(media_type: &str) -> Option<&'stati
     }
 }
 
-/// Recognize an image media type essence (lowercase, no parameters) if supported.
+/// Recognize an image media type essence and return its canonical form if supported.
 pub(crate) fn recognized_image_media_type(raw: &str) -> Option<String> {
-    let normalized = normalized_media_type(raw);
-    image_extension_for_media_type(&normalized).map(|_| normalized)
+    canonical_image_media_type(&normalized_media_type(raw)).map(str::to_string)
 }
 
 /// Map a URL path extension to an image media type and extension.
