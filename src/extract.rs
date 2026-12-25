@@ -7,6 +7,7 @@
 
 use dom_query::{Document, NodeRef};
 use dom_smoothie::{Config, Metadata, Readability};
+use serde::Serialize;
 use url::Url;
 
 use crate::assets::ContentMarkdown;
@@ -15,21 +16,12 @@ use crate::error::{Warning, WarningCode};
 use crate::policy;
 
 /// Which extraction pipeline produced the cleaned content.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum ExtractionMode {
     Main,
     Full,
     FallbackFull,
-}
-
-impl ExtractionMode {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Main => "main",
-            Self::Full => "full",
-            Self::FallbackFull => "fallback_full",
-        }
-    }
 }
 
 /// Discovered page metadata.

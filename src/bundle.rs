@@ -13,9 +13,16 @@ use std::path::{Component, Path, PathBuf};
 
 use fs2::FileExt;
 
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+
 use crate::assets::AssetFile;
-use crate::error::RunErrorCode;
-use crate::naming::{self, LOCK_FILE, destination_display, parse_staging_name, parse_trash_name};
+use crate::error::{EntryStatus, RunErrorCode};
+use crate::naming::{
+    self, INDEX_FILE, LOCK_FILE, METADATA_FILE, RAW_HTML_FILE, destination_display,
+    parse_staging_name, parse_trash_name,
+};
+use metadata::SCHEMA_VERSION;
 
 /// A run-level failure detected while preparing the locked destination.
 #[derive(Debug, Clone)]
@@ -49,42 +56,14 @@ pub(crate) fn lock_destination_blocking(path: &Path) -> Result<LockedDestination
         return Err(unusable("destination path is empty".to_string()));
     }
     match fs::metadata(path) {
-        Ok(meta) => {
-            if !meta.is_dir() {
-                return Err(unusable(format!(
-                    "destination {} exists but is not a directory",
-                    path.display()
-                )));
-            }
-            if let Err(err) = fs::read_dir(path) {
-                return Err(unusable(format!(
-                    "destination {} cannot be accessed as a directory: {err}",
-                    path.display()
-                )));
-            }
-        }
+        Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if let Err(create_err) = fs::create_dir_all(path) {
-                return Err(unusable(format!(
-                    "destination {} could not be created: {create_err}",
+            fs::create_dir_all(path).map_err(|err| {
+                unusable(format!(
+                    "destination {} could not be created: {err}",
                     path.display()
-                )));
-            }
-            match fs::metadata(path) {
-                Ok(meta) if meta.is_dir() => {}
-                Ok(_) => {
-                    return Err(unusable(format!(
-                        "destination {} is not a directory after creation",
-                        path.display()
-                    )));
-                }
-                Err(meta_err) => {
-                    return Err(unusable(format!(
-                        "destination {} could not be inspected after creation: {meta_err}",
-                        path.display()
-                    )));
-                }
-            }
+                ))
+            })?;
         }
         Err(err) => {
             return Err(unusable(format!(
@@ -92,6 +71,28 @@ pub(crate) fn lock_destination_blocking(path: &Path) -> Result<LockedDestination
                 path.display()
             )));
         }
+    }
+    // One check covers both a pre-existing and a just-created destination.
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(unusable(format!(
+                "destination {} exists but is not a directory",
+                path.display()
+            )));
+        }
+        Err(err) => {
+            return Err(unusable(format!(
+                "destination {} cannot be accessed: {err}",
+                path.display()
+            )));
+        }
+    }
+    if let Err(err) = fs::read_dir(path) {
+        return Err(unusable(format!(
+            "destination {} cannot be accessed as a directory: {err}",
+            path.display()
+        )));
     }
 
     let lock_path = path.join(LOCK_FILE);
@@ -132,7 +133,7 @@ pub(crate) fn lock_destination_blocking(path: &Path) -> Result<LockedDestination
 }
 
 /// Remove or restore orphaned tool-owned entries under the destination lock.
-pub(crate) fn recover_orphans(destination: &Path) -> Result<(), String> {
+fn recover_orphans(destination: &Path) -> Result<(), String> {
     let entries = fs::read_dir(destination).map_err(|err| {
         format!(
             "failed to read destination {}: {err}",
@@ -222,74 +223,64 @@ pub(crate) fn inspect_target(
     normalized_source: &str,
 ) -> TargetState {
     let target = destination.join(bundle_name);
-    let metadata = match fs::symlink_metadata(&target) {
-        Ok(meta) => meta,
+    match fs::symlink_metadata(&target) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        // Symlinks and non-directories are never owned.
+        Ok(_) => return TargetState::Foreign,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return TargetState::Absent,
         Err(_) => return TargetState::Foreign,
-    };
-    if !metadata.file_type().is_dir() {
-        // Symlinks and non-directories are never owned.
-        return TargetState::Foreign;
     }
-    let Ok(canon_target) = fs::canonicalize(&target) else {
-        return TargetState::Foreign;
-    };
-    for required in ["index.md", "raw.html", "metadata.json"] {
-        let required_path = target.join(required);
-        let Ok(canon) = fs::canonicalize(&required_path) else {
-            return TargetState::Foreign;
-        };
-        if !canon.starts_with(&canon_target) || !canon.is_file() {
-            return TargetState::Foreign;
-        }
+    owned_warning_count(&target, normalized_source).map_or(TargetState::Foreign, |warnings| {
+        TargetState::Owned { warnings }
+    })
+}
+
+/// The `metadata.json` fields ownership recognition reads; other fields are ignored.
+#[derive(Deserialize)]
+struct OwnershipProbe {
+    schema_version: u32,
+    status: EntryStatus,
+    source_url: String,
+    assets: Vec<AssetProbe>,
+    #[serde(default)]
+    warnings: Vec<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct AssetProbe {
+    path: String,
+}
+
+/// Warning count of an owned bundle at `target`, or `None` when it is not a tool-owned
+/// complete or partial bundle for `normalized_source`.
+fn owned_warning_count(target: &Path, normalized_source: &str) -> Option<u32> {
+    let root = fs::canonicalize(target).ok()?;
+    let required = [INDEX_FILE, RAW_HTML_FILE, METADATA_FILE];
+    if !required
+        .iter()
+        .all(|name| is_file_within(&root, &target.join(name)))
+    {
+        return None;
     }
-    let Ok(metadata_text) = fs::read_to_string(target.join("metadata.json")) else {
-        return TargetState::Foreign;
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&metadata_text) else {
-        return TargetState::Foreign;
-    };
-    if value.get("schema_version").and_then(|v| v.as_u64()) != Some(1) {
-        return TargetState::Foreign;
+    let text = fs::read_to_string(target.join(METADATA_FILE)).ok()?;
+    let probe: OwnershipProbe = serde_json::from_str(&text).ok()?;
+    if probe.schema_version != SCHEMA_VERSION || probe.status == EntryStatus::Failed {
+        return None;
     }
-    match value.get("status").and_then(|v| v.as_str()) {
-        Some("complete") | Some("partial") => {}
-        _ => return TargetState::Foreign,
+    let source = naming::parse_http_url(&probe.source_url).ok()?;
+    if naming::normalized_url_string(&source) != normalized_source {
+        return None;
     }
-    let Some(source_url) = value.get("source_url").and_then(|v| v.as_str()) else {
-        return TargetState::Foreign;
-    };
-    let Ok(parsed) = naming::parse_http_url(source_url) else {
-        return TargetState::Foreign;
-    };
-    if naming::normalized_url_string(&parsed) != normalized_source {
-        return TargetState::Foreign;
-    }
-    let Some(assets) = value.get("assets").and_then(|v| v.as_array()) else {
-        return TargetState::Foreign;
-    };
-    for asset in assets {
-        let Some(path_str) = asset.get("path").and_then(|v| v.as_str()) else {
-            return TargetState::Foreign;
-        };
-        let rel = Path::new(path_str);
-        if !is_normal_relative(rel) {
-            return TargetState::Foreign;
-        }
-        let joined = target.join(rel);
-        let Ok(canon) = fs::canonicalize(&joined) else {
-            return TargetState::Foreign;
-        };
-        if !canon.starts_with(&canon_target) || !canon.is_file() {
-            return TargetState::Foreign;
-        }
-    }
-    let warnings = value
-        .get("warnings")
-        .and_then(|v| v.as_array())
-        .map(|items| items.len() as u32)
-        .unwrap_or(0);
-    TargetState::Owned { warnings }
+    let assets_inside = probe.assets.iter().all(|asset| {
+        let relative = Path::new(&asset.path);
+        is_normal_relative(relative) && is_file_within(&root, &target.join(relative))
+    });
+    assets_inside.then_some(probe.warnings.len() as u32)
+}
+
+/// Whether `path` resolves to a regular file inside the canonical directory `root`.
+fn is_file_within(root: &Path, path: &Path) -> bool {
+    fs::canonicalize(path).is_ok_and(|canon| canon.starts_with(root) && canon.is_file())
 }
 
 fn remove_dir_best_effort(path: &Path) {
@@ -356,9 +347,9 @@ fn write_staging_bundle(
     metadata_json: &str,
     files: &[AssetFile],
 ) -> Result<(), String> {
-    write_synced_file(&staging.join("index.md"), index_md.as_bytes())?;
-    write_synced_file(&staging.join("raw.html"), raw_html)?;
-    write_synced_file(&staging.join("metadata.json"), metadata_json.as_bytes())?;
+    write_synced_file(&staging.join(INDEX_FILE), index_md.as_bytes())?;
+    write_synced_file(&staging.join(RAW_HTML_FILE), raw_html)?;
+    write_synced_file(&staging.join(METADATA_FILE), metadata_json.as_bytes())?;
     if !files.is_empty() {
         let assets_dir = staging.join("assets");
         fs::create_dir(&assets_dir)
@@ -487,9 +478,9 @@ fn replace_staged_bundle(
 
 #[cfg(test)]
 mod tests {
-    use super::metadata::{Artifacts, BundleMetadata, ExtractionInfo, FetchInfo, SCHEMA_VERSION};
+    use super::metadata::{Artifacts, BundleMetadata, ExtractionInfo, FetchInfo};
     use super::*;
-    use crate::error::EntryStatus;
+    use crate::extract::ExtractionMode;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -524,13 +515,9 @@ mod tests {
             final_url: source_url.into(),
             http_status: Some(200),
             fetched_at: "2026-12-24T12:00:00Z".into(),
-            fetch: FetchInfo {
-                mode: "http".into(),
-                browser: None,
-                render_reason: None,
-            },
+            fetch: FetchInfo::http(),
             extraction: ExtractionInfo {
-                mode: "main".into(),
+                mode: ExtractionMode::Main,
                 title: Some("Title".into()),
                 byline: None,
                 site_name: None,

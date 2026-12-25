@@ -1,9 +1,12 @@
 //! Bundle `metadata.json` shape and schema version.
 
-use serde::{Deserialize, Serialize};
+use serde::{Serialize, Serializer};
 
 use crate::assets::AssetMetadata;
+use crate::config::BrowserEngine;
 use crate::error::{EntryStatus, Warning};
+use crate::extract::ExtractionMode;
+use crate::naming::{INDEX_FILE, RAW_HTML_FILE};
 
 /// Current metadata and capture report schema version.
 pub(crate) const SCHEMA_VERSION: u32 = 1;
@@ -13,19 +16,59 @@ pub(crate) fn tool_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
+/// How the captured page was fetched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FetchMode {
+    Http,
+    #[cfg_attr(not(feature = "browser"), allow(dead_code))]
+    Browser,
+}
+
+impl FetchMode {
+    /// Lowercase name used in metadata and the `index.md` frontmatter.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Browser => "browser",
+        }
+    }
+}
+
+/// Why a page was captured in a browser.
+#[cfg_attr(not(feature = "browser"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RenderReason {
+    /// The HTTP HTML looked like a JavaScript shell.
+    JsShell,
+    /// Rendering was forced (`--render`).
+    Forced,
+}
+
 /// Fetch provenance fields.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct FetchInfo {
-    pub mode: String,
-    pub browser: Option<String>,
-    pub render_reason: Option<String>,
+    pub mode: FetchMode,
+    #[serde(serialize_with = "serialize_engine")]
+    pub browser: Option<BrowserEngine>,
+    pub render_reason: Option<RenderReason>,
+}
+
+/// Serialize the engine by its lowercase name; the public `BrowserEngine` carries no
+/// serde impls of its own.
+fn serialize_engine<S: Serializer>(
+    engine: &Option<BrowserEngine>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    engine.map(BrowserEngine::as_str).serialize(serializer)
 }
 
 impl FetchInfo {
     /// Provenance of a page fetched over plain HTTP.
     pub(crate) fn http() -> Self {
         Self {
-            mode: "http".to_string(),
+            mode: FetchMode::Http,
             browser: None,
             render_reason: None,
         }
@@ -33,19 +76,19 @@ impl FetchInfo {
 
     /// Provenance of a page rendered by `engine` for `render_reason`.
     #[cfg(feature = "browser")]
-    pub(crate) fn browser(engine: crate::config::BrowserEngine, render_reason: &str) -> Self {
+    pub(crate) fn browser(engine: BrowserEngine, render_reason: RenderReason) -> Self {
         Self {
-            mode: "browser".to_string(),
-            browser: Some(engine.as_str().to_string()),
-            render_reason: Some(render_reason.to_string()),
+            mode: FetchMode::Browser,
+            browser: Some(engine),
+            render_reason: Some(render_reason),
         }
     }
 }
 
 /// Extraction metadata fields.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct ExtractionInfo {
-    pub mode: String,
+    pub mode: ExtractionMode,
     pub title: Option<String>,
     pub byline: Option<String>,
     pub site_name: Option<String>,
@@ -53,14 +96,14 @@ pub(crate) struct ExtractionInfo {
 }
 
 /// Artifact filenames inside a bundle.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Artifacts {
     pub markdown: String,
     pub raw_html: String,
 }
 
 /// `metadata.json` for a complete or partial bundle.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct BundleMetadata {
     pub schema_version: u32,
     pub tool_version: String,
@@ -101,11 +144,101 @@ impl BundleMetadata {
             fetch,
             extraction,
             artifacts: Artifacts {
-                markdown: "index.md".to_string(),
-                raw_html: "raw.html".to_string(),
+                markdown: INDEX_FILE.to_string(),
+                raw_html: RAW_HTML_FILE.to_string(),
             },
             assets,
             warnings,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::WarningCode;
+
+    #[test]
+    fn metadata_serializes_to_the_schema_shape() {
+        let metadata = BundleMetadata {
+            schema_version: SCHEMA_VERSION,
+            tool_version: "0.1.0".into(),
+            status: EntryStatus::Partial,
+            source_url: "https://example.com/a#x".into(),
+            final_url: "https://example.com/a".into(),
+            http_status: Some(200),
+            fetched_at: "2026-12-24T12:00:00Z".into(),
+            fetch: FetchInfo {
+                mode: FetchMode::Browser,
+                browser: Some(BrowserEngine::WebKit),
+                render_reason: Some(RenderReason::JsShell),
+            },
+            extraction: ExtractionInfo {
+                mode: ExtractionMode::FallbackFull,
+                title: Some("Title".into()),
+                byline: None,
+                site_name: None,
+                published_at: None,
+            },
+            artifacts: Artifacts {
+                markdown: INDEX_FILE.into(),
+                raw_html: RAW_HTML_FILE.into(),
+            },
+            assets: vec![AssetMetadata {
+                url: "https://example.com/a.png".into(),
+                path: "assets/a-12345678.png".into(),
+                bytes: 3,
+                sha256: "ab".into(),
+                media_type: "image/png".into(),
+            }],
+            warnings: vec![Warning::new(WarningCode::RenderSkipped, "kept")],
+        };
+        assert_eq!(
+            serde_json::to_value(&metadata).unwrap(),
+            serde_json::json!({
+                "schema_version": 1,
+                "tool_version": "0.1.0",
+                "status": "partial",
+                "source_url": "https://example.com/a#x",
+                "final_url": "https://example.com/a",
+                "http_status": 200,
+                "fetched_at": "2026-12-24T12:00:00Z",
+                "fetch": {"mode": "browser", "browser": "webkit", "render_reason": "js_shell"},
+                "extraction": {
+                    "mode": "fallback_full",
+                    "title": "Title",
+                    "byline": null,
+                    "site_name": null,
+                    "published_at": null
+                },
+                "artifacts": {"markdown": "index.md", "raw_html": "raw.html"},
+                "assets": [{
+                    "url": "https://example.com/a.png",
+                    "path": "assets/a-12345678.png",
+                    "bytes": 3,
+                    "sha256": "ab",
+                    "media_type": "image/png"
+                }],
+                "warnings": [{"code": "render_skipped", "message": "kept"}]
+            })
+        );
+
+        let http = serde_json::to_value(FetchInfo::http()).unwrap();
+        assert_eq!(
+            http,
+            serde_json::json!({"mode": "http", "browser": null, "render_reason": null})
+        );
+        for (mode, name) in [
+            (ExtractionMode::Main, "main"),
+            (ExtractionMode::Full, "full"),
+        ] {
+            assert_eq!(serde_json::to_value(mode).unwrap(), name);
+        }
+        assert_eq!(
+            serde_json::to_value(RenderReason::Forced).unwrap(),
+            "forced"
+        );
+        assert_eq!(FetchMode::Http.as_str(), "http");
+        assert_eq!(FetchMode::Browser.as_str(), "browser");
     }
 }

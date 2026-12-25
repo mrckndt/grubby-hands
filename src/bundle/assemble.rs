@@ -61,12 +61,12 @@ pub(crate) fn assemble_bundle(
             source_url: &source.original,
             final_url: &final_url,
             fetched_at: &fetched_at,
-            fetch_mode: &fetch.mode,
+            fetch_mode: fetch.mode.as_str(),
         },
         &images.markdown,
     );
     let extraction = ExtractionInfo {
-        mode: extracted.mode.as_str().to_string(),
+        mode: extracted.mode,
         title: extracted.metadata.title,
         byline: extracted.metadata.byline,
         site_name: extracted.metadata.site_name,

@@ -24,6 +24,8 @@ use crate::util::now_rfc3339;
 #[cfg(feature = "browser")]
 use crate::browser::{BrowserBackend, BrowserCaptureData, BrowserError, PlaywrightBackend};
 #[cfg(feature = "browser")]
+use crate::bundle::metadata::RenderReason;
+#[cfg(feature = "browser")]
 use crate::config::BrowserEngine;
 
 struct RunContext {
@@ -272,7 +274,7 @@ impl Job {
             return self.http_page(page, &decoded).await;
         }
         match self.capture_browser().await {
-            Ok(data) => self.browser_page(data, "js_shell").await,
+            Ok(data) => self.browser_page(data, RenderReason::JsShell).await,
             Err(error) => {
                 let warning = Warning::new(
                     WarningCode::RenderFallbackFailed,
@@ -289,7 +291,7 @@ impl Job {
     #[cfg(feature = "browser")]
     async fn forced(&self) -> CaptureEntry {
         match self.capture_browser().await {
-            Ok(data) => self.browser_page(data, "forced").await,
+            Ok(data) => self.browser_page(data, RenderReason::Forced).await,
             Err(error) => self.failure(None, error),
         }
     }
@@ -349,7 +351,11 @@ impl Job {
 
     /// Validate a browser capture like an HTTP response, then bundle its DOM.
     #[cfg(feature = "browser")]
-    async fn browser_page(&self, data: BrowserCaptureData, render_reason: &str) -> CaptureEntry {
+    async fn browser_page(
+        &self,
+        data: BrowserCaptureData,
+        render_reason: RenderReason,
+    ) -> CaptureEntry {
         let valid = match policy::validate_browser_data(data) {
             Ok(valid) => valid,
             Err(failure) => return self.failure(failure.final_url, failure.error.to_entry_error()),

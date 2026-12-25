@@ -18,6 +18,13 @@ pub(crate) const LOCK_FILE: &str = ".grubby-hands.lock";
 pub(crate) const STAGING_PREFIX: &str = ".grubby-hands.staging.";
 /// Trash directory prefix.
 pub(crate) const TRASH_PREFIX: &str = ".grubby-hands.trash.";
+/// Bundle Markdown file name (the model input).
+pub(crate) const INDEX_FILE: &str = "index.md";
+/// Bundle raw HTML file name.
+pub(crate) const RAW_HTML_FILE: &str = "raw.html";
+/// Bundle metadata file name.
+pub(crate) const METADATA_FILE: &str = "metadata.json";
+
 /// Why a URL was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UrlReject {
