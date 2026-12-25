@@ -330,13 +330,16 @@ fn image_alt(img: &NodeRef<'_>) -> Option<String> {
         .filter(|alt| !alt.is_empty())
 }
 
-/// Drop images that repeat the image right before them in the same block with the
-/// same non-empty alt text, keeping the first. Pages commonly ship one image per color
-/// theme and hide all but one with CSS, which a capture cannot apply; the variants
-/// describe the same picture, so only the first is kept (and downloaded). Images are
-/// consecutive when they are siblings, or each sits alone in a text-free wrapper and
-/// the wrappers are siblings, with no text or other image between them.
+/// Drop the second image of each theme-variant pair: two consecutive images in the
+/// same block with the same non-empty alt text. Pages commonly ship one image per
+/// color theme and hide all but one with CSS, which a capture cannot apply; the
+/// variants describe the same picture, so only the first is kept (and downloaded).
+/// Images are consecutive when they are siblings, or each sits alone in a text-free
+/// wrapper and the wrappers are siblings, with no text or other image between them.
+/// A run of three or more same-alt images is a gallery and is kept whole.
 fn drop_repeated_images(root: NodeRef<'_>) {
+    // Each run holds the units of consecutive same-alt images, with their alt text.
+    let mut runs: Vec<(String, Vec<NodeRef<'_>>)> = Vec::new();
     for img in dom::select(root, "img") {
         let Some(alt) = image_alt(&img) else {
             continue;
@@ -345,12 +348,22 @@ fn drop_repeated_images(root: NodeRef<'_>) {
         if unit.parent().is_none() {
             continue;
         }
-        let repeats_previous = previous_content_sibling(&unit)
-            .and_then(|previous| sole_image(&previous))
-            .and_then(|previous| image_alt(&previous))
-            .is_some_and(|previous_alt| previous_alt == alt);
-        if repeats_previous {
-            unit.remove_from_parent();
+        let previous = previous_content_sibling(&unit);
+        match runs.last_mut() {
+            Some((run_alt, units))
+                if *run_alt == alt
+                    && previous.is_some_and(|previous| {
+                        units.last().is_some_and(|last| last.id == previous.id)
+                    }) =>
+            {
+                units.push(unit);
+            }
+            _ => runs.push((alt, vec![unit])),
+        }
+    }
+    for (_, units) in runs {
+        if let [_, variant] = units.as_slice() {
+            variant.remove_from_parent();
         }
     }
 }

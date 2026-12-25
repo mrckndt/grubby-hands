@@ -1068,7 +1068,7 @@ fn consecutive_images_with_the_same_alt_keep_only_the_first() {
             <p><picture><source srcset="/img/pic-light.webp" type="image/webp"><img src="/img/pic-light.png" alt="Request flow"></picture><picture><source srcset="/img/pic-dark.webp" type="image/webp"><img src="/img/pic-dark.png" alt="Request flow"></picture></p>
             <div><a href="/full/a-light.png"><img src="/img/a-light.png" alt="Settings screen"></a>
                  <!-- variant --> <a href="/full/a-dark.png"><img src="/img/a-dark.png" alt="Settings screen"></a></div>
-            <p><span><img src="/img/s1.png" alt="Logo mark"></span> <span><img src="/img/s2.png" alt="Logo mark"></span> <span><img src="/img/s3.png" alt="Logo mark"></span></p>
+            <p><span><img src="/img/s1.png" alt="Screenshot"></span> <span><img src="/img/s2.png" alt="Screenshot"></span> <span><img src="/img/s3.png" alt="Screenshot"></span></p>
             <p><span><img src="/img/zoom-light.png" alt="Zoomable chart"></span><button aria-label="Expand image"><svg width="18" height="18"></svg></button><span><img src="/img/zoom-dark.png" alt="Zoomable chart"></span></p>
             <p><img src="/img/diff-1.png" alt="First chart"><img src="/img/diff-2.png" alt="Second chart"></p>
             <p><img src="/img/empty-1.png" alt=""><img src="/img/empty-2.png" alt=""></p>
@@ -1114,6 +1114,8 @@ fn consecutive_images_with_the_same_alt_keep_only_the_first() {
         "/img/pic-light.webp",
         "/img/a-light.png",
         "/img/s1.png",
+        "/img/s2.png",
+        "/img/s3.png",
         "/img/zoom-light.png",
         "/img/diff-1.png",
         "/img/diff-2.png",
@@ -1131,8 +1133,6 @@ fn consecutive_images_with_the_same_alt_keep_only_the_first() {
         "/img/pic-dark.webp",
         "/img/pic-dark.png",
         "/img/a-dark.png",
-        "/img/s2.png",
-        "/img/s3.png",
         "/img/zoom-dark.png",
     ] {
         assert_eq!(
@@ -1143,14 +1143,15 @@ fn consecutive_images_with_the_same_alt_keep_only_the_first() {
     }
     assert_eq!(
         metadata["assets"].as_array().unwrap().len(),
-        13,
+        15,
         "{metadata}"
     );
     for (alt, count) in [
         ("![Architecture diagram]", 1),
         ("![Request flow]", 1),
         ("![Settings screen]", 1),
-        ("![Logo mark]", 1),
+        // Three or more same-alt images are a gallery, not theme variants: all stay.
+        ("![Screenshot]", 3),
         ("![Zoomable chart]", 1),
         ("![Step]", 2),
         ("![Same picture]", 2),
