@@ -1,18 +1,14 @@
 #!/bin/sh
 set -eu
 
-GITHUB_BASE="https://github.com/mrckndt/grubby-hands"
-GITHUB_GIT="https://github.com/mrckndt/grubby-hands"
-FORGEJO_GIT="https://forge.spa5.dev/mrckndt/grubby-hands"
+# Repository URLs serve both as release hosts and as cargo git sources.
+GITHUB_REPO="https://github.com/mrckndt/grubby-hands"
+FORGEJO_REPO="https://forge.spa5.dev/mrckndt/grubby-hands"
 
 version=""
 version_supplied=false
 tag=""
-release_bases=""
-
-if [ -n "${GRUBBY_HANDS_RELEASE_BASE:-}" ]; then
-  release_bases="$GRUBBY_HANDS_RELEASE_BASE"
-fi
+release_bases="${GRUBBY_HANDS_RELEASE_BASE:-}"
 
 usage() {
   cat <<'EOF'
@@ -87,27 +83,24 @@ detect_target() {
   esac
 }
 
-target=""
 if ! target=$(detect_target); then
-  target=""
   printf 'note: no release build for %s %s; installing with cargo instead\n' "$(uname -s)" "$(uname -m)" >&2
-elif ! command -v curl >/dev/null 2>&1; then
-  die "curl is required to download release builds; install curl and rerun"
-fi
-
-if [ -z "$target" ]; then
   release_bases=""
-elif [ -z "$release_bases" ]; then
-  release_bases="$GITHUB_BASE"
+else
+  command -v curl >/dev/null 2>&1 || die "curl is required to download release builds; install curl and rerun"
+  [ -n "$release_bases" ] || release_bases="$GITHUB_REPO"
 fi
 
+bin_dir="$HOME/.local/bin"
 tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/grubby-hands-install.XXXXXX") || die "failed to create temporary directory"
 staged_tmp=""
+discard_staged() {
+  [ -z "$staged_tmp" ] || rm -f "$staged_tmp"
+  staged_tmp=""
+}
 cleanup() {
   rm -rf "$tmp_dir"
-  if [ -n "$staged_tmp" ]; then
-    rm -f "$staged_tmp"
-  fi
+  discard_staged
 }
 trap cleanup 0
 trap 'exit 1' INT TERM HUP
@@ -177,7 +170,7 @@ attempt_release() {
   expected=$(awk -v f="$asset" '{
     name = $2
     sub(/^\*/, "", name)
-    if (name == f) { print $1; exit }
+    if (name == f) { print tolower($1); exit }
   }' "$work_dir/SHA256SUMS")
   if [ -z "$expected" ]; then
     printf 'warning: %s missing from SHA256SUMS at %s\n' "$asset" "$cur_base" >&2
@@ -192,8 +185,6 @@ attempt_release() {
     printf 'warning: sha256sum or shasum is required to verify downloads\n' >&2
     return 1
   fi
-  expected=$(printf '%s' "$expected" | tr 'A-F' 'a-f')
-  actual=$(printf '%s' "$actual" | tr 'A-F' 'a-f')
   if [ "$actual" != "$expected" ]; then
     printf 'warning: checksum mismatch for %s from %s\n' "$asset" "$cur_base" >&2
     return 1
@@ -204,86 +195,51 @@ attempt_release() {
     return 1
   fi
 
-  bin_dir="$HOME/.local/bin"
   mkdir -p "$bin_dir" || return 1
-  install_tmp="$bin_dir/.grubby-hands.$$.tmp"
-  staged_tmp="$install_tmp"
-  rm -f "$install_tmp"
-  if ! cp "$work_dir/grubby-hands" "$install_tmp"; then
-    rm -f "$install_tmp"
-    staged_tmp=""
-    return 1
-  fi
-  if ! chmod 755 "$install_tmp"; then
-    rm -f "$install_tmp"
-    staged_tmp=""
-    return 1
-  fi
-  if ! "$install_tmp" --version >/dev/null 2>&1; then
+  # A failed attempt leaves the staged file for the caller's discard_staged.
+  staged_tmp="$bin_dir/.grubby-hands.$$.tmp"
+  rm -f "$staged_tmp"
+  cp "$work_dir/grubby-hands" "$staged_tmp" || return 1
+  chmod 755 "$staged_tmp" || return 1
+  if ! "$staged_tmp" --version >/dev/null 2>&1; then
     printf 'warning: downloaded binary from %s failed to run\n' "$cur_base" >&2
-    rm -f "$install_tmp"
-    staged_tmp=""
     return 1
   fi
-  if ! mv -f "$install_tmp" "$bin_dir/grubby-hands"; then
-    rm -f "$install_tmp"
-    staged_tmp=""
-    return 1
-  fi
+  mv -f "$staged_tmp" "$bin_dir/grubby-hands" || return 1
   staged_tmp=""
-
-  installed_path="$bin_dir/grubby-hands"
-  installed_version="$cur_version"
-  return 0
 }
 
-installed=false
 for raw_base in $release_bases; do
   if attempt_release "$raw_base"; then
-    installed=true
-    break
+    # attempt_release stores the installed version in $version.
+    printf 'installed grubby-hands %s to %s\n' "$version" "$bin_dir/grubby-hands"
+    report_path "$bin_dir/grubby-hands"
+    exit 0
   fi
+  # Remove a failed staged binary now, not only at exit, so it never lingers
+  # in ~/.local/bin while the next host or cargo runs.
+  discard_staged
 done
-
-if [ "$installed" = true ]; then
-  printf 'installed grubby-hands %s to %s\n' "$installed_version" "$installed_path"
-  report_path "$installed_path"
-  exit 0
-fi
 
 if ! command -v cargo >/dev/null 2>&1; then
   die "could not install from a release and cargo is not available"
 fi
 
 cargo_ok=false
-for git_url in "$GITHUB_GIT" "$FORGEJO_GIT"; do
-  if [ -n "$tag" ]; then
-    if cargo install --force --git "$git_url" --tag "$tag"; then
-      cargo_ok=true
-      break
-    fi
-  else
-    if cargo install --force --git "$git_url"; then
-      cargo_ok=true
-      break
-    fi
+for git_url in "$GITHUB_REPO" "$FORGEJO_REPO"; do
+  if cargo install --force --git "$git_url" ${tag:+--tag "$tag"}; then
+    cargo_ok=true
+    break
   fi
 done
+[ "$cargo_ok" = true ] || die "release download and cargo install both failed"
 
-if [ "$cargo_ok" != true ]; then
-  die "release download and cargo install both failed"
-fi
-
+# cargo may install elsewhere (install.root config); fall back to PATH lookup.
 cargo_bin_dir="${CARGO_HOME:-$HOME/.cargo}/bin"
 installed_path="$cargo_bin_dir/grubby-hands"
 if [ ! -x "$installed_path" ]; then
-  found=$(command -v grubby-hands 2>/dev/null || true)
-  if [ -n "$found" ]; then
-    installed_path="$found"
-  fi
-fi
-if [ ! -x "$installed_path" ]; then
-  die "cargo install succeeded but grubby-hands was not found in $cargo_bin_dir"
+  installed_path=$(command -v grubby-hands 2>/dev/null) \
+    || die "cargo install succeeded but grubby-hands was not found in $cargo_bin_dir"
 fi
 if ! "$installed_path" --version >/dev/null 2>&1; then
   die "installed grubby-hands failed to run"
