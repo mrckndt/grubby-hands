@@ -257,60 +257,45 @@ pub(crate) fn destination_display(path: &Path) -> String {
     }
 }
 
-/// Canonical form of a recognized image media type essence. Common non-standard
-/// aliases servers still send (`image/jpg`, `image/pjpeg`, `image/x-png`, `image/svg`)
-/// map to their registered type.
-pub(crate) fn canonical_image_media_type(media_type: &str) -> Option<&'static str> {
-    match media_type {
-        "image/png" | "image/x-png" => Some("image/png"),
-        "image/jpeg" | "image/jpg" | "image/pjpeg" => Some("image/jpeg"),
-        "image/gif" => Some("image/gif"),
-        "image/webp" => Some("image/webp"),
-        "image/svg+xml" | "image/svg" => Some("image/svg+xml"),
-        "image/avif" => Some("image/avif"),
-        "image/bmp" => Some("image/bmp"),
-        "image/x-icon" => Some("image/x-icon"),
-        "image/vnd.microsoft.icon" => Some("image/vnd.microsoft.icon"),
-        "image/tiff" => Some("image/tiff"),
-        _ => None,
-    }
-}
+/// Recognized image types: canonical media type, file extension, and the non-standard
+/// media type aliases servers still send.
+const IMAGE_TYPES: &[(&str, &str, &[&str])] = &[
+    ("image/png", "png", &["image/x-png"]),
+    ("image/jpeg", "jpg", &["image/jpg", "image/pjpeg"]),
+    ("image/gif", "gif", &[]),
+    ("image/webp", "webp", &[]),
+    ("image/svg+xml", "svg", &["image/svg"]),
+    ("image/avif", "avif", &[]),
+    ("image/bmp", "bmp", &[]),
+    ("image/x-icon", "ico", &[]),
+    ("image/vnd.microsoft.icon", "ico", &[]),
+    ("image/tiff", "tiff", &[]),
+];
 
-/// Recognized image media types (including aliases) mapped to extensions.
-pub(crate) fn image_extension_for_media_type(media_type: &str) -> Option<&'static str> {
-    match canonical_image_media_type(media_type)? {
-        "image/png" => Some("png"),
-        "image/jpeg" => Some("jpg"),
-        "image/gif" => Some("gif"),
-        "image/webp" => Some("webp"),
-        "image/svg+xml" => Some("svg"),
-        "image/avif" => Some("avif"),
-        "image/bmp" => Some("bmp"),
-        "image/x-icon" | "image/vnd.microsoft.icon" => Some("ico"),
-        "image/tiff" => Some("tiff"),
-        _ => None,
-    }
-}
-
-/// Recognize an image media type essence and return its canonical form if supported.
-pub(crate) fn recognized_image_media_type(raw: &str) -> Option<String> {
-    canonical_image_media_type(&normalized_media_type(raw)).map(str::to_string)
+/// Recognize an image media type (any case, parameters allowed, aliases accepted) and
+/// return its canonical media type and file extension.
+pub(crate) fn recognized_image_media_type(raw: &str) -> Option<(&'static str, &'static str)> {
+    let media_type = normalized_media_type(raw);
+    IMAGE_TYPES
+        .iter()
+        .find(|(canonical, _, aliases)| {
+            *canonical == media_type || aliases.contains(&media_type.as_str())
+        })
+        .map(|(canonical, extension, _)| (*canonical, *extension))
 }
 
 /// Map a URL path extension to an image media type and extension.
 pub(crate) fn image_type_for_extension(ext: &str) -> Option<(&'static str, &'static str)> {
-    match ext.to_ascii_lowercase().as_str() {
-        "png" => Some(("image/png", "png")),
-        "jpg" | "jpeg" => Some(("image/jpeg", "jpg")),
-        "gif" => Some(("image/gif", "gif")),
-        "webp" => Some(("image/webp", "webp")),
-        "svg" => Some(("image/svg+xml", "svg")),
-        "avif" => Some(("image/avif", "avif")),
-        "bmp" => Some(("image/bmp", "bmp")),
-        "ico" => Some(("image/x-icon", "ico")),
-        "tif" | "tiff" => Some(("image/tiff", "tiff")),
-        _ => None,
-    }
+    let ext = ext.to_ascii_lowercase();
+    let ext = match ext.as_str() {
+        "jpeg" => "jpg",
+        "tif" => "tiff",
+        other => other,
+    };
+    IMAGE_TYPES
+        .iter()
+        .find(|(_, extension, _)| *extension == ext)
+        .map(|(canonical, extension, _)| (*canonical, *extension))
 }
 
 /// Sanitize an asset stem: ASCII letters, digits, hyphens; collapse/trim hyphens; cap 48.
@@ -591,5 +576,37 @@ mod tests {
         assert!(marker.starts_with("[image omitted: data:image/png; sha256:"));
         assert!(marker.ends_with(']'));
         assert!(!marker.contains("AAAA"));
+    }
+
+    #[test]
+    fn image_media_types_and_extensions_share_one_table() {
+        for (raw, expected) in [
+            ("image/png", ("image/png", "png")),
+            ("IMAGE/X-PNG; q=1", ("image/png", "png")),
+            ("image/jpg", ("image/jpeg", "jpg")),
+            ("image/pjpeg", ("image/jpeg", "jpg")),
+            ("image/svg", ("image/svg+xml", "svg")),
+            (
+                "image/vnd.microsoft.icon",
+                ("image/vnd.microsoft.icon", "ico"),
+            ),
+        ] {
+            assert_eq!(recognized_image_media_type(raw), Some(expected), "{raw}");
+        }
+        assert_eq!(recognized_image_media_type("text/plain"), None);
+        assert_eq!(recognized_image_media_type("image/x-unknown"), None);
+        assert_eq!(
+            image_type_for_extension("JPEG"),
+            Some(("image/jpeg", "jpg"))
+        );
+        assert_eq!(
+            image_type_for_extension("tif"),
+            Some(("image/tiff", "tiff"))
+        );
+        assert_eq!(
+            image_type_for_extension("ico"),
+            Some(("image/x-icon", "ico"))
+        );
+        assert_eq!(image_type_for_extension("txt"), None);
     }
 }

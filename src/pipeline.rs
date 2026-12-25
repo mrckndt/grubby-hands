@@ -106,12 +106,11 @@ pub(crate) async fn run_capture(
 
     // Preflight ownership checks under the destination lock, before any network work.
     let bundle_names: Vec<String> = validated
-        .urls
         .iter()
         .map(|url| naming::bundle_name_for_url(&url.parsed))
         .collect();
-    let mut entries: Vec<Option<CaptureEntry>> = vec![None; validated.urls.len()];
-    for (idx, url) in validated.urls.iter().enumerate() {
+    let mut entries: Vec<Option<CaptureEntry>> = vec![None; validated.len()];
+    for (idx, url) in validated.iter().enumerate() {
         if inspect_target(&destination, &bundle_names[idx], &url.normalized) == TargetState::Foreign
         {
             entries[idx] = Some(CaptureEntry::collision(url.original.clone()));
@@ -119,7 +118,7 @@ pub(crate) async fn run_capture(
     }
 
     let mut join_set: JoinSet<(usize, CaptureEntry)> = JoinSet::new();
-    for ((idx, url), bundle_name) in validated.urls.iter().enumerate().zip(bundle_names) {
+    for ((idx, url), bundle_name) in validated.iter().enumerate().zip(bundle_names) {
         if entries[idx].is_some() {
             continue;
         }
@@ -164,7 +163,7 @@ pub(crate) async fn run_capture(
     }
 
     let finalized: Vec<CaptureEntry> = entries.into_iter().flatten().collect();
-    if finalized.len() != validated.urls.len() {
+    if finalized.len() != validated.len() {
         let message = "internal error: missing per-URL outcomes".to_string();
         return Err(run_failure_with_finalized(
             &display,

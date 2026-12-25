@@ -155,12 +155,6 @@ pub(crate) struct ValidUrl {
     pub normalized: String,
 }
 
-/// Fully validated, deduplicated inputs for a run.
-#[derive(Debug, Clone)]
-pub(crate) struct ValidatedCapture {
-    pub urls: Vec<ValidUrl>,
-}
-
 fn invalid(message: impl Into<String>) -> ConfigError {
     ConfigError::new(ConfigErrorCode::InvalidInput, message)
 }
@@ -172,11 +166,12 @@ fn unsupported_render_mode_error() -> ConfigError {
     )
 }
 
-/// Validate configuration and inputs before any filesystem or network work.
+/// Validate configuration and inputs before any filesystem or network work, returning
+/// the deduplicated URLs in first-occurrence order.
 pub(crate) fn validate_config(
     urls: &[String],
     config: &CaptureConfig,
-) -> Result<ValidatedCapture, ConfigError> {
+) -> Result<Vec<ValidUrl>, ConfigError> {
     if config.render_mode == RenderMode::Always && !cfg!(feature = "browser") {
         return Err(unsupported_render_mode_error());
     }
@@ -225,7 +220,7 @@ pub(crate) fn validate_config(
             normalized,
         });
     }
-    Ok(ValidatedCapture { urls: validated })
+    Ok(validated)
 }
 
 #[cfg(test)]
@@ -354,14 +349,11 @@ mod tests {
             "https://example.com/a/b".to_string(),
         ];
         let validated = validate_config(&urls, &cfg).unwrap();
-        assert_eq!(validated.urls.len(), 3);
-        assert_eq!(
-            validated.urls[0].original,
-            "HTTPS://Example.com:443/a/./b#one"
-        );
-        assert_eq!(validated.urls[0].normalized, "https://example.com/a/b");
-        assert_eq!(validated.urls[1].normalized, "https://example.com/a/b?x=1");
-        assert_eq!(validated.urls[2].normalized, "https://example.com/other");
+        assert_eq!(validated.len(), 3);
+        assert_eq!(validated[0].original, "HTTPS://Example.com:443/a/./b#one");
+        assert_eq!(validated[0].normalized, "https://example.com/a/b");
+        assert_eq!(validated[1].normalized, "https://example.com/a/b?x=1");
+        assert_eq!(validated[2].normalized, "https://example.com/other");
     }
 
     #[test]

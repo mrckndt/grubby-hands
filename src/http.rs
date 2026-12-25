@@ -279,8 +279,8 @@ impl PageFetchError {
 #[derive(Debug, Clone)]
 pub(crate) struct ImageData {
     pub bytes: Vec<u8>,
-    pub media_type: String,
-    pub extension: String,
+    pub media_type: &'static str,
+    pub extension: &'static str,
 }
 
 /// Failure while fetching an HTTP(S) content image.
@@ -572,18 +572,16 @@ impl HttpClient {
 
 /// Image media type rule: a recognized image media type, or an image file extension
 /// when the server sent no specific type.
-fn image_type(url: &Url, essence: &str) -> Option<(String, String)> {
-    if let Some(media_type) = naming::recognized_image_media_type(essence) {
-        let extension = naming::image_extension_for_media_type(&media_type).unwrap_or("img");
-        return Some((media_type, extension.to_string()));
+fn image_type(url: &Url, essence: &str) -> Option<(&'static str, &'static str)> {
+    if let Some(image_type) = naming::recognized_image_media_type(essence) {
+        return Some(image_type);
     }
     if !(essence.is_empty() || essence == "application/octet-stream") {
         return None;
     }
     let segment = url.path().rsplit('/').next().unwrap_or("");
     let (_, ext) = segment.rsplit_once('.')?;
-    let (media_type, extension) = naming::image_type_for_extension(ext)?;
-    Some((media_type.to_string(), extension.to_string()))
+    naming::image_type_for_extension(ext)
 }
 
 enum BodyReadError {

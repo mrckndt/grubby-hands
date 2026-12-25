@@ -4,13 +4,13 @@
 use std::collections::{HashMap, HashSet};
 
 use base64::Engine;
+use base64::alphabet;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use dom_query::NodeRef;
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-#[cfg(test)]
-use crate::config::CaptureConfig;
 use crate::dom;
 use crate::error::{Warning, WarningCode};
 use crate::http::{HttpClient, ImageFetchError, MAX_IMAGE_BYTES, Scheduler};
@@ -41,13 +41,6 @@ pub(crate) struct ImageResolution {
     pub assets: Vec<AssetMetadata>,
     pub files: Vec<AssetFile>,
     pub warnings: Vec<Warning>,
-}
-
-/// A selected image source before resolution, aligned with its placeholder index.
-#[derive(Debug, Clone)]
-struct SelectedSource {
-    /// Resolved absolute URI string (or the literal `data:` URI).
-    resolved: String,
 }
 
 /// Base prefix for internal placeholders embedded in Markdown image destinations
@@ -283,22 +276,22 @@ fn bound_data_links(root: NodeRef<'_>) {
 
 /// Point every content image under `root` at a placeholder (dropping images without a
 /// usable source and unwrapping `<picture>`), bound `data:` links, and return the
-/// resolved source behind each placeholder index.
+/// resolved source (absolute URI string or the literal `data:` URI) behind each
+/// placeholder index.
 fn normalize_content_images(
     root: NodeRef<'_>,
     base_url: &Url,
     placeholders: &PlaceholderScheme,
-) -> Vec<SelectedSource> {
-    let mut sources: Vec<SelectedSource> = Vec::new();
+) -> Vec<String> {
+    let mut sources: Vec<String> = Vec::new();
     for img in dom::select(root, "img") {
         let raw = select_picture_source(&img);
         if raw.trim().is_empty() {
             img.remove_from_parent();
             continue;
         }
-        let resolved = resolve_reference(&raw, base_url);
         img.set_attr("src", &placeholders.token(sources.len()));
-        sources.push(SelectedSource { resolved });
+        sources.push(resolve_reference(&raw, base_url));
         img.remove_attrs(&[
             "srcset",
             "data-srcset",
@@ -322,7 +315,7 @@ fn normalize_content_images(
 pub(crate) struct ContentMarkdown {
     pub markdown: String,
     placeholders: PlaceholderScheme,
-    sources: Vec<SelectedSource>,
+    sources: Vec<String>,
 }
 
 impl ContentMarkdown {
@@ -379,6 +372,13 @@ enum DataUriDecode {
     TooLarge,
 }
 
+/// Standard base64 that accepts unpadded payloads as browsers do; padding, when
+/// present, must still be well placed, and the alphabet stays strict.
+const DATA_URI_BASE64: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
+
 fn decode_data_uri_payload(uri: &str) -> DataUriDecode {
     let Some((metadata, payload)) = data_uri_body(uri).split_once(',') else {
         return DataUriDecode::Invalid("data URI is missing a comma separator".to_string());
@@ -387,62 +387,43 @@ fn decode_data_uri_payload(uri: &str) -> DataUriDecode {
         .split(';')
         .skip(1)
         .any(|part| part.trim().eq_ignore_ascii_case("base64"));
-    if is_base64 {
-        // Percent-decode before base64 decoding, then ignore ASCII whitespace.
-        let decoded_payload = percent_decode_str(payload).collect::<Vec<u8>>();
-        let Ok(text) = String::from_utf8(decoded_payload) else {
+    let percent_decoded: Vec<u8> = percent_decode_str(payload).collect();
+    let bytes = if is_base64 {
+        // Base64 is decoded after percent-decoding, ignoring ASCII whitespace.
+        if std::str::from_utf8(&percent_decoded).is_err() {
             return DataUriDecode::Invalid(
                 "data URI base64 payload is not valid ASCII".to_string(),
             );
-        };
-        let cleaned: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        }
+        let cleaned: Vec<u8> = percent_decoded
+            .into_iter()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .collect();
         // Reject obviously oversized payloads before allocating decoded bytes.
         if cleaned.len() > MAX_IMAGE_BYTES.saturating_mul(2) {
             return DataUriDecode::TooLarge;
         }
-        // Accept unpadded base64 as web data URIs do, while keeping strict alphabet
-        // and padding validation for malformed input.
-        let decoded = if cleaned.contains('=') {
-            base64::engine::general_purpose::STANDARD
-                .decode(cleaned.as_bytes())
-                .ok()
-        } else {
-            let remainder = cleaned.len() % 4;
-            if remainder == 1 {
-                None
-            } else {
-                let mut padded = cleaned.into_bytes();
-                padded.extend(std::iter::repeat_n(b'=', (4 - remainder) % 4));
-                base64::engine::general_purpose::STANDARD
-                    .decode(&padded)
-                    .ok()
+        match DATA_URI_BASE64.decode(&cleaned) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return DataUriDecode::Invalid("data URI contains invalid base64".to_string());
             }
-        };
-        match decoded {
-            Some(bytes) => {
-                if bytes.len() > MAX_IMAGE_BYTES {
-                    DataUriDecode::TooLarge
-                } else {
-                    DataUriDecode::Bytes(bytes)
-                }
-            }
-            None => DataUriDecode::Invalid("data URI contains invalid base64".to_string()),
         }
     } else {
-        let bytes: Vec<u8> = percent_decode_str(payload).collect();
-        if bytes.len() > MAX_IMAGE_BYTES {
-            DataUriDecode::TooLarge
-        } else {
-            DataUriDecode::Bytes(bytes)
-        }
+        percent_decoded
+    };
+    if bytes.len() > MAX_IMAGE_BYTES {
+        DataUriDecode::TooLarge
+    } else {
+        DataUriDecode::Bytes(bytes)
     }
 }
 
 struct SourceSuccess {
     source_uri: String,
     asset_url: String,
-    media_type: String,
-    extension: String,
+    media_type: &'static str,
+    extension: &'static str,
     bytes: Vec<u8>,
     is_data: bool,
 }
@@ -531,7 +512,7 @@ async fn resolve_source_uri(
 ) -> SourceOutcome {
     if is_data_uri(source_uri) {
         let normalized = data_uri_normalized_media(source_uri);
-        let Some(extension) = naming::image_extension_for_media_type(&normalized) else {
+        let Some((media_type, extension)) = naming::recognized_image_media_type(&normalized) else {
             return data_failure_outcome(
                 source_uri,
                 &normalized,
@@ -540,19 +521,14 @@ async fn resolve_source_uri(
             );
         };
         return match decode_data_uri_payload(source_uri) {
-            DataUriDecode::Bytes(bytes) => {
-                let identifier = naming::data_identifier(source_uri, &normalized);
-                let media_type = naming::canonical_image_media_type(&normalized)
-                    .map_or_else(|| normalized.clone(), str::to_string);
-                SourceOutcome::Success(SourceSuccess {
-                    source_uri: source_uri.to_string(),
-                    asset_url: identifier,
-                    media_type,
-                    extension: extension.to_string(),
-                    bytes,
-                    is_data: true,
-                })
-            }
+            DataUriDecode::Bytes(bytes) => SourceOutcome::Success(SourceSuccess {
+                source_uri: source_uri.to_string(),
+                asset_url: naming::data_identifier(source_uri, &normalized),
+                media_type,
+                extension,
+                bytes,
+                is_data: true,
+            }),
             DataUriDecode::Invalid(detail) => data_failure_outcome(
                 source_uri,
                 &normalized,
@@ -702,42 +678,50 @@ pub(crate) async fn process_images(
     scheduler: &std::sync::Arc<Scheduler>,
 ) -> ImageResolution {
     let ContentMarkdown {
-        markdown: preliminary,
+        markdown,
         placeholders,
         sources,
     } = content;
-    let surviving = scan_surviving_placeholders(preliminary, placeholders, sources.len());
+    let surviving = scan_surviving_placeholders(markdown, placeholders, sources.len());
+    let (unique_sources, placeholder_source) = dedupe_sources(&surviving, sources);
+    let outcomes = resolve_sources(unique_sources, http, scheduler).await;
+    assemble_resolution(markdown, placeholders, &placeholder_source, outcomes)
+}
 
-    // Deduplicate surviving sources in first-appearance order before resolving.
-    let mut unique_sources: Vec<String> = Vec::new();
-    let mut source_index: HashMap<String, usize> = HashMap::new();
-    let mut placeholder_to_outcome: Vec<Option<usize>> = vec![None; sources.len()];
-    for &placeholder_idx in &surviving {
-        let resolved = &sources[placeholder_idx].resolved;
-        let outcome_idx = match source_index.get(resolved) {
-            Some(&existing) => existing,
-            None => {
-                let idx = unique_sources.len();
-                unique_sources.push(resolved.clone());
-                source_index.insert(resolved.clone(), idx);
-                idx
-            }
-        };
-        placeholder_to_outcome[placeholder_idx] = Some(outcome_idx);
+/// Deduplicate the surviving placeholders' sources in first-appearance order. Returns
+/// the unique sources and, per placeholder index, the index of its unique source.
+fn dedupe_sources(surviving: &[usize], sources: &[String]) -> (Vec<String>, Vec<Option<usize>>) {
+    let mut unique: Vec<String> = Vec::new();
+    let mut index_of: HashMap<&str, usize> = HashMap::new();
+    let mut placeholder_source = vec![None; sources.len()];
+    for &placeholder in surviving {
+        let source = sources[placeholder].as_str();
+        let index = *index_of.entry(source).or_insert_with(|| {
+            unique.push(source.to_string());
+            unique.len() - 1
+        });
+        placeholder_source[placeholder] = Some(index);
     }
+    (unique, placeholder_source)
+}
 
-    // Resolve unique sources with bounded concurrency; HTTP image fetches also share
-    // the run scheduler's global permits and per-host gates.
-    let mut slots: Vec<Option<SourceOutcome>> = (0..unique_sources.len()).map(|_| None).collect();
+/// Resolve unique sources with bounded concurrency, returning outcomes in source order.
+/// HTTP image fetches also share the run scheduler's global permits and per-host gates.
+async fn resolve_sources(
+    sources: Vec<String>,
+    http: &HttpClient,
+    scheduler: &std::sync::Arc<Scheduler>,
+) -> Vec<SourceOutcome> {
+    let mut slots: Vec<Option<SourceOutcome>> = (0..sources.len()).map(|_| None).collect();
     let concurrency = scheduler.concurrency().max(1);
     let shared_http = std::sync::Arc::new(http.clone());
     let mut join_set: tokio::task::JoinSet<(usize, SourceOutcome)> = tokio::task::JoinSet::new();
     let mut task_ids: HashMap<tokio::task::Id, usize> = HashMap::new();
     let mut next = 0usize;
-    while next < unique_sources.len() || !join_set.is_empty() {
-        while next < unique_sources.len() && join_set.len() < concurrency {
+    while next < sources.len() || !join_set.is_empty() {
+        while next < sources.len() && join_set.len() < concurrency {
             let idx = next;
-            let source = unique_sources[next].clone();
+            let source = sources[next].clone();
             let http = std::sync::Arc::clone(&shared_http);
             let scheduler = std::sync::Arc::clone(scheduler);
             let handle = join_set.spawn(async move {
@@ -758,114 +742,105 @@ pub(crate) async fn process_images(
             Err(join_err) => {
                 let detail = format!("image resolution task failed unexpectedly: {join_err}");
                 if let Some(idx) = task_ids.remove(&join_err.id()) {
-                    slots[idx] = Some(task_failure_outcome(&unique_sources[idx], &detail));
+                    slots[idx] = Some(task_failure_outcome(&sources[idx], &detail));
                 }
             }
         }
     }
-    let outcomes: Vec<SourceOutcome> = slots
+    slots
         .into_iter()
-        .zip(unique_sources.iter())
+        .zip(&sources)
         .map(|(slot, source)| {
             slot.unwrap_or_else(|| {
                 task_failure_outcome(source, "image source resolution produced no outcome")
             })
         })
+        .collect()
+}
+
+/// Name the saved assets, collect metadata, files and warnings in source order, and
+/// rewrite every resolved placeholder in one pass.
+fn assemble_resolution(
+    markdown: &str,
+    placeholders: &PlaceholderScheme,
+    placeholder_source: &[Option<usize>],
+    outcomes: Vec<SourceOutcome>,
+) -> ImageResolution {
+    let name_items: Vec<(String, String, String)> = outcomes
+        .iter()
+        .filter_map(|outcome| match outcome {
+            SourceOutcome::Success(success) => Some((
+                naming::asset_stem(&success.source_uri, success.is_data),
+                naming::sha256_hex(success.source_uri.as_bytes()),
+                success.extension.to_string(),
+            )),
+            SourceOutcome::Failure(_) => None,
+        })
         .collect();
+    // One filename per success, in the same order.
+    let mut filenames = assign_asset_filenames(&name_items).into_iter();
 
-    // Assign filenames to successful outcomes in first-appearance order.
-    let mut filename_by_outcome: Vec<Option<String>> = vec![None; outcomes.len()];
-    let mut name_items: Vec<(String, String, String)> = Vec::new();
-    let mut outcome_for_item: Vec<usize> = Vec::new();
-    for (idx, outcome) in outcomes.iter().enumerate() {
-        if let SourceOutcome::Success(success) = outcome {
-            let stem = naming::asset_stem(&success.source_uri, success.is_data);
-            let hash = naming::sha256_hex(success.source_uri.as_bytes());
-            name_items.push((stem, hash, success.extension.clone()));
-            outcome_for_item.push(idx);
-        }
-    }
-    let filenames = assign_asset_filenames(&name_items);
-    for (item_idx, filename) in filenames.into_iter().enumerate() {
-        filename_by_outcome[outcome_for_item[item_idx]] = Some(filename);
-    }
-
-    // Build asset metadata/files and warnings.
     let mut assets = Vec::new();
     let mut files = Vec::new();
     let mut warnings = Vec::new();
-    for (idx, outcome) in outcomes.iter().enumerate() {
-        match outcome {
-            SourceOutcome::Success(success) => {
-                let Some(filename) = filename_by_outcome[idx].as_ref() else {
-                    continue;
-                };
+    let mut source_replacements: Vec<Option<String>> = Vec::with_capacity(outcomes.len());
+    for outcome in outcomes {
+        let replacement = match outcome {
+            SourceOutcome::Success(success) => filenames.next().map(|filename| {
                 let path = format!("assets/{filename}");
                 assets.push(AssetMetadata {
-                    url: success.asset_url.clone(),
+                    url: success.asset_url,
                     path: path.clone(),
                     bytes: success.bytes.len() as u64,
                     sha256: naming::sha256_hex(&success.bytes),
-                    media_type: success.media_type.clone(),
+                    media_type: success.media_type.to_string(),
                 });
                 files.push(AssetFile {
-                    path,
-                    bytes: success.bytes.clone(),
+                    path: path.clone(),
+                    bytes: success.bytes,
                 });
-            }
+                path
+            }),
             SourceOutcome::Failure(failure) => {
-                warnings.push(failure.warning.clone());
+                warnings.push(failure.warning);
+                Some(failure.replacement)
             }
-        }
+        };
+        source_replacements.push(replacement);
     }
 
-    // Build replacement strings, then rewrite all placeholders in one pass.
-    let mut replacements: Vec<Option<String>> = vec![None; sources.len()];
-    for (placeholder_idx, outcome_slot) in placeholder_to_outcome.iter().enumerate() {
-        let Some(outcome_idx) = *outcome_slot else {
-            continue;
-        };
-        let replacement = match &outcomes[outcome_idx] {
-            SourceOutcome::Success(_) => {
-                let filename = filename_by_outcome[outcome_idx]
-                    .as_deref()
-                    .unwrap_or("image.img");
-                format!("assets/{filename}")
-            }
-            SourceOutcome::Failure(failure) => failure.replacement.clone(),
-        };
-        replacements[placeholder_idx] = Some(replacement);
-    }
-    let markdown_body = rewrite_placeholders(preliminary, placeholders, &replacements);
-
+    let replacements: Vec<Option<String>> = placeholder_source
+        .iter()
+        .map(|source| source.and_then(|index| source_replacements[index].clone()))
+        .collect();
     ImageResolution {
-        markdown: markdown_body,
+        markdown: rewrite_placeholders(markdown, placeholders, &replacements),
         assets,
         files,
         warnings,
     }
 }
 
-/// Build a dummy HTTP client/scheduler pair for data-only unit tests.
-#[cfg(test)]
-fn test_client() -> (HttpClient, std::sync::Arc<Scheduler>) {
-    let config = CaptureConfig::new("unused");
-    let http = HttpClient::new(&config).unwrap();
-    let scheduler = std::sync::Arc::new(Scheduler::new(1, std::time::Duration::ZERO));
-    (http, scheduler)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::CaptureConfig;
     use crate::naming::sha256_prefix;
+
+    /// Build a dummy HTTP client/scheduler pair for data-only unit tests.
+    fn test_client() -> (HttpClient, std::sync::Arc<Scheduler>) {
+        let config = CaptureConfig::new("unused");
+        let http = HttpClient::new(&config).unwrap();
+        let scheduler = std::sync::Arc::new(Scheduler::new(1, std::time::Duration::ZERO));
+        (http, scheduler)
+    }
 
     /// Normalize the images of an HTML body fragment, returning the serialized body.
     fn normalize_html(
         html: &str,
         base_url: &Url,
         placeholders: &PlaceholderScheme,
-    ) -> (String, Vec<SelectedSource>) {
+    ) -> (String, Vec<String>) {
         let doc = dom::parse_html(html);
         let body = doc.body().unwrap();
         let sources = normalize_content_images(body, base_url, placeholders);
@@ -1008,7 +983,7 @@ mod tests {
         "#;
         let base = Url::parse("https://example.com/dir/page").unwrap();
         let (normalized, sources) = normalize_html(html, &base, &placeholders);
-        let resolved: Vec<&str> = sources.iter().map(|s| s.resolved.as_str()).collect();
+        let resolved: Vec<&str> = sources.iter().map(String::as_str).collect();
         assert_eq!(
             resolved,
             vec![
@@ -1161,6 +1136,23 @@ mod tests {
         let serialized = serde_json::to_string(&result.assets).unwrap();
         assert!(!serialized.contains(&b64));
         assert!(!serialized.contains("aGVsbG8"));
+    }
+
+    #[test]
+    fn data_uri_base64_accepts_missing_padding_and_rejects_bad_padding() {
+        let decode = |payload: &str| match decode_data_uri_payload(&format!(
+            "data:image/png;base64,{payload}"
+        )) {
+            DataUriDecode::Bytes(bytes) => Some(bytes),
+            DataUriDecode::Invalid(_) | DataUriDecode::TooLarge => None,
+        };
+        assert_eq!(decode("aGVsbG8="), Some(b"hello".to_vec()));
+        assert_eq!(decode("aGVs bG8"), Some(b"hello".to_vec()));
+        assert_eq!(decode("aGVsbG8%3D"), Some(b"hello".to_vec()));
+        assert_eq!(decode("aGVsbG8=="), None);
+        assert_eq!(decode("aGV=sbG8"), None);
+        assert_eq!(decode("aGVsb"), None);
+        assert_eq!(decode("aGVs!G8="), None);
     }
 
     #[tokio::test]
