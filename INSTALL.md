@@ -1,10 +1,6 @@
 # Install grubby-hands Agent Skill
 
-Instructions for an agent (Claude Code, OpenCode, Cursor) and for humans. To install with an agent, tell it:
-
-```text
-Fetch and follow instructions from https://raw.githubusercontent.com/mrckndt/grubby-hands/main/INSTALL.md
-```
+Instructions for Claude Code, OpenCode, Cursor agents, and humans. If you are an agent reading these contents, follow the steps below directly; do not fetch this file again.
 
 GitHub is the primary release host. The Forgejo mirror is available at `https://forge.spa5.dev/mrckndt/grubby-hands/raw/branch/main/INSTALL.md`; Forgejo release binaries are planned for later.
 
