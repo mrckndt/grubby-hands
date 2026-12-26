@@ -155,6 +155,7 @@ mod tests {
         PageFetchFailure {
             error,
             final_url: None,
+            diagnostics: crate::error::ErrorDiagnostics::default(),
         }
     }
 

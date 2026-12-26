@@ -17,7 +17,9 @@ use crate::bundle::{
     lock_destination_blocking, stage_bundle,
 };
 use crate::config::{CaptureConfig, RenderMode, ValidUrl, validate_config};
-use crate::error::{CaptureError, EntryError, EntryErrorCode, RunErrorCode, Warning, WarningCode};
+use crate::error::{
+    CaptureError, EntryError, EntryErrorCode, ErrorDiagnostics, RunErrorCode, Warning, WarningCode,
+};
 use crate::extract::{ExtractedContent, extract_content, extract_markdown};
 use crate::follow::{
     CapturedIndex, Link, ListedPage, Scope, Selection, discovered_list, is_followable, page_links,
@@ -58,7 +60,7 @@ enum PageState {
     /// Not captured yet.
     Pending,
     /// Final: failed, or committed by a run that does not follow links.
-    Done(CaptureEntry),
+    Done(Box<CaptureEntry>),
     /// Usable and staged, waiting for its Discovered List and commit.
     Staged {
         bundle: Box<StagedBundle>,
@@ -86,7 +88,8 @@ impl RunPage {
         if inspect_target(destination, &self.bundle_name, &self.url.normalized)
             == TargetState::Foreign
         {
-            self.state = PageState::Done(CaptureEntry::collision(self.url.original.clone()));
+            self.state =
+                PageState::Done(Box::new(CaptureEntry::collision(self.url.original.clone())));
         }
     }
 
@@ -96,8 +99,8 @@ impl RunPage {
             return None;
         };
         Some(match &self.discovered_from {
-            Some(from) => entry.clone().discovered(self.depth, from.clone()),
-            None => entry.clone(),
+            Some(from) => entry.as_ref().clone().discovered(self.depth, from.clone()),
+            None => entry.as_ref().clone(),
         })
     }
 }
@@ -380,7 +383,7 @@ async fn capture_level(
             let state = match outcome {
                 JobOutcome::Failed(entry) => PageState::Done(entry),
                 JobOutcome::Staged(bundle) if commit_now => {
-                    PageState::Done(job.commit(bundle, Vec::new()))
+                    PageState::Done(Box::new(job.commit(bundle, Vec::new())))
                 }
                 JobOutcome::Staged(bundle) => PageState::Staged {
                     bundle,
@@ -442,7 +445,7 @@ fn commit_staged(destination: &Path, pages: &mut [RunPage], index: &CapturedInde
             std::mem::replace(&mut page.state, PageState::Pending)
         {
             let entry = commit_bundle(destination, &page.bundle_name, &page.url, bundle, list);
-            page.state = PageState::Done(entry);
+            page.state = PageState::Done(Box::new(entry));
         }
     }
 }
@@ -497,7 +500,7 @@ async fn drain_completed_outcomes<T: Send + 'static>(
 
 /// How one URL's capture ended: failed, or a usable staged bundle.
 enum JobOutcome {
-    Failed(CaptureEntry),
+    Failed(Box<CaptureEntry>),
     Staged(Box<StagedBundle>),
 }
 
@@ -524,13 +527,13 @@ impl Job {
 
     /// A failure that reports a previous owned bundle as retained.
     fn failure(&self, final_url: Option<String>, error: EntryError) -> JobOutcome {
-        JobOutcome::Failed(failed_entry(
+        JobOutcome::Failed(Box::new(failed_entry(
             &self.ctx.destination,
             &self.bundle_name,
             &self.url,
             final_url,
             error,
-        ))
+        )))
     }
 
     /// Commit a staged bundle of this job with its Discovered List.
@@ -556,9 +559,8 @@ impl Job {
         {
             Ok(fetched) => fetched,
             Err(failure) => {
-                return ControlFlow::Break(
-                    self.failure(failure.final_url, failure.error.to_entry_error()),
-                );
+                let entry = failure.to_entry_error();
+                return ControlFlow::Break(self.failure(failure.final_url, entry));
             }
         };
         if format == PageFormat::Markdown {
@@ -577,7 +579,8 @@ impl Job {
             "the served Markdown has no usable content",
         );
         let extracted = extract_markdown(&source, &page.final_url);
-        match self.require_usable(extracted, &page.final_url, unusable) {
+        let diagnostics = ErrorDiagnostics::from_response(page.content_type.as_deref(), None);
+        match self.require_usable(extracted, &page.final_url, unusable, diagnostics) {
             Ok(extracted) => {
                 self.http_bundle(page, RawArtifact::markdown, extracted, Vec::new())
                     .await
@@ -670,7 +673,14 @@ impl Job {
         unusable: EntryError,
         warnings: Vec<Warning>,
     ) -> JobOutcome {
-        match self.extract(decoded, &page.final_url, unusable) {
+        let extracted = extract_content(decoded, &page.final_url, self.ctx.full);
+        let diagnostics = if extracted.usable {
+            ErrorDiagnostics::default()
+        } else {
+            let (title, _) = policy::inspect_title(decoded);
+            ErrorDiagnostics::from_response(page.content_type.as_deref(), title.as_deref())
+        };
+        match self.require_usable(extracted, &page.final_url, unusable, diagnostics) {
             Ok(extracted) => {
                 self.http_bundle(page, RawArtifact::html, extracted, warnings)
                     .await
@@ -716,39 +726,39 @@ impl Job {
     ) -> JobOutcome {
         let valid = match policy::validate_browser_data(data) {
             Ok(valid) => valid,
-            Err(failure) => return self.failure(failure.final_url, failure.error.to_entry_error()),
+            Err(failure) => {
+                let entry = failure.to_entry_error();
+                return self.failure(failure.final_url, entry);
+            }
         };
+        let policy::ValidatedBrowser {
+            final_url,
+            http_status,
+            dom,
+            diagnostics,
+        } = valid;
         let unusable = EntryError::new(
             EntryErrorCode::NoUsableContent,
             "rendered DOM yielded no usable Markdown content",
         );
-        let extracted = match self.extract(&valid.dom, &valid.final_url, unusable) {
+        let extracted = match self.require_usable(
+            extract_content(&dom, &final_url, self.ctx.full),
+            &final_url,
+            unusable,
+            diagnostics,
+        ) {
             Ok(extracted) => extracted,
             Err(entry) => return entry,
         };
         self.bundle(CapturedPage {
-            final_url: naming::normalized_url_string(&valid.final_url),
+            final_url: naming::normalized_url_string(&final_url),
             fetch: FetchInfo::browser(self.ctx.browser.engine(), render_reason),
-            http_status: valid.http_status,
-            raw: RawArtifact::html(valid.dom.into_bytes()),
+            http_status,
+            raw: RawArtifact::html(dom.into_bytes()),
             extracted,
             warnings: Vec::new(),
         })
         .await
-    }
-
-    /// Extract usable content from `html`, or fail the entry with `unusable`.
-    fn extract(
-        &self,
-        html: &str,
-        final_url: &Url,
-        unusable: EntryError,
-    ) -> Result<ExtractedContent, JobOutcome> {
-        self.require_usable(
-            extract_content(html, final_url, self.ctx.full),
-            final_url,
-            unusable,
-        )
     }
 
     /// `extracted` when it is usable, or the entry failed at `final_url` with `unusable`.
@@ -757,11 +767,15 @@ impl Job {
         extracted: ExtractedContent,
         final_url: &Url,
         unusable: EntryError,
+        diagnostics: ErrorDiagnostics,
     ) -> Result<ExtractedContent, JobOutcome> {
         if extracted.usable {
             Ok(extracted)
         } else {
-            Err(self.failure(Some(naming::normalized_url_string(final_url)), unusable))
+            Err(self.failure(
+                Some(naming::normalized_url_string(final_url)),
+                unusable.describe_diagnostics(diagnostics),
+            ))
         }
     }
 
@@ -875,7 +889,7 @@ mod tests {
     /// The entry of `outcome`, committing a staged bundle with an empty list.
     fn settle(job: &Job, outcome: JobOutcome) -> CaptureEntry {
         match outcome {
-            JobOutcome::Failed(entry) => entry,
+            JobOutcome::Failed(entry) => *entry,
             JobOutcome::Staged(bundle) => job.commit(bundle, Vec::new()),
         }
     }
@@ -1130,6 +1144,7 @@ mod tests {
             final_url: final_url.to_string(),
             http_status: status,
             content_type: content_type.map(str::to_string),
+            challenge_header: None,
             dom: dom.to_string(),
         }
     }

@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use common::*;
 use grubby_hands::{
-    BrowserEngine, CaptureConfig, CaptureError, CaptureReport, ConfigErrorCode, EntryError,
-    EntryErrorCode, EntryStatus, LinkScope, LinksNotFollowed, RenderMode, RunErrorCode,
-    RunErrorInfo,
+    BrowserEngine, CaptureConfig, CaptureError, CaptureReport, ChallengeSignal, ConfigErrorCode,
+    EntryError, EntryErrorCode, EntryStatus, ErrorDiagnostics, LinkScope, LinksNotFollowed,
+    RenderMode, RunErrorCode, RunErrorInfo,
 };
 
 fn quiet_config(dest: &Path) -> CaptureConfig {
@@ -49,7 +49,7 @@ fn assert_run_error_report(
     destination: &str,
     called_at: &str,
 ) {
-    assert_eq!(report.schema_version, 2);
+    assert_eq!(report.schema_version, 3);
     assert_eq!(report.tool_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(report.destination, destination);
     assert!(report.started_at.ends_with('Z') && report.started_at.len() == 20);
@@ -104,7 +104,7 @@ async fn async_capture_writes_bundle_and_returns_report() {
         .await
         .unwrap();
 
-    assert_eq!(report.schema_version, 2);
+    assert_eq!(report.schema_version, 3);
     assert_eq!(report.tool_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(report.destination, dest.to_str().unwrap());
     assert!(report.error.is_none());
@@ -505,6 +505,7 @@ fn public_error_status_and_report_types_serialize_as_specified() {
             code,
             message: "prose".to_string(),
             http_status: None,
+            diagnostics: None,
         };
         let value = serde_json::to_value(&err).unwrap();
         assert_eq!(value["code"], wire);
@@ -518,9 +519,60 @@ fn public_error_status_and_report_types_serialize_as_specified() {
         code: EntryErrorCode::HttpStatus,
         message: "failed".to_string(),
         http_status: Some(503),
+        diagnostics: None,
     };
     let value = serde_json::to_value(&with_status).unwrap();
     assert_eq!(value["http_status"], 503);
+
+    // Optional structured diagnostics round-trip and omit absent fields.
+    let with_diagnostics = EntryError {
+        code: EntryErrorCode::BotChallenge,
+        message: "challenge".to_string(),
+        http_status: Some(403),
+        diagnostics: Some(ErrorDiagnostics {
+            content_type: Some("text/html; charset=utf-8".to_string()),
+            title: Some("Just a moment...".to_string()),
+            challenge_signal: Some(ChallengeSignal::Title),
+            retry_after_seconds: None,
+        }),
+    };
+    let value = serde_json::to_value(&with_diagnostics).unwrap();
+    assert_eq!(
+        value["diagnostics"],
+        serde_json::json!({
+            "content_type": "text/html; charset=utf-8",
+            "title": "Just a moment...",
+            "challenge_signal": {"kind": "title"}
+        })
+    );
+    let round_trip: EntryError = serde_json::from_value(value).unwrap();
+    assert_eq!(round_trip, with_diagnostics);
+
+    let header_signal = ChallengeSignal::Header {
+        name: "cf-mitigated".to_string(),
+        value: "challenge".to_string(),
+    };
+    assert_eq!(
+        serde_json::to_value(&ErrorDiagnostics {
+            content_type: Some("text/html".to_string()),
+            title: None,
+            challenge_signal: Some(header_signal),
+            retry_after_seconds: Some(120),
+        })
+        .unwrap(),
+        serde_json::json!({
+            "content_type": "text/html",
+            "challenge_signal": {"kind": "header", "name": "cf-mitigated", "value": "challenge"},
+            "retry_after_seconds": 120
+        })
+    );
+    let empty = EntryError::new(EntryErrorCode::HttpStatus, "failed")
+        .with_diagnostics(ErrorDiagnostics::default());
+    let value = serde_json::to_value(&empty).unwrap();
+    assert!(
+        value.get("diagnostics").is_none(),
+        "empty diagnostics must be omitted: {value}"
+    );
 
     let run_errors = [
         (RunErrorCode::DestinationUnusable, "destination_unusable"),
@@ -543,7 +595,7 @@ fn public_error_status_and_report_types_serialize_as_specified() {
 
     // Public report/entry fields are plain data and round-trip.
     let report = CaptureReport {
-        schema_version: 2,
+        schema_version: 3,
         tool_version: "0.1.0".into(),
         destination: ".".into(),
         started_at: "2026-12-24T00:00:00Z".into(),
@@ -566,7 +618,7 @@ fn public_error_status_and_report_types_serialize_as_specified() {
         },
     };
     let json = serde_json::to_value(&report).unwrap();
-    assert_eq!(json["schema_version"], 2);
+    assert_eq!(json["schema_version"], 3);
     assert_eq!(json["entries"][0]["depth"], 1);
     assert_eq!(
         json["entries"][0]["discovered_from"],
@@ -723,7 +775,7 @@ async fn link_following_through_the_library_matches_the_cli_contract() {
     let report = grubby_hands::capture(std::slice::from_ref(&seed), &config)
         .await
         .unwrap();
-    assert_eq!(report.schema_version, 2);
+    assert_eq!(report.schema_version, 3);
     assert_eq!(report.entries.len(), 2);
     assert_eq!(report.entries[0].depth, 0);
     assert_eq!(report.entries[0].discovered_from, None);

@@ -108,7 +108,7 @@ fn default_run_follows_no_links_and_leaves_discovery_fields_empty() {
     assert_eq!(server.paths(), vec!["/"], "no robots.txt, no followed page");
 
     let report = run.json();
-    assert_eq!(report["schema_version"], 2);
+    assert_eq!(report["schema_version"], 3);
     assert_eq!(report["links_not_followed"]["robots"], 0);
     assert_eq!(report["links_not_followed"]["budget"], 0);
     assert_eq!(entries(&report).len(), 1);
