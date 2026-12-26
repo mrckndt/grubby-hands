@@ -140,7 +140,8 @@ Browser-selection settings (`--browser`, `BrowserEngine` fields) are accepted bu
 - Save the decompressed HTTP body bytes verbatim as `raw.html` (HTML) or `raw.md` (Markdown). Charset decoding is for extraction only and never rewrites the raw file.
 - Top-level HTTP capture accepts `text/html` and `application/xhtml+xml` (HTML path) and `text/markdown` or `text/x-markdown` (Markdown source path, section 4.6). The media type alone decides the path; there is no content sniffing in v1. A Markdown response is never a JavaScript shell and never triggers the browser in Auto mode; forced render is unchanged (browser DOM). Final non-2xx responses, unsupported media types, and missing bodies fail without a new bundle; error pages are not captured.
 - 401, 403, and 429 responses never trigger browser fallback. 401 and 403 are not retried. 429 is retried under the retry policy and then fails if still limited.
-- Bot challenges fail the URL with `bot_challenge` (status attached): the site requires a human browser check. Detection uses generic vendor signals only, never per-site rules: a `cf-mitigated: challenge` or `x-amzn-waf-action: challenge`/`captcha` response header on any status, or a 403, 429, or 503 HTML response whose `<title>` is a documented challenge interstitial title (`Just a moment...`, `Attention Required! | Cloudflare`; case-insensitive, whitespace collapsed). A challenge is never retried, never followed, and never sent to the browser. A 2xx challenge response is not treated as a JavaScript shell. The same signals on a content image request fail that image with `image_download_failed`.
+- Bot challenges fail the URL with `bot_challenge` (status attached): the site requires a human browser check. Detection uses generic vendor signals only, never per-site rules: a `cf-mitigated: challenge` or `x-amzn-waf-action: challenge`/`captcha` response header on any status, or a 403, 429, or 503 HTML response whose `<title>` is a documented challenge interstitial title (`Just a moment...`, `Attention Required! | Cloudflare`; case-insensitive, whitespace collapsed). A challenge is never retried or followed, and HTTP fetch or Auto fallback never sends a detected challenge to the browser. A browser capture that encounters a challenge header on any status, or a challenge interstitial title on a 403, 429, or 503 HTML response, fails with `bot_challenge` and never commits the challenge page (section 4.5). A 2xx challenge response is not treated as a JavaScript shell. The same signals on a content image request fail that image with `image_download_failed`.
+- Failed responses keep bounded, non-secret diagnostics in the Capture Entry error's `diagnostics` object (section 5.5): final response `Content-Type` when available, whitespace-collapsed HTML `<title>` when an inspected response exposed one, the matched challenge signal for `bot_challenge`, and the over-limit `Retry-After` seconds for `retry_after_too_long`. Raw headers, cookies, and bodies are never kept. Error message prose includes the same facts where relevant; failed URLs still leave no bundle or response artifact on disk.
 
 ### 4.4 JavaScript-shell detection and fallback
 
@@ -167,7 +168,7 @@ Metadata invariant: `fetch.mode` names the HTML source that produced the saved b
 - Rendered pages use the browser's normal user agent. No stealth patches or anti-detection flags are enabled.
 - `--timeout` limits browser navigation through the load event. A timeout before the load event completes is a navigation/load failure, not a late capture. After the load event, wait for network idle and DOM stability up to a fixed internal settle bound; when that settle bound expires, capture the current DOM instead of failing. Browser captures are not retried; `--retries` applies only to plain HTTP requests.
 - The browser does nothing interactive: no clicks, scrolling, typing, or tab switching.
-- Capture the final URL, main-document HTTP status when available, main-document media type when available, and the rendered DOM serialized as HTML.
+- Capture the final URL, main-document HTTP status when available, main-document media type when available, whether that response carried a documented vendor challenge header, and the rendered DOM serialized as HTML.
 - Missing engine versus capture failure: the adapter classifies Playwright's explicit browser-not-installed result (or an equivalent preflight check that the managed browser executable is absent), and a missing Playwright driver, as `browser_missing`; both are fixed by `install-browser`. Any launch error when the browser is present, including missing Linux system libraries, crash, or permission errors, is `browser_capture_failed`. Unit tests cover the adapter's error mapping; integration tests simulate a missing engine with an empty browser cache. Failure messages for `browser_capture_failed` name the engine and suggest rerunning `grubby-hands install-browser <engine>` and checking system prerequisites; the structured code remains `browser_capture_failed`.
 
 Browser outcome table:
@@ -179,11 +180,12 @@ Browser outcome table:
 | Navigation/load fails or `--timeout` expires before load; or DOM serialization errors before a DOM is available | Same HTTP fallback rule as above | `failed`, no HTTP fallback | `browser_capture_failed` when the URL fails; fallback fields as above |
 | Final browser URL is outside HTTP(S) | Hard failure, no HTTP fallback | `failed` | `non_http_url` |
 | Final browser URL contains embedded credentials | Hard failure, no HTTP fallback | `failed` | `credentials_in_url` |
-| Main-document response status is non-2xx | Hard failure, no HTTP fallback | `failed` | `http_status` with status attached |
+| Final main-document response is a bot challenge: vendor challenge header on any status, or 403/429/503 HTML whose `<title>` is a challenge interstitial title | Hard failure, no HTTP fallback | `failed` | `bot_challenge` with status attached and challenge diagnostics |
+| Main-document response status is non-2xx (not a bot challenge) | Hard failure, no HTTP fallback | `failed` | `http_status` with status attached and response diagnostics when available |
 | Main-document media type is available and is not HTML/XHTML | Hard failure, no HTTP fallback | `failed` | `unsupported_media_type` |
 | Serialized rendered DOM exceeds the size bound | Hard failure, no HTTP fallback | `failed` | `body_too_large` |
 | Settle bound expires after load | Not a failure; capture current DOM and continue | Same | No error; continue to extraction |
-| Rendered DOM yields no usable Markdown after extraction and fallback | Hard failure, no HTTP fallback | `failed` | `no_usable_content` |
+| Rendered DOM yields no usable Markdown after extraction and fallback | Hard failure, no HTTP fallback | `failed` | `no_usable_content` with response diagnostics when available |
 | Rendered DOM yields usable Markdown | Bundle uses rendered DOM | Bundle uses rendered DOM | `fetch.mode: browser`, engine set, `render_reason: js_shell` (Auto) or `forced` (forced render) |
 
 If the forced render path fails, the URL is `failed` with no HTTP fallback because no HTTP pre-fetch occurred. In Auto mode, only the first three capture-failure rows permit HTTP fallback; all policy or content failures after navigation are hard failures. Missing engine errors for render requests name `grubby-hands install-browser <engine>`. Capture never downloads a browser.
@@ -437,7 +439,7 @@ Returned by the library and printed as one JSON object by `--json`; transient an
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "tool_version": "0.1.0",
   "destination": ".",
   "started_at": "2026-12-24T12:00:00Z",
@@ -464,8 +466,12 @@ Returned by the library and printed as one JSON object by `--json`; transient an
       "warnings": 1,
       "error": {
         "code": "http_status",
-        "message": "server returned HTTP 503 Service Unavailable after retries",
-        "http_status": 503
+        "message": "server returned HTTP 503 Service Unavailable",
+        "http_status": 503,
+        "diagnostics": {
+          "content_type": "text/html; charset=utf-8",
+          "title": "Service Unavailable"
+        }
       },
       "depth": 0,
       "discovered_from": null
@@ -478,9 +484,17 @@ Returned by the library and printed as one JSON object by `--json`; transient an
       "retained": false,
       "warnings": 0,
       "error": {
-        "code": "http_status",
-        "message": "server returned HTTP 403 Forbidden",
-        "http_status": 403
+        "code": "bot_challenge",
+        "message": "the site requires a human browser check (bot challenge) and refused automated access (response header cf-mitigated: challenge)",
+        "http_status": 403,
+        "diagnostics": {
+          "content_type": "text/html; charset=utf-8",
+          "challenge_signal": {
+            "kind": "header",
+            "name": "cf-mitigated",
+            "value": "challenge"
+          }
+        }
       },
       "depth": 1,
       "discovered_from": "https://example.com/docs/page"
@@ -495,7 +509,7 @@ Returned by the library and printed as one JSON object by `--json`; transient an
 
 Field rules:
 
-- `schema_version`: 2 (version 2 added `depth`, `discovered_from`, and `links_not_followed`). Schema changes require incrementing it. The report schema is versioned independently of the `metadata.json` schema.
+- `schema_version`: 3 (version 3 added optional error `diagnostics`; version 2 added `depth`, `discovered_from`, and `links_not_followed`). Schema changes require incrementing it. The report schema is versioned independently of the `metadata.json` schema.
 - `destination`: `.` for the default destination; otherwise the lexically normalized supplied path, preserving relative or absolute form, with forward slashes in JSON and no symlink resolution.
 - `started_at` and `finished_at`: UTC RFC 3339.
 - `error`: null in a completed run report. It is set to `{code, message}` in the `--json` report (and library run error) when a run-level failure prevents a normal completed run.
@@ -506,7 +520,7 @@ Field rules:
   - `bundle`: forward-slash destination-relative bundle directory if a bundle exists after the run, whether new or retained; null when none exists.
   - `retained`: true only when `status` is `failed` and `bundle` refers to an untouched prior owned bundle; false otherwise.
   - `warnings`: warning count from the referenced bundle metadata, or 0 when `bundle` is null.
-  - `error`: null unless failed; otherwise `{code, message, http_status?}` using stable codes in section 5.6.
+  - `error`: null unless failed; otherwise `{code, message, http_status?, diagnostics?}` using stable codes in section 5.6. `diagnostics` is omitted when no bounded response fact was observed. Its optional fields are `content_type` (final response `Content-Type` header value), `title` (HTML `<title>` whitespace-collapsed and bounded to 120 characters plus `...` when truncated, when the body or rendered DOM was inspected), `challenge_signal` (`{kind:"header", name, value}` with the documented header name and matched value, or `{kind:"title"}` when `title` matched a challenge interstitial title), and `retry_after_seconds` (the over-limit `Retry-After` value for `retry_after_too_long`). Each field is omitted when absent. Raw headers, cookies, authorization, and bodies are never kept; failed URLs leave no bundle directory, so diagnostics are transient like the report. Human-facing messages repeat the relevant diagnostic facts.
   - `depth`: Link Depth, 0 for Seed URLs.
   - `discovered_from`: `source_url` of the entry whose page first linked to this one; null for Seed URLs. For a Discovered URL, `source_url` is the normalized link target.
 - `links_not_followed`: `{robots, budget}`, counts of distinct in-scope Discovered URLs not attempted because robots.txt disallowed them or the Page Budget was exhausted. Links beyond `--depth` are not counted. Both 0 when the Run did not follow links.
@@ -518,10 +532,10 @@ Per-URL error codes in a Capture Entry's `error`:
 
 | Code | Condition | `http_status` |
 | --- | --- | --- |
-| `http_status` | Final HTTP response from HTTP fetch or browser navigation has a non-2xx status after retry policy | Included |
+| `http_status` | Final HTTP response from HTTP fetch or browser navigation has a non-2xx status after retry policy, and is not a bot challenge | Included |
 | `http_request_failed` | Plain HTTP transport, DNS, TLS, or timeout failure after retries | Omitted |
-| `retry_after_too_long` | A retry would otherwise be attempted, and the retryable response's `Retry-After` exceeds 60 seconds; no wait or early retry | Included |
-| `bot_challenge` | The site requires a human browser check: a vendor challenge header on any status, or a 403/429/503 HTML response with a challenge interstitial title (section 4.3). Never retried and never rendered | Included |
+| `retry_after_too_long` | A retry would otherwise be attempted, and the retryable response's `Retry-After` exceeds 60 seconds; no wait or early retry. Diagnostics include `retry_after_seconds` | Included |
+| `bot_challenge` | The site requires a human browser check: a vendor challenge header on any status, or a 403/429/503 HTML response with a challenge interstitial title (sections 4.3 and 4.5). Never retried; HTTP fetch and Auto fallback never send it to the browser, and a browser capture that encounters it fails instead of committing it. Diagnostics include `challenge_signal` | Included |
 | `too_many_redirects` | HTTP fetch exceeded 10 redirects | Omitted |
 | `non_http_url` | A redirect or browser final URL is outside HTTP(S) | Omitted |
 | `credentials_in_url` | A redirect target or browser final URL contains embedded credentials | Omitted |
@@ -689,7 +703,8 @@ One package, `grubby-hands`, with `src/lib.rs` and `src/main.rs`. Library name: 
 | `capture_blocking(urls: &[String], config: &CaptureConfig) -> Result<CaptureReport, CaptureError>` and `capture_one_blocking(url: &str, config: &CaptureConfig)` | Blocking facade. Runs the async operation on a dedicated helper thread with its own Tokio runtime and joins it, so it is safe to call from sync code and from inside another Tokio runtime; it blocks the calling thread. |
 | `CaptureReport` | Serializable Capture Report fields: `schema_version`, `tool_version`, `destination`, `started_at`, `finished_at`, `error: Option<RunErrorInfo>`, `entries: Vec<CaptureEntry>`, `links_not_followed: LinksNotFollowed` (`robots: u32`, `budget: u32`). |
 | `CaptureEntry` | Serializable fields: `source_url`, `final_url: Option<String>`, `status: EntryStatus` (`Complete`, `Partial`, `Failed`), `bundle: Option<String>`, `retained: bool`, `warnings: u32`, `error: Option<EntryError>`, `depth: u32`, `discovered_from: Option<String>`. |
-| `EntryError` / `EntryErrorCode` | `{ code: EntryErrorCode, message: String, http_status: Option<u16> }`; enum serializes to the snake_case per-URL codes in section 5.6. |
+| `EntryError` / `EntryErrorCode` | `{ code: EntryErrorCode, message: String, http_status: Option<u16>, diagnostics: Option<ErrorDiagnostics> }` with `EntryError::new`, `EntryError::with_status`, and `EntryError::with_diagnostics` builders; enum serializes to the snake_case per-URL codes in section 5.6. |
+| `ErrorDiagnostics` / `ChallengeSignal` | `ErrorDiagnostics { content_type: Option<String>, title: Option<String>, challenge_signal: Option<ChallengeSignal>, retry_after_seconds: Option<u64> }` with absent fields omitted from JSON; `ChallengeSignal` serializes as `{kind: "header", name, value}` or `{kind: "title"}` (section 5.5). |
 | `RunErrorInfo` / `RunErrorCode` | `{ code: RunErrorCode, message: String }`; enum serializes to run-level codes in section 5.6. |
 | `CaptureError` | `Config(ConfigError)` or `Run { code: RunErrorCode, message: String, report: CaptureReport }`. `ConfigError { code: ConfigErrorCode, message: String }`; `ConfigErrorCode` is `InvalidInput` or `UnsupportedRenderMode`. |
 | Installer (only with `browser` feature) | `install_browser(engine: BrowserEngine) -> Result<(), InstallError>` async; installs via Playwright then runs the headless launch smoke test. `InstallError { stage: InstallStage, message: String }`; `InstallStage` is `Install` or `SmokeTest`. Not compiled in HTTP-only builds. |
@@ -762,7 +777,7 @@ A local loopback HTTP fixture server supplies HTML pages, redirects, error respo
 - Charset and raw bytes: `windows-1252`, Shift_JIS, UTF-16 BOM, conflicting HTTP/meta declarations, missing charset; decoded Markdown text is correct and `raw.html` bytes are exact.
 - Markdown sources: a `text/markdown` response with frontmatter, relative links, a reference definition, and a relative image becomes a `source_markdown` bundle with exact `raw.md` bytes, the frontmatter title, frontmatter removed from `index.md`, links resolved, the image downloaded and rewritten, and schema 2 metadata; `text/x-markdown` with a charset parameter decodes and falls back to the first heading for the title; unusable Markdown fails `no_usable_content` without a browser attempt; a server ignoring `Accept` keeps the HTML path; a schema 1 bundle is owned and replaced on rerun.
 - Streaming bounds: chunked bodies and compressed bodies exceeding the bound only after decompression; HTML/DOM failure `body_too_large`; image warning/partial `image_too_large`; `Content-Length` cannot bypass limits.
-- Scheduler and retries: fixture logs verify global `--concurrency` permits across pages and assets, per-host capacity-one gate across page/asset/redirect/retry requests, completion-to-start page spacing with short `--delay`, assets allowed without 1s page spacing, host cooldown after `Retry-After`/backoff blocking other requests to that host, released permits during cooldown, cross-host redirect convergence serializing on the target host, retries restarting from original URL, `Retry-After` >60s failing immediately only when a retry would otherwise happen, retries exhausted/0 reporting `http_status`, retry counts for 429/502/503/504/transport, 500/403 not retried, 401/403/429 never triggering browser fallback. Page and image requests carry the documented `Accept` and `Accept-Language` headers. Vendor challenge headers (including on a 2xx JS-shell-looking page) and interstitial titles on 403/429/503 fail with `bot_challenge` after one request and no browser attempt; ordinary 403 pages and interstitial titles on other statuses stay `http_status`.
+- Scheduler and retries: fixture logs verify global `--concurrency` permits across pages and assets, per-host capacity-one gate across page/asset/redirect/retry requests, completion-to-start page spacing with short `--delay`, assets allowed without 1s page spacing, host cooldown after `Retry-After`/backoff blocking other requests to that host, released permits during cooldown, cross-host redirect convergence serializing on the target host, retries restarting from original URL, `Retry-After` >60s failing immediately only when a retry would otherwise happen, retries exhausted/0 reporting `http_status`, retry counts for 429/502/503/504/transport, 500/403 not retried, 401/403/429 never triggering browser fallback. Page and image requests carry the documented `Accept` and `Accept-Language` headers. Vendor challenge headers (including on a 2xx JS-shell-looking page) and interstitial titles on 403/429/503 fail with `bot_challenge` after one request and no browser attempt; ordinary 403 pages and interstitial titles on other statuses stay `http_status`. Failed entries report response diagnostics (`content_type`, inspected `title`, `challenge_signal`, `retry_after_seconds`) with report schema version 3; browser captures report vendor-header and interstitial-title challenges as `bot_challenge` before status/type checks and never commit a challenge DOM.
 - Redirects/media failures: >10 hops `too_many_redirects`, non-HTTP(S) redirect `non_http_url`, credential-bearing redirect `credentials_in_url` (zero request to target), final 404/500/403 `http_status`, non-HTML/missing Content-Type `unsupported_media_type`, empty plain HTML `no_usable_content`.
 - Extraction: boilerplate dropped; compact GFM tables with code blocks untouched; `--full` keeps body while stripping non-content/markup-hidden UI and leaving external-CSS-hidden content alone; thin-content fixture records `extraction_fallback`, `fallback_full`, complete, exit 0; unusable fixture `no_usable_content`.
 - Images: `src`, `srcset` largest-width/highest-density tie rules, `<picture>`, lazy sources; same-alt theme-variant pairs (siblings and sibling wrappers) keep the first and the second is not downloaded, while runs of three or more and different, empty, or text-separated alt texts are kept; data URI success, invalid, non-image type, and oversized cases; verify bounded metadata/warning URLs and Markdown marker for failed data images, with no payload copied into outputs; non-image 200 response fails `image_download_failed`; blob and credential-bearing HTTP(S) source are `image_unsupported_source`; asset redirect to disallowed URL is `image_download_failed`; failed HTTP images keep resolved source URI; invariant that `assets/`, metadata assets, and image references in `index.md` exactly match with no orphans.
@@ -780,7 +795,7 @@ A local loopback HTTP fixture server supplies HTML pages, redirects, error respo
 Real-browser tests require installed Playwright browser(s) and are marked ignored for the normal `cargo test --all-features` gate. Run them explicitly after `install-browser chromium` with the ignored-test command (for example `cargo test --all-features -- --ignored`). Chromium is required for the default browser gate; Firefox and WebKit cases stay opt-in.
 
 - Auto JS-shell fallback success: JS-populated mount and content image captured, `fetch_mode: browser`, render reason `js_shell`, engine recorded, rendered DOM in `raw.html`, complete/partial as appropriate.
-- Browser outcome matrix: engine missing, launch failure, navigation/load timeout, final non-HTTP(S) URL, credential-bearing final URL, non-2xx response, non-HTML media type, DOM over size bound, settle-bound expiry still capturing current DOM, unusable rendered DOM, and usable rendered DOM, each in Auto and forced render as applicable, asserting the exact table outcome, fallback, metadata fields, and codes.
+- Browser outcome matrix: engine missing, launch failure, navigation/load timeout, final non-HTTP(S) URL, credential-bearing final URL, bot challenge (vendor challenge header on any status, including 2xx, and challenge interstitial titles on 403/429/503), non-2xx non-challenge response, non-HTML media type, DOM over size bound, settle-bound expiry still capturing current DOM, unusable rendered DOM, and usable rendered DOM, each in Auto and forced render as applicable, asserting the exact table outcome, fallback, metadata fields, diagnostics, and codes; challenge captures leave no bundle.
 - Forced render makes no HTTP fixture hit and records `forced`; failure paths leave no new bundle and retain a prior owned bundle when present.
 - Auto fallback failure with usable HTTP HTML produces `partial`, `render_fallback_failed`, `fetch` fields `http`/null/null; unusable HTTP HTML produces `browser_missing` or `browser_capture_failed`; browser success with unusable DOM fails `no_usable_content` without HTTP fallback.
 - `--no-render`: never launches browser; shell usable vs unusable behavior.

@@ -55,6 +55,83 @@ impl fmt::Display for EntryErrorCode {
     }
 }
 
+/// Maximum characters kept in one diagnostic text field before truncation.
+const MAX_DIAGNOSTIC_TEXT_CHARS: usize = 120;
+
+fn bounded_diagnostic_text(value: &str) -> Option<String> {
+    let collapsed = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    if collapsed.chars().count() <= MAX_DIAGNOSTIC_TEXT_CHARS {
+        return Some(collapsed);
+    }
+    let mut truncated: String = collapsed.chars().take(MAX_DIAGNOSTIC_TEXT_CHARS).collect();
+    truncated.push_str("...");
+    Some(truncated)
+}
+
+/// The documented vendor signal that identified a bot challenge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChallengeSignal {
+    /// A vendor challenge response header matched.
+    Header {
+        /// Canonical name from the documented challenge-header set.
+        name: String,
+        /// Canonical matched value.
+        value: String,
+    },
+    /// An HTML challenge interstitial title matched; its text is the diagnostic title.
+    Title,
+}
+
+/// Bounded, non-secret facts from the final response of a failed entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorDiagnostics {
+    /// Final response `Content-Type` header value, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    /// Whitespace-collapsed HTML document title, when an inspected response exposed one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Vendor challenge signal that identified `bot_challenge`, when matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenge_signal: Option<ChallengeSignal>,
+    /// Over-limit `Retry-After` delay in seconds for `retry_after_too_long`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_seconds: Option<u64>,
+}
+
+impl ErrorDiagnostics {
+    /// Diagnostics from a response's content type and an inspected document title.
+    pub(crate) fn from_response(content_type: Option<&str>, title: Option<&str>) -> Self {
+        Self {
+            content_type: content_type.and_then(bounded_diagnostic_text),
+            title: title.and_then(bounded_diagnostic_text),
+            challenge_signal: None,
+            retry_after_seconds: None,
+        }
+    }
+
+    pub(crate) fn with_challenge_signal(mut self, signal: ChallengeSignal) -> Self {
+        self.challenge_signal = Some(signal);
+        self
+    }
+
+    pub(crate) fn with_retry_after_seconds(mut self, seconds: u64) -> Self {
+        self.retry_after_seconds = Some(seconds);
+        self
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.content_type.is_none()
+            && self.title.is_none()
+            && self.challenge_signal.is_none()
+            && self.retry_after_seconds.is_none()
+    }
+}
+
 /// A structured per-URL failure in a capture report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryError {
@@ -65,6 +142,9 @@ pub struct EntryError {
     /// Attached final HTTP status when the code carries one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_status: Option<u16>,
+    /// Bounded response facts explaining the failure, when any were inspected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<ErrorDiagnostics>,
 }
 
 impl EntryError {
@@ -74,6 +154,7 @@ impl EntryError {
             code,
             message: message.into(),
             http_status: None,
+            diagnostics: None,
         }
     }
 
@@ -83,7 +164,49 @@ impl EntryError {
             code,
             message: message.into(),
             http_status: Some(http_status),
+            diagnostics: None,
         }
+    }
+
+    /// Attaches response diagnostics when they carry at least one fact.
+    pub fn with_diagnostics(mut self, diagnostics: ErrorDiagnostics) -> Self {
+        if !diagnostics.is_empty() {
+            self.diagnostics = Some(diagnostics);
+        }
+        self
+    }
+
+    /// Attaches diagnostics and makes the message specific to what they recorded.
+    pub(crate) fn describe_diagnostics(mut self, diagnostics: ErrorDiagnostics) -> Self {
+        if diagnostics.is_empty() {
+            return self;
+        }
+        match self.code {
+            EntryErrorCode::BotChallenge => match &diagnostics.challenge_signal {
+                Some(ChallengeSignal::Header { name, value }) => {
+                    self.message
+                        .push_str(&format!(" (response header {name}: {value}"));
+                    if let Some(title) = diagnostics.title.as_deref() {
+                        self.message.push_str(&format!(", page title \"{title}\""));
+                    }
+                    self.message.push(')');
+                }
+                Some(ChallengeSignal::Title) => match diagnostics.title.as_deref() {
+                    Some(title) => self.message.push_str(&format!(" (page title \"{title}\")")),
+                    None => self.message.push_str(" (challenge page title)"),
+                },
+                None => {}
+            },
+            EntryErrorCode::HttpStatus
+            | EntryErrorCode::NoUsableContent
+            | EntryErrorCode::RenderRequired => {
+                if let Some(title) = diagnostics.title.as_deref() {
+                    self.message.push_str(&format!(" (page title \"{title}\")"));
+                }
+            }
+            _ => {}
+        }
+        self.with_diagnostics(diagnostics)
     }
 }
 

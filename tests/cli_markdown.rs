@@ -64,7 +64,7 @@ fn markdown_response_is_captured_as_source_markdown() {
     let entry = &report["entries"][0];
     assert_eq!(entry["status"], "complete", "{entry}");
     assert_eq!(entry["warnings"], 0, "{entry}");
-    assert_eq!(report["schema_version"], 2);
+    assert_eq!(report["schema_version"], 3);
 
     let bundle = bundle_path(&dest, &report);
     assert_eq!(

@@ -12,7 +12,7 @@ use crate::naming::destination_display;
 use crate::util::now_rfc3339;
 
 /// Current capture report schema version (independent of the metadata schema).
-pub(crate) const REPORT_SCHEMA_VERSION: u32 = 2;
+pub(crate) const REPORT_SCHEMA_VERSION: u32 = 3;
 
 /// Distinct in-scope Discovered URLs a run did not attempt, by reason.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,7 +132,7 @@ impl CaptureEntry {
 /// Completed or partial capture report matching `--json` output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureReport {
-    /// Schema version (2).
+    /// Schema version (3).
     pub schema_version: u32,
     /// Tool version.
     pub tool_version: String,

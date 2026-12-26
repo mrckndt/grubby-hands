@@ -73,3 +73,7 @@ A copy of the grubby-hands Agent Skill placed where coding agents discover it: t
 ## Release Archive
 
 One target platform's packaged grubby-hands binary, published with a checksum so the skill and users can install it without compiling. A Release Archive contains the browser-enabled build for its target.
+
+## Error Diagnostics
+
+Bounded, non-secret facts from the final response of a failed Capture Entry, attached to its Entry Error to explain the failure: the response content type, an inspected HTML page title, the matched vendor signal for a bot challenge, or an over-limit Retry-After delay. Raw headers, cookies, and response bodies are not Error Diagnostics.

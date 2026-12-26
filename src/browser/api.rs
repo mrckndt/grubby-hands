@@ -8,6 +8,7 @@ use url::Url;
 
 use crate::config::BrowserEngine;
 use crate::http::Scheduler;
+use crate::policy::ChallengeHeader;
 
 /// Boxed future used by the browser backend trait.
 pub(crate) type BrowserFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -18,6 +19,8 @@ pub(crate) struct BrowserCaptureData {
     pub final_url: String,
     pub http_status: Option<u16>,
     pub content_type: Option<String>,
+    /// Documented vendor challenge header on the final main-frame response, when present.
+    pub challenge_header: Option<ChallengeHeader>,
     pub dom: String,
 }
 

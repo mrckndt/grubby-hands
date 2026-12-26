@@ -207,8 +207,43 @@ fn browser_outcome_hard_failures_have_no_http_fallback() {
             entry["error"]["code"], *expected_code,
             "path {path}: {entry}"
         );
-        if *path == "/notfound" {
-            assert_eq!(entry["error"]["http_status"], 404);
+        match *path {
+            "/notfound" => {
+                assert_eq!(entry["error"]["http_status"], 404);
+                assert_eq!(
+                    entry["error"]["diagnostics"]["content_type"], "text/html",
+                    "{entry}"
+                );
+                assert!(
+                    entry["error"]["diagnostics"].get("title").is_none(),
+                    "{entry}"
+                );
+            }
+            "/plain" => {
+                assert_eq!(
+                    entry["error"]["diagnostics"]["content_type"], "text/plain",
+                    "{entry}"
+                );
+                assert!(
+                    entry["error"]["diagnostics"].get("title").is_none(),
+                    "{entry}"
+                );
+            }
+            "/empty" => {
+                assert_eq!(entry["error"]["diagnostics"]["title"], "Empty", "{entry}");
+                assert_eq!(
+                    entry["error"]["diagnostics"]["content_type"], "text/html; charset=utf-8",
+                    "{entry}"
+                );
+                assert!(
+                    entry["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Empty"),
+                    "{entry}"
+                );
+            }
+            _ => unreachable!(),
         }
         let bundle_dirs: Vec<_> = fs::read_dir(&dest)
             .unwrap()
@@ -217,6 +252,176 @@ fn browser_outcome_hard_failures_have_no_http_fallback() {
             .collect();
         assert!(bundle_dirs.is_empty(), "path {path} must leave no bundle");
     }
+}
+
+#[test]
+#[ignore = "requires installed Playwright chromium; run `grubby-hands install-browser chromium` first"]
+fn forced_render_detects_bot_challenges_and_never_commits_them() {
+    const CHALLENGE_BODY: &str = "<!DOCTYPE html><html><head><title>Just a moment...</title></head><body><article><h1>Checking your browser</h1><p>Checking if the site connection is secure. Enable JavaScript and cookies to continue.</p><p>This challenge interstitial has enough prose that extraction could otherwise treat it as content.</p></article></body></html>";
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/title-403" => Response::new(403)
+            .with_header("Content-Type", "text/html; charset=utf-8")
+            .with_body(CHALLENGE_BODY.as_bytes().to_vec()),
+        "/header-403" => Response::new(403)
+            .with_header("Content-Type", "text/html")
+            .with_header("cf-mitigated", "challenge")
+            .with_body(
+                b"<html><head><title>Checking</title></head><body>verify</body></html>".to_vec(),
+            ),
+        "/header-200" => Response::new(200)
+            .with_header("Content-Type", "text/html; charset=utf-8")
+            .with_header("cf-mitigated", "challenge")
+            .with_body(CHALLENGE_BODY.as_bytes().to_vec()),
+        "/waf-202" => Response::new(202)
+            .with_header("Content-Type", "text/html")
+            .with_header("x-amzn-waf-action", "captcha")
+            .with_body(Vec::new()),
+        "/plain-403" => Response::new(403)
+            .with_header("Content-Type", "text/html; charset=utf-8")
+            .with_body(
+                b"<html><head><title>Access denied</title></head><body>no</body></html>".to_vec(),
+            ),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("real-browser-challenges");
+    let dest = dir.join("dest");
+    let cases = [
+        ("/title-403", 403, "title", None, Some("Just a moment...")),
+        (
+            "/header-403",
+            403,
+            "header",
+            Some(("cf-mitigated", "challenge")),
+            Some("Checking"),
+        ),
+        (
+            "/header-200",
+            200,
+            "header",
+            Some(("cf-mitigated", "challenge")),
+            Some("Just a moment..."),
+        ),
+        (
+            "/waf-202",
+            202,
+            "header",
+            Some(("x-amzn-waf-action", "captcha")),
+            None,
+        ),
+    ];
+    for (path, status, kind, header, title) in cases {
+        let run = run_cli(
+            &[
+                "--dir",
+                dest.to_str().unwrap(),
+                "--json",
+                "--render",
+                "--delay",
+                "0",
+                "--retries",
+                "0",
+                &server.url(path),
+            ],
+            dir.path(),
+        );
+        assert_eq!(
+            run.code(),
+            1,
+            "path {path}\nstdout:\n{}\nstderr:\n{}",
+            run.stdout,
+            run.stderr
+        );
+        let report = run.json();
+        let entry = &report["entries"][0];
+        assert_eq!(entry["status"], "failed", "path {path}: {entry}");
+        assert_eq!(
+            entry["bundle"],
+            serde_json::Value::Null,
+            "path {path}: {entry}"
+        );
+        assert_eq!(entry["retained"], false, "path {path}: {entry}");
+        let error = &entry["error"];
+        assert_eq!(error["code"], "bot_challenge", "path {path}: {error}");
+        assert_eq!(error["http_status"], status, "path {path}: {error}");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("human browser check"),
+            "path {path}: {error}"
+        );
+        let diagnostics = &error["diagnostics"];
+        assert!(
+            diagnostics["content_type"].is_string(),
+            "path {path}: {diagnostics}"
+        );
+        assert_eq!(
+            diagnostics["challenge_signal"]["kind"], kind,
+            "path {path}: {diagnostics}"
+        );
+        if let Some((name, value)) = header {
+            assert_eq!(
+                diagnostics["challenge_signal"]["name"], name,
+                "{diagnostics}"
+            );
+            assert_eq!(
+                diagnostics["challenge_signal"]["value"], value,
+                "{diagnostics}"
+            );
+            assert!(
+                error["message"].as_str().unwrap().contains(name),
+                "path {path}: {error}"
+            );
+        }
+        match title {
+            Some(title) => {
+                assert_eq!(diagnostics["title"], title, "path {path}: {diagnostics}");
+                assert!(
+                    error["message"].as_str().unwrap().contains(title),
+                    "path {path}: {error}"
+                );
+            }
+            None => assert!(
+                diagnostics.get("title").is_none(),
+                "path {path}: {diagnostics}"
+            ),
+        }
+    }
+    let bundle_dirs: Vec<_> = fs::read_dir(&dest)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("127.0.0.1-"))
+        .collect();
+    assert!(
+        bundle_dirs.is_empty(),
+        "challenge pages must leave no bundle"
+    );
+
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--render",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            &server.url("/plain-403"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(run.code(), 1);
+    let report = run.json();
+    let error = &report["entries"][0]["error"];
+    assert_eq!(error["code"], "http_status", "{error}");
+    assert_eq!(error["http_status"], 403, "{error}");
+    assert_eq!(error["diagnostics"]["title"], "Access denied", "{error}");
+    assert_eq!(
+        error["diagnostics"]["content_type"], "text/html; charset=utf-8",
+        "{error}"
+    );
+    assert!(error["message"].as_str().unwrap().contains("Access denied"));
 }
 
 #[test]

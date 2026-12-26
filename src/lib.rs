@@ -94,8 +94,8 @@ use bundle::report::RunStart;
 pub use bundle::report::{CaptureEntry, CaptureReport, LinksNotFollowed};
 pub use config::{BrowserEngine, CaptureConfig, LinkScope, RenderMode};
 pub use error::{
-    CaptureError, ConfigError, ConfigErrorCode, EntryError, EntryErrorCode, EntryStatus,
-    RunErrorCode, RunErrorInfo, Warning, WarningCode,
+    CaptureError, ChallengeSignal, ConfigError, ConfigErrorCode, EntryError, EntryErrorCode,
+    EntryStatus, ErrorDiagnostics, RunErrorCode, RunErrorInfo, Warning, WarningCode,
 };
 
 #[cfg(feature = "browser")]

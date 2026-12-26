@@ -20,6 +20,7 @@ pub(crate) use self::api::{BrowserBackend, BrowserCaptureData, BrowserError, Bro
 use crate::config::BrowserEngine;
 use crate::error::{InstallError, InstallStage};
 use crate::http::{RequestKind, Scheduler};
+use crate::policy::{self, ChallengeHeader};
 
 /// Fixed internal post-load settle bound; on expiry the current DOM is captured.
 const SETTLE_BOUND: Duration = Duration::from_millis(2_000);
@@ -212,6 +213,7 @@ struct NavigationResponse {
     url: String,
     status: u16,
     content_type: Option<String>,
+    challenge_header: Option<ChallengeHeader>,
 }
 
 fn content_type_from_header_map(headers: &HashMap<String, String>) -> Option<String> {
@@ -221,28 +223,50 @@ fn content_type_from_header_map(headers: &HashMap<String, String>) -> Option<Str
         .map(|(_, value)| value.clone())
 }
 
-fn content_type_from_response_initializer(response: &ResponseObject) -> Option<String> {
-    let headers = response.initializer().get("headers")?;
+fn challenge_header_from_header_map(headers: &HashMap<String, String>) -> Option<ChallengeHeader> {
+    policy::challenge_header_from_pairs(
+        headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+    )
+}
+
+fn headers_from_response_initializer(response: &ResponseObject) -> Vec<(String, String)> {
+    let Some(headers) = response.initializer().get("headers") else {
+        return Vec::new();
+    };
     if let Some(entries) = headers.as_array() {
-        return entries.iter().find_map(|header| {
-            let name = header.get("name")?.as_str()?;
-            if name.eq_ignore_ascii_case("content-type") {
-                header.get("value")?.as_str().map(str::to_string)
-            } else {
-                None
-            }
-        });
+        return entries
+            .iter()
+            .filter_map(|header| {
+                let name = header.get("name")?.as_str()?;
+                let value = header.get("value")?.as_str()?;
+                Some((name.to_string(), value.to_string()))
+            })
+            .collect();
     }
     if let Some(map) = headers.as_object() {
-        return map.iter().find_map(|(name, value)| {
-            if name.eq_ignore_ascii_case("content-type") {
-                value.as_str().map(str::to_string)
-            } else {
-                None
-            }
-        });
+        return map
+            .iter()
+            .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_string())))
+            .collect();
     }
-    None
+    Vec::new()
+}
+
+fn content_type_from_pairs(headers: &[(String, String)]) -> Option<String> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.clone())
+}
+
+fn challenge_header_from_pairs(headers: &[(String, String)]) -> Option<ChallengeHeader> {
+    policy::challenge_header_from_pairs(
+        headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+    )
 }
 
 fn is_main_frame_navigation_response(response: &ResponseObject) -> bool {
@@ -262,10 +286,12 @@ fn navigation_response_snapshot(response: &ResponseObject) -> Option<NavigationR
     if !is_main_frame_navigation_response(response) {
         return None;
     }
+    let headers = headers_from_response_initializer(response);
     Some(NavigationResponse {
         url: response.url().to_string(),
         status: response.status(),
-        content_type: content_type_from_response_initializer(response),
+        content_type: content_type_from_pairs(&headers),
+        challenge_header: challenge_header_from_pairs(&headers),
     })
 }
 
@@ -332,10 +358,12 @@ async fn capture_in_context(
     if let Some(response) = &goto_response {
         let mut guard = lock_navigation_responses(&tracked_responses);
         if guard.is_empty() {
+            let headers = response.headers();
             guard.push(NavigationResponse {
                 url: response.url().to_string(),
                 status: response.status(),
-                content_type: content_type_from_header_map(response.headers()),
+                content_type: content_type_from_header_map(headers),
+                challenge_header: challenge_header_from_header_map(headers),
             });
         }
     }
@@ -381,10 +409,12 @@ async fn capture_in_context(
     };
     let http_status = final_response.map(|response| response.status);
     let content_type = final_response.and_then(|response| response.content_type.clone());
+    let challenge_header = final_response.and_then(|response| response.challenge_header);
     Ok(BrowserCaptureData {
         final_url,
         http_status,
         content_type,
+        challenge_header,
         dom,
     })
 }
@@ -537,11 +567,13 @@ mod tests {
                 url: "https://example.com/initial".to_string(),
                 status: 200,
                 content_type: Some("text/html".to_string()),
+                challenge_header: None,
             },
             NavigationResponse {
                 url: "https://example.com/final".to_string(),
                 status: 404,
                 content_type: Some("text/html".to_string()),
+                challenge_header: None,
             },
         ];
         let selected =
@@ -558,11 +590,13 @@ mod tests {
                 url: "https://example.com/page".to_string(),
                 status: 200,
                 content_type: Some("text/html".to_string()),
+                challenge_header: None,
             },
             NavigationResponse {
                 url: "https://example.com/page".to_string(),
                 status: 503,
                 content_type: None,
+                challenge_header: None,
             },
         ];
         assert_eq!(
@@ -578,6 +612,7 @@ mod tests {
             url: "https://example.com/app".to_string(),
             status: 200,
             content_type: Some("text/html".to_string()),
+            challenge_header: None,
         }];
         let selected = select_current_document_response(
             &pushstate_responses,

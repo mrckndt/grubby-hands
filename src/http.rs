@@ -12,7 +12,7 @@ use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
 use crate::config::CaptureConfig;
-use crate::error::{EntryError, EntryErrorCode};
+use crate::error::{ChallengeSignal, EntryError, EntryErrorCode, ErrorDiagnostics};
 use crate::naming::{self, UrlReject};
 use crate::policy;
 use crate::util::{is_html_media_type, is_markdown_media_type, media_type_essence};
@@ -268,6 +268,25 @@ pub(crate) struct PageResponse {
 pub(crate) struct PageFetchFailure {
     pub error: PageFetchError,
     pub final_url: Option<String>,
+    /// Bounded response facts inspected before the failure was classified.
+    pub diagnostics: ErrorDiagnostics,
+}
+
+impl PageFetchFailure {
+    /// Convert to a report error, attaching diagnostics and specific message detail.
+    pub(crate) fn to_entry_error(&self) -> EntryError {
+        let diagnostics = self.diagnostics.clone();
+        let mut entry = self.error.to_entry_error();
+        if let PageFetchError::RetryAfterTooLong { .. } = self.error
+            && let Some(seconds) = diagnostics.retry_after_seconds
+        {
+            entry.message = format!(
+                "server requested a Retry-After delay of {seconds} seconds (longer than {} seconds)",
+                MAX_RETRY_AFTER.as_secs()
+            );
+        }
+        entry.describe_diagnostics(diagnostics)
+    }
 }
 
 /// Failure of a plain HTTP fetch.
@@ -391,6 +410,7 @@ enum RetryableFailure {
         reason: String,
         retry_after: Option<Duration>,
         final_url: String,
+        diagnostics: ErrorDiagnostics,
     },
     /// The request itself failed or timed out.
     Request(String),
@@ -531,30 +551,49 @@ impl HttpClient {
                 continue;
             }
             // Out of retries, or (only possible with a status) Retry-After too long.
-            let (error, final_url) = match failure {
-                RetryableFailure::Request(reason) => (PageFetchError::RequestFailed(reason), None),
+            let (error, final_url, mut diagnostics) = match failure {
+                RetryableFailure::Request(reason) => (
+                    PageFetchError::RequestFailed(reason),
+                    None,
+                    ErrorDiagnostics::default(),
+                ),
                 RetryableFailure::Status {
                     status,
                     reason,
                     final_url,
+                    diagnostics,
                     ..
                 } if attempt >= self.retries => (
                     PageFetchError::HttpStatus { status, reason },
                     Some(final_url),
+                    diagnostics,
                 ),
                 RetryableFailure::Status {
-                    status, final_url, ..
+                    status,
+                    final_url,
+                    diagnostics,
+                    ..
                 } => (
                     PageFetchError::RetryAfterTooLong { status },
                     Some(final_url),
+                    diagnostics,
                 ),
             };
+            if matches!(error, PageFetchError::RetryAfterTooLong { .. })
+                && let Some(delay) = retry_after
+            {
+                diagnostics = diagnostics.with_retry_after_seconds(delay.as_secs());
+            }
             // Giving up: keep the host cooling down for the server's Retry-After
             // (capped) so later same-host requests do not fire at once.
             if let Some(delay) = retry_after {
                 permit.set_cooldown(delay.min(MAX_RETRY_AFTER));
             }
-            return Err(PageFetchFailure { error, final_url });
+            return Err(PageFetchFailure {
+                error,
+                final_url,
+                diagnostics,
+            });
         }
     }
 
@@ -569,6 +608,7 @@ impl HttpClient {
             AttemptOutcome::Done(Err(PageFetchFailure {
                 error,
                 final_url: None,
+                diagnostics: ErrorDiagnostics::default(),
             }))
         };
         let mut current = source_url.clone();
@@ -599,10 +639,11 @@ impl HttpClient {
     /// One bounded request to `url`.
     async fn hop<A>(&self, url: &Url, rule: &FetchRule<A>) -> Hop<A> {
         let current_final = naming::normalized_url_string(url);
-        let terminal = |error| {
+        let terminal = |error, diagnostics| {
             Ok(Hop::Done(Err(PageFetchFailure {
                 error,
                 final_url: Some(current_final.clone()),
+                diagnostics,
             })))
         };
         let future = async {
@@ -615,11 +656,16 @@ impl HttpClient {
                 .map_err(|err| format!("HTTP request failed: {err}"))?;
             let status = resp.status().as_u16();
             let headers = resp.headers().clone();
-            // A bot challenge is never retried, followed, or rendered, whatever its status.
-            if policy::has_challenge_header(&headers) {
-                return terminal(PageFetchError::BotChallenge { status });
-            }
             let content_type = header_str(&headers, "content-type");
+            // A bot challenge is never retried, followed, or rendered, whatever its status.
+            if let Some(header) = policy::challenge_header(&headers) {
+                let diagnostics = ErrorDiagnostics::from_response(content_type.as_deref(), None)
+                    .with_challenge_signal(ChallengeSignal::Header {
+                        name: header.name.to_string(),
+                        value: header.value.to_string(),
+                    });
+                return terminal(PageFetchError::BotChallenge { status }, diagnostics);
+            }
             let essence = content_type
                 .as_deref()
                 .map(media_type_essence)
@@ -631,12 +677,21 @@ impl HttpClient {
             }
             if !(200..=299).contains(&status) {
                 let reason = resp.status().canonical_reason().unwrap_or("").to_string();
-                if policy::is_challenge_status(status)
-                    && is_html_media_type(&essence)
+                let mut diagnostics =
+                    ErrorDiagnostics::from_response(content_type.as_deref(), None);
+                let mut challenge_title = false;
+                if is_html_media_type(&essence)
                     && let Ok(body) = read_body_limited(resp, MAX_HTML_BYTES).await
-                    && policy::has_challenge_title(&decode_html(&body, content_type.as_deref()))
                 {
-                    return terminal(PageFetchError::BotChallenge { status });
+                    let decoded = decode_html(&body, content_type.as_deref());
+                    let (title, matches_title) = policy::inspect_title(&decoded);
+                    diagnostics =
+                        ErrorDiagnostics::from_response(content_type.as_deref(), title.as_deref());
+                    challenge_title = matches_title && policy::is_challenge_status(status);
+                }
+                if challenge_title {
+                    let diagnostics = diagnostics.with_challenge_signal(ChallengeSignal::Title);
+                    return terminal(PageFetchError::BotChallenge { status }, diagnostics);
                 }
                 if is_retryable_status(status) {
                     let retry_after = header_str(&headers, "retry-after")
@@ -646,28 +701,32 @@ impl HttpClient {
                         reason,
                         retry_after,
                         final_url: current_final.clone(),
+                        diagnostics,
                     }));
                 }
-                return terminal(PageFetchError::HttpStatus { status, reason });
+                return terminal(PageFetchError::HttpStatus { status, reason }, diagnostics);
             }
+            let diagnostics = ErrorDiagnostics::from_response(content_type.as_deref(), None);
             let Some(accepted) = (rule.media)(url, &essence) else {
                 let detail = if essence.is_empty() {
                     "missing Content-Type".to_string()
                 } else {
                     essence
                 };
-                return terminal(PageFetchError::UnsupportedMediaType(detail));
+                return terminal(PageFetchError::UnsupportedMediaType(detail), diagnostics);
             };
             if !headers.contains_key(CONTENT_ENCODING)
                 && let Some(len) = header_str(&headers, "content-length")
                     .and_then(|v| v.trim().parse::<u64>().ok())
                 && len > rule.limit as u64
             {
-                return terminal(PageFetchError::BodyTooLarge);
+                return terminal(PageFetchError::BodyTooLarge, diagnostics);
             }
             let body = match read_body_limited(resp, rule.limit).await {
                 Ok(body) => body,
-                Err(BodyReadError::TooLarge) => return terminal(PageFetchError::BodyTooLarge),
+                Err(BodyReadError::TooLarge) => {
+                    return terminal(PageFetchError::BodyTooLarge, diagnostics);
+                }
                 Err(BodyReadError::Failed(message)) => return Err(message),
             };
             let response = PageResponse {

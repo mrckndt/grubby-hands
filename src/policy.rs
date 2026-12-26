@@ -10,6 +10,8 @@ use url::Url;
 use crate::browser::BrowserCaptureData;
 use crate::dom;
 #[cfg(feature = "browser")]
+use crate::error::{ChallengeSignal, ErrorDiagnostics};
+#[cfg(feature = "browser")]
 use crate::http::{PageFetchError, PageFetchFailure};
 use crate::markdown;
 #[cfg(feature = "browser")]
@@ -37,11 +39,14 @@ pub(crate) struct ValidatedBrowser {
     pub final_url: Url,
     pub http_status: Option<u16>,
     pub dom: String,
+    /// Response facts kept if later extraction yields no usable content.
+    pub diagnostics: ErrorDiagnostics,
 }
 
 /// Apply the HTTP final-response policy to a browser capture: an HTTP(S) final URL
-/// without credentials, a 2xx status when known, an HTML media type when known, and
-/// the DOM size bound. Failures reuse the HTTP fetch errors.
+/// without credentials, a bot challenge, a 2xx status when known, an HTML media type
+/// when known, and the DOM size bound. Failures reuse the HTTP fetch errors and carry
+/// the same response diagnostics.
 #[cfg(feature = "browser")]
 pub(crate) fn validate_browser_data(
     data: BrowserCaptureData,
@@ -50,12 +55,41 @@ pub(crate) fn validate_browser_data(
         naming::parse_http_url(&data.final_url).map_err(|reject| PageFetchFailure {
             error: reject.into(),
             final_url: None,
+            diagnostics: ErrorDiagnostics::default(),
         })?;
     final_url.set_fragment(None);
-    let fail = |error| PageFetchFailure {
+    let fail = |error, diagnostics| PageFetchFailure {
         error,
         final_url: Some(naming::normalized_url_string(&final_url)),
+        diagnostics,
     };
+    let essence = data
+        .content_type
+        .as_deref()
+        .map(media_type_essence)
+        .unwrap_or_default();
+    let (title, challenge_title) = if data.dom.len() <= MAX_DOM_BYTES {
+        inspect_title(&data.dom)
+    } else {
+        (None, false)
+    };
+    let diagnostics =
+        ErrorDiagnostics::from_response(data.content_type.as_deref(), title.as_deref());
+    if let (Some(status), Some(header)) = (data.http_status, data.challenge_header) {
+        let diagnostics = diagnostics.with_challenge_signal(ChallengeSignal::Header {
+            name: header.name.to_string(),
+            value: header.value.to_string(),
+        });
+        return Err(fail(PageFetchError::BotChallenge { status }, diagnostics));
+    }
+    if let Some(status) = data.http_status
+        && is_challenge_status(status)
+        && (essence.is_empty() || is_html_media_type(&essence))
+        && challenge_title
+    {
+        let diagnostics = diagnostics.with_challenge_signal(ChallengeSignal::Title);
+        return Err(fail(PageFetchError::BotChallenge { status }, diagnostics));
+    }
     if let Some(status) = data.http_status
         && !(200..=299).contains(&status)
     {
@@ -64,21 +98,25 @@ pub(crate) fn validate_browser_data(
             .and_then(|code| code.canonical_reason())
             .unwrap_or("")
             .to_string();
-        return Err(fail(PageFetchError::HttpStatus { status, reason }));
+        return Err(fail(
+            PageFetchError::HttpStatus { status, reason },
+            diagnostics,
+        ));
     }
-    if let Some(content_type) = &data.content_type {
-        let essence = media_type_essence(content_type);
-        if !essence.is_empty() && !is_html_media_type(&essence) {
-            return Err(fail(PageFetchError::UnsupportedMediaType(essence)));
-        }
+    if !essence.is_empty() && !is_html_media_type(&essence) {
+        return Err(fail(
+            PageFetchError::UnsupportedMediaType(essence),
+            diagnostics,
+        ));
     }
     if data.dom.len() > MAX_DOM_BYTES {
-        return Err(fail(PageFetchError::BodyTooLarge));
+        return Err(fail(PageFetchError::BodyTooLarge, diagnostics));
     }
     Ok(ValidatedBrowser {
         final_url,
         http_status: data.http_status,
         dom: data.dom,
+        diagnostics,
     })
 }
 
@@ -243,17 +281,51 @@ const CHALLENGE_HEADERS: &[(&str, &[&str])] = &[
 /// ordinary error pages.
 const CHALLENGE_TITLES: &[&str] = &["just a moment...", "attention required! | cloudflare"];
 
+/// A matched documented vendor challenge header: canonical name and matched value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChallengeHeader {
+    pub name: &'static str,
+    pub value: &'static str,
+}
+
+/// Match a vendor challenge header from arbitrary `(name, value)` header pairs.
+pub(crate) fn challenge_header_from_pairs<'a>(
+    pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<ChallengeHeader> {
+    for (name, value) in pairs {
+        let Some((header_name, allowed)) = CHALLENGE_HEADERS
+            .iter()
+            .find(|(expected, _)| name.trim().eq_ignore_ascii_case(expected))
+        else {
+            continue;
+        };
+        let trimmed = value.trim();
+        if let Some(value) = allowed
+            .iter()
+            .find(|expected| trimmed.eq_ignore_ascii_case(expected))
+        {
+            return Some(ChallengeHeader {
+                name: header_name,
+                value,
+            });
+        }
+    }
+    None
+}
+
+/// The documented vendor challenge header on a response, when one matched.
+pub(crate) fn challenge_header(headers: &reqwest::header::HeaderMap) -> Option<ChallengeHeader> {
+    challenge_header_from_pairs(
+        headers
+            .iter()
+            .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?))),
+    )
+}
+
 /// Whether response headers carry a vendor bot-challenge signal.
-pub(crate) fn has_challenge_header(headers: &reqwest::header::HeaderMap) -> bool {
-    CHALLENGE_HEADERS.iter().any(|(name, values)| {
-        headers.get_all(*name).iter().any(|value| {
-            value.to_str().is_ok_and(|value| {
-                values
-                    .iter()
-                    .any(|expected| value.trim().eq_ignore_ascii_case(expected))
-            })
-        })
-    })
+#[cfg(test)]
+fn has_challenge_header(headers: &reqwest::header::HeaderMap) -> bool {
+    challenge_header(headers).is_some()
 }
 
 /// Statuses whose HTML body is checked for a challenge interstitial title.
@@ -261,16 +333,28 @@ pub(crate) fn is_challenge_status(status: u16) -> bool {
     matches!(status, 403 | 429 | 503)
 }
 
-/// Whether an HTML document's `<title>` is a known challenge interstitial title.
-pub(crate) fn has_challenge_title(html: &str) -> bool {
+/// Collapsed whitespace text of the document's first `<title>` element.
+fn document_title_raw(html: &str) -> Option<String> {
     let doc = dom::parse_html(html);
     let title = doc.select("title").first().text();
-    let title = title
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
-    CHALLENGE_TITLES.contains(&title.as_str())
+    let collapsed = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!collapsed.is_empty()).then_some(collapsed)
+}
+
+/// Inspect an HTML document's title: its whitespace-collapsed text and whether it is a
+/// documented challenge interstitial title.
+pub(crate) fn inspect_title(html: &str) -> (Option<String>, bool) {
+    let Some(raw) = document_title_raw(html) else {
+        return (None, false);
+    };
+    let is_challenge = CHALLENGE_TITLES.contains(&raw.to_lowercase().as_str());
+    (Some(raw), is_challenge)
+}
+
+/// Whether an HTML document's `<title>` is a known challenge interstitial title.
+#[cfg(test)]
+fn has_challenge_title(html: &str) -> bool {
+    inspect_title(html).1
 }
 
 /// Whether prose text has meaningful visible content: an alphanumeric character
@@ -561,15 +645,17 @@ mod tests {
             final_url: final_url.to_string(),
             http_status: status,
             content_type: content_type.map(str::to_string),
+            challenge_header: None,
             dom: dom.to_string(),
         }
     }
 
-    /// Validation failure as the entry error code, status, and final URL it reports.
+    /// Validation failure as the final URL and entry error it reports.
     #[cfg(feature = "browser")]
     fn rejected(data: BrowserCaptureData) -> (Option<String>, crate::error::EntryError) {
         let failure = validate_browser_data(data).unwrap_err();
-        (failure.final_url, failure.error.to_entry_error())
+        let entry = failure.to_entry_error();
+        (failure.final_url, entry)
     }
 
     #[cfg(feature = "browser")]
@@ -665,5 +751,142 @@ mod tests {
         ));
         assert_eq!(err.code, EntryErrorCode::BodyTooLarge);
         assert_eq!(final_url.as_deref(), Some("https://example.com/big"));
+        assert_eq!(
+            err.diagnostics,
+            Some(ErrorDiagnostics {
+                content_type: Some("text/html".into()),
+                ..ErrorDiagnostics::default()
+            })
+        );
+    }
+
+    #[cfg(feature = "browser")]
+    #[test]
+    fn browser_challenge_signals_fail_before_status_and_keep_diagnostics() {
+        use crate::error::{ChallengeSignal, EntryErrorCode};
+
+        let cf = ChallengeHeader {
+            name: "cf-mitigated",
+            value: "challenge",
+        };
+
+        // Vendor challenge header on a non-2xx response.
+        let mut header_403 = data(
+            "https://example.com/cf",
+            Some(403),
+            Some("text/html; charset=utf-8"),
+            "<html><head><title>Wait</title></head><body>check</body></html>",
+        );
+        header_403.challenge_header = Some(cf);
+        let (final_url, err) = rejected(header_403);
+        assert_eq!(final_url.as_deref(), Some("https://example.com/cf"));
+        assert_eq!(err.code, EntryErrorCode::BotChallenge);
+        assert_eq!(err.http_status, Some(403));
+        assert_eq!(
+            err.diagnostics,
+            Some(ErrorDiagnostics {
+                content_type: Some("text/html; charset=utf-8".into()),
+                title: Some("Wait".into()),
+                challenge_signal: Some(ChallengeSignal::Header {
+                    name: "cf-mitigated".into(),
+                    value: "challenge".into(),
+                }),
+                retry_after_seconds: None,
+            })
+        );
+        assert!(err.message.contains("human browser check"), "{err}");
+        assert!(err.message.contains("cf-mitigated: challenge"), "{err}");
+
+        // Vendor challenge header on a 2xx response is still a challenge, never content.
+        let mut header_200 = data(
+            "https://example.com/cf-ok",
+            Some(200),
+            Some("text/html"),
+            "<html><head><title>Just a moment...</title></head><body><article><p>Enough usable prose to be mistaken for content if header challenge signals were ignored.</p></article></body></html>",
+        );
+        header_200.challenge_header = Some(cf);
+        let (_, err) = rejected(header_200);
+        assert_eq!(err.code, EntryErrorCode::BotChallenge);
+        assert_eq!(err.http_status, Some(200));
+        assert_eq!(
+            err.diagnostics.unwrap().challenge_signal,
+            Some(ChallengeSignal::Header {
+                name: "cf-mitigated".into(),
+                value: "challenge".into(),
+            })
+        );
+
+        // Challenge interstitial title on blocking statuses, with or without Content-Type.
+        for (status, content_type) in [
+            (403, Some("text/html; charset=utf-8")),
+            (429, Some("text/html")),
+            (503, None),
+        ] {
+            let (_, err) = rejected(data(
+                "https://example.com/moment",
+                Some(status),
+                content_type,
+                "<html><head><title>  Just   a moment... </title></head><body>check</body></html>",
+            ));
+            assert_eq!(err.code, EntryErrorCode::BotChallenge, "{status}");
+            assert_eq!(err.http_status, Some(status));
+            let diagnostics = err.diagnostics.as_ref().unwrap();
+            assert_eq!(diagnostics.title.as_deref(), Some("Just a moment..."));
+            assert_eq!(
+                diagnostics.challenge_signal.as_ref(),
+                Some(&ChallengeSignal::Title)
+            );
+            assert!(err.message.contains("Just a moment..."), "{err}");
+        }
+
+        // The interstitial title only counts on blocking statuses.
+        let (_, err) = rejected(data(
+            "https://example.com/notfound",
+            Some(404),
+            Some("text/html"),
+            "<html><head><title>Just a moment...</title></head><body>missing</body></html>",
+        ));
+        assert_eq!(err.code, EntryErrorCode::HttpStatus);
+        assert_eq!(err.http_status, Some(404));
+        let diagnostics = err.diagnostics.as_ref().unwrap();
+        assert_eq!(diagnostics.title.as_deref(), Some("Just a moment..."));
+        assert_eq!(diagnostics.challenge_signal, None);
+        assert!(
+            validate_browser_data(data(
+                "https://example.com/ok",
+                Some(200),
+                Some("text/html"),
+                "<html><head><title>Just a moment...</title></head><body>real content</body></html>"
+            ))
+            .is_ok()
+        );
+
+        // Ordinary non-2xx and unsupported media type still keep their response facts.
+        let (_, err) = rejected(data(
+            "https://example.com/forbidden",
+            Some(403),
+            Some("text/html"),
+            "<html><head><title>Access denied</title></head><body>no</body></html>",
+        ));
+        assert_eq!(err.code, EntryErrorCode::HttpStatus);
+        let diagnostics = err.diagnostics.as_ref().unwrap();
+        assert_eq!(diagnostics.title.as_deref(), Some("Access denied"));
+        assert_eq!(diagnostics.content_type.as_deref(), Some("text/html"));
+        assert!(err.message.contains("Access denied"), "{err}");
+
+        let (_, err) = rejected(data(
+            "https://example.com/plain",
+            Some(200),
+            Some("text/plain"),
+            "plain",
+        ));
+        assert_eq!(err.code, EntryErrorCode::UnsupportedMediaType);
+        assert_eq!(
+            err.diagnostics,
+            Some(ErrorDiagnostics {
+                content_type: Some("text/plain".into()),
+                ..ErrorDiagnostics::default()
+            })
+        );
     }
 }

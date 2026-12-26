@@ -352,7 +352,7 @@ fn destination_unusable_and_lock_failed_are_run_level_errors() {
             "tool_version"
         ]
     );
-    assert_eq!(report["schema_version"], 2);
+    assert_eq!(report["schema_version"], 3);
     assert_eq!(report["tool_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(report["destination"], file_dest.to_str().unwrap());
     assert!(
@@ -1972,6 +1972,217 @@ fn vendor_challenge_headers_fail_as_bot_challenge_without_retry_or_browser() {
         assert_bot_challenge(&entry, status);
         assert_eq!(server.count(path), 1, "{path} must not be retried");
     }
+}
+
+#[test]
+fn failure_diagnostics_report_matched_response_facts() {
+    let long_title = "A".repeat(150);
+    let long_page = format!(
+        "<!DOCTYPE html><html><head><title>{long_title}</title></head><body>forbidden</body></html>"
+    );
+    let server = Server::new(move |req| {
+        match req.path.as_str() {
+        "/cf-header" => Response::new(403)
+            .with_header("Content-Type", "text/html; charset=utf-8")
+            .with_header("cf-mitigated", "challenge")
+            .with_body(challenge_title_page("Checking")),
+        "/waf-captcha" => Response::new(202)
+            .with_header("Content-Type", "text/html")
+            .with_header("x-amzn-waf-action", "captcha")
+            .with_body(Vec::new()),
+        "/moment" => Response::new(403)
+            .with_header("Content-Type", "text/html; charset=utf-8")
+            .with_body(b"<html><head><title>  Just a   moment... </title></head><body>checking</body></html>".to_vec()),
+        "/forbidden" => Response::new(403)
+            .with_header("Content-Type", "text/html; charset=utf-8")
+            .with_body(b"<html><head><title>Access denied</title></head><body>no</body></html>".to_vec()),
+        "/missing" => Response::new(404)
+            .with_header("Content-Type", "text/html")
+            .with_body(b"<html><head><title>Page not found</title></head><body>missing</body></html>".to_vec()),
+        "/long429" => Response::new(429)
+            .with_header("Content-Type", "text/html")
+            .with_header("Retry-After", "120")
+            .with_body(b"<html><head><title>Slow Down</title></head><body>wait</body></html>".to_vec()),
+        "/plain" => Response::new(200)
+            .with_header("Content-Type", "text/plain")
+            .with_body(b"plain text".to_vec()),
+        "/blank" => Response::html(
+            "<!DOCTYPE html><html><head><title>Blank Page</title></head><body></body></html>",
+        ),
+        "/long-title" => Response::new(403)
+            .with_header("Content-Type", "text/html")
+            .with_body(long_page.clone().into_bytes()),
+        _ => Response::new(404).without_content_type(),
+    }
+    });
+    let dir = TestDir::new("failure-diagnostics");
+    let dest = dir.join("dest");
+    let paths = [
+        ("cf-header", "/cf-header"),
+        ("waf-captcha", "/waf-captcha"),
+        ("moment", "/moment"),
+        ("forbidden", "/forbidden"),
+        ("missing", "/missing"),
+        ("plain", "/plain"),
+        ("blank", "/blank"),
+        ("long-title", "/long-title"),
+    ];
+    let mut args: Vec<String> = vec![
+        "--dir".into(),
+        dest.to_str().unwrap().into(),
+        "--json".into(),
+        "--delay".into(),
+        "0".into(),
+        "--retries".into(),
+        "2".into(),
+        "--no-render".into(),
+    ];
+    args.extend(paths.iter().map(|(_, path)| server.url(path)));
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let run = run_cli(&arg_refs, dir.path());
+    assert_eq!(
+        run.code(),
+        1,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    assert_eq!(report["schema_version"], 3, "{report}");
+    let entries = report["entries"].as_array().unwrap();
+    let entry = |label: &str| -> &serde_json::Value {
+        entries
+            .iter()
+            .find(|entry| entry["source_url"] == server.url(&format!("/{label}")))
+            .unwrap_or_else(|| panic!("missing entry {label}: {entries:?}"))
+    };
+
+    // Challenge header: structured signal and content type, specific message.
+    let cf = &entry("cf-header")["error"];
+    assert_eq!(cf["code"], "bot_challenge", "{cf}");
+    assert_eq!(cf["http_status"], 403, "{cf}");
+    assert_eq!(
+        cf["diagnostics"],
+        serde_json::json!({
+            "content_type": "text/html; charset=utf-8",
+            "challenge_signal": {"kind": "header", "name": "cf-mitigated", "value": "challenge"}
+        }),
+        "{cf}"
+    );
+    let message = cf["message"].as_str().unwrap();
+    assert!(message.contains("human browser check"), "{message}");
+    assert!(message.contains("cf-mitigated: challenge"), "{message}");
+
+    let waf = &entry("waf-captcha")["error"];
+    assert_eq!(waf["code"], "bot_challenge", "{waf}");
+    assert_eq!(waf["http_status"], 202, "{waf}");
+    assert_eq!(
+        waf["diagnostics"]["challenge_signal"],
+        serde_json::json!({"kind": "header", "name": "x-amzn-waf-action", "value": "captcha"}),
+        "{waf}"
+    );
+
+    // Challenge title: normalized title plus title signal.
+    let moment = &entry("moment")["error"];
+    assert_eq!(moment["code"], "bot_challenge", "{moment}");
+    assert_eq!(moment["http_status"], 403, "{moment}");
+    assert_eq!(
+        moment["diagnostics"],
+        serde_json::json!({
+            "content_type": "text/html; charset=utf-8",
+            "title": "Just a moment...",
+            "challenge_signal": {"kind": "title"}
+        }),
+        "{moment}"
+    );
+    assert!(
+        moment["message"]
+            .as_str()
+            .unwrap()
+            .contains("Just a moment..."),
+        "{moment}"
+    );
+
+    // Ordinary error responses keep content type and title for the message.
+    for (label, status, title) in [
+        ("forbidden", 403, "Access denied"),
+        ("missing", 404, "Page not found"),
+    ] {
+        let err = &entry(label)["error"];
+        assert_eq!(err["code"], "http_status", "{err}");
+        assert_eq!(err["http_status"], status, "{err}");
+        assert_eq!(err["diagnostics"]["title"], title, "{err}");
+        assert!(err["diagnostics"]["content_type"].is_string(), "{err}");
+        assert!(err["message"].as_str().unwrap().contains(title), "{err}");
+    }
+
+    // Post-fetch failures keep response facts too.
+    let plain = &entry("plain")["error"];
+    assert_eq!(plain["code"], "unsupported_media_type", "{plain}");
+    assert_eq!(
+        plain["diagnostics"],
+        serde_json::json!({"content_type": "text/plain"}),
+        "{plain}"
+    );
+    let blank = &entry("blank")["error"];
+    assert_eq!(blank["code"], "no_usable_content", "{blank}");
+    assert_eq!(
+        blank["diagnostics"],
+        serde_json::json!({"content_type": "text/html; charset=utf-8", "title": "Blank Page"}),
+        "{blank}"
+    );
+    assert!(
+        blank["message"].as_str().unwrap().contains("Blank Page"),
+        "{blank}"
+    );
+
+    // Titles are whitespace collapsed and bounded.
+    let long_err = &entry("long-title")["error"];
+    let title = long_err["diagnostics"]["title"].as_str().unwrap();
+    assert!(title.ends_with("..."), "{long_err}");
+    assert!(title.chars().count() <= 123, "{long_err}");
+
+    // Retry-After over the limit keeps the actual delay. Run separately so the
+    // resulting 60-second host cooldown does not slow the rest of the test.
+    let long_dest = dir.join("dest-long");
+    let long_run = run_cli(
+        &[
+            "--dir",
+            long_dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "2",
+            "--no-render",
+            &server.url("/long429"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        long_run.code(),
+        1,
+        "stdout:\n{}\nstderr:\n{}",
+        long_run.stdout,
+        long_run.stderr
+    );
+    let long_report = long_run.json();
+    let long = &long_report["entries"][0]["error"];
+    assert_eq!(long["code"], "retry_after_too_long", "{long}");
+    assert_eq!(long["http_status"], 429, "{long}");
+    assert_eq!(
+        long["diagnostics"],
+        serde_json::json!({
+            "content_type": "text/html",
+            "title": "Slow Down",
+            "retry_after_seconds": 120
+        }),
+        "{long}"
+    );
+    assert!(
+        long["message"].as_str().unwrap().contains("120 seconds"),
+        "{long}"
+    );
 }
 
 #[test]
