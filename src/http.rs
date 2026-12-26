@@ -1049,12 +1049,23 @@ mod tests {
             spacing >= Duration::from_millis(290),
             "next page started {spacing:?} after the last completion"
         );
-        // An asset request is not spaced; a lower raise keeps the larger delay.
-        scheduler
-            .raise_page_delay(&url, Duration::from_millis(50))
-            .await;
+        // An asset request is not spaced.
         let started = Instant::now();
         drop(scheduler.acquire(&url, RequestKind::Asset).await);
         assert!(started.elapsed() < Duration::from_millis(200));
+
+        // A lower raise keeps the larger delay. The pending start was set before the
+        // raise, so complete one more page request and measure the spacing after it.
+        scheduler
+            .raise_page_delay(&url, Duration::from_millis(50))
+            .await;
+        drop(scheduler.acquire(&url, RequestKind::Page).await);
+        let completed = Instant::now();
+        drop(scheduler.acquire(&url, RequestKind::Page).await);
+        let spacing = completed.elapsed();
+        assert!(
+            spacing >= Duration::from_millis(290),
+            "a lower raise shortened page spacing to {spacing:?}"
+        );
     }
 }
