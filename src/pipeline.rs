@@ -227,7 +227,7 @@ impl Follow {
             }
             depth += 1;
             let next = pages.len();
-            self.select_level(ctx, pages, level, depth).await;
+            self.select_level(ctx, pages, level, depth).await?;
             if pages.len() == next {
                 return Ok(());
             }
@@ -269,14 +269,15 @@ impl Follow {
     }
 
     /// Select the Discovered URLs of the next level from the links of `level`'s staged
-    /// pages, in run order then link order, and append them to `pages`.
+    /// pages, in run order then link order, and append them to `pages`. A robots.txt
+    /// fetch task that fails unexpectedly fails the Run, as a capture task does.
     async fn select_level(
         &mut self,
         ctx: &Arc<RunContext>,
         pages: &mut Vec<RunPage>,
         level: Range<usize>,
         depth: u32,
-    ) {
+    ) -> Result<(), RunFailure> {
         let mut candidates: Vec<(Link, usize)> = Vec::new();
         for idx in level {
             let page = &pages[idx];
@@ -297,15 +298,21 @@ impl Follow {
             );
         }
         // Learn the robots.txt outcome of every origin the walk may ask about at once,
-        // so slow or unreachable origins do not wait on one another. This may fetch
-        // robots.txt from origins the Page Budget never reaches.
+        // so slow or unreachable origins wait on one another only beyond --concurrency.
+        // This may fetch robots.txt from origins the Page Budget never reaches.
         if self.selection.has_budget() {
             let origins = candidates.iter().map(|(link, _)| link).filter(|link| {
                 self.selection.is_open(&link.normalized) && self.scope.contains(&link.url)
             });
             self.robots
                 .prefetch(&ctx.http, &ctx.scheduler, origins.map(|link| &link.url))
-                .await;
+                .await
+                .map_err(|join_err| {
+                    (
+                        RunErrorCode::InternalError,
+                        format!("robots.txt fetch task failed unexpectedly: {join_err}"),
+                    )
+                })?;
         }
         for (link, parent) in candidates {
             if !self.selection.is_open(&link.normalized) || !self.scope.contains(&link.url) {
@@ -333,6 +340,7 @@ impl Follow {
             page.preflight(&ctx.destination);
             pages.push(page);
         }
+        Ok(())
     }
 }
 

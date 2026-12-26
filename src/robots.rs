@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use texting_robots::Robot;
-use tokio::task::JoinSet;
+use tokio::task::{JoinError, JoinSet};
 use url::Url;
 
 use crate::http::{HttpClient, PageFetchError, PageFetchFailure, PageResponse, Scheduler};
@@ -110,14 +110,18 @@ impl RobotsCache {
 
     /// Fetch, concurrently through the shared scheduler, the robots.txt of every
     /// origin among `urls` not already known, so later [`Self::allows`] calls answer
-    /// without waiting on one origin after another. Each origin is fetched once per
-    /// run; a `Crawl-delay` raises the host's page spacing before this returns.
+    /// without waiting on one origin after another, up to the scheduler's global
+    /// concurrency. Each origin is fetched once per run; a `Crawl-delay` raises the
+    /// host's page spacing before this returns.
+    ///
+    /// A fetch task that fails unexpectedly (a panic) returns its error; the remaining
+    /// fetches are aborted when the task set drops, and the caller fails the Run.
     pub(crate) async fn prefetch<'a>(
         &mut self,
         http: &HttpClient,
         scheduler: &Arc<Scheduler>,
         urls: impl IntoIterator<Item = &'a Url>,
-    ) {
+    ) -> Result<(), JoinError> {
         let mut queued: HashSet<String> = HashSet::new();
         let mut join_set: JoinSet<(String, Rules)> = JoinSet::new();
         for url in urls {
@@ -129,15 +133,10 @@ impl RobotsCache {
             join_set.spawn(async move { (key, Self::load(&http, &scheduler, &url).await) });
         }
         while let Some(joined) = join_set.join_next().await {
-            if let Ok((key, rules)) = joined {
-                self.origins.insert(key, rules);
-            }
+            let (key, rules) = joined?;
+            self.origins.insert(key, rules);
         }
-        // A fetch task that did not finish leaves its outcome unknown: the origin is
-        // disallowed rather than fetched a second time.
-        for key in queued {
-            self.origins.entry(key).or_insert(Rules::DisallowAll);
-        }
+        Ok(())
     }
 
     async fn load(http: &HttpClient, scheduler: &Arc<Scheduler>, url: &Url) -> Rules {
