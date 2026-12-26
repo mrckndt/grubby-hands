@@ -1,6 +1,6 @@
 {
   "name": "grubby-hands",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Capture explicit public web pages as clean Markdown bundles for LLMs.",
   "author": {
     "name": "Marco"
