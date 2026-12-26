@@ -236,7 +236,8 @@ impl Follow {
     }
 
     /// Register a finished level's staged pages, discard Discovered URLs whose final
-    /// URL an earlier page already captured, and read each page's links.
+    /// URL an earlier page already captured (their source URL then resolves to that
+    /// page), and read each page's links.
     fn settle_level(&mut self, pages: &mut [RunPage], level: Range<usize>) {
         for idx in level {
             let page = &mut pages[idx];
@@ -249,7 +250,11 @@ impl Follow {
                 continue;
             };
             let final_url = bundle.final_url().to_string();
-            if page.depth > 0 && self.index.get(&final_url).is_some() {
+            if page.depth > 0
+                && let Some(earlier) = self.index.get(&final_url)
+            {
+                // Links to the duplicate's own URL list the page that owns its final URL.
+                self.index.register(earlier, [page.url.normalized.as_str()]);
                 // Dropping the staged bundle removes its staging directory.
                 page.state = PageState::Duplicate;
                 continue;

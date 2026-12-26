@@ -741,6 +741,46 @@ fn duplicates_and_failures_shape_discovered_lists() {
 }
 
 #[test]
+fn links_to_a_redirecting_duplicate_list_the_earlier_page() {
+    let server = site(vec![
+        ("/a", page("Seed A", &anchor("/x", "X"))),
+        ("/b", page("Seed B", &anchor("/y", "Y"))),
+        ("/x", page("X Page", "")),
+        ("/y", Response::redirect(301, "/x")),
+    ]);
+    let dir = TestDir::new("follow-duplicate-alias");
+    let dest = dir.join("out");
+    let (seed_a, seed_b) = (server.url("/a"), server.url("/b"));
+    let run = capture(&dir, &dest, &["--depth", "1", &seed_a, &seed_b]);
+    assert_eq!(run.code(), 0, "{}", run.stderr);
+    let report = run.json();
+    assert_eq!(
+        sources(&report),
+        vec![seed_a.clone(), seed_b.clone(), server.url("/x")],
+        "the duplicate gets no entry"
+    );
+    let x_bundle = entry(&report, &server.url("/x"))["bundle"].clone();
+
+    let (_, metadata, parsed) = read_bundle(&bundle_of(&dest, entry(&report, &seed_b)));
+    let alias = server.url("/y");
+    assert_eq!(
+        parsed.discovered.len(),
+        1,
+        "the alias lists the earlier page: {:?}",
+        parsed.discovered
+    );
+    assert_eq!(
+        parsed.discovered[0]["url"], alias,
+        "named by its first link"
+    );
+    assert_eq!(parsed.discovered[0]["title"], "X Page");
+    let listed = metadata["discovered"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{metadata:#}");
+    assert_eq!(listed[0]["url"], alias.as_str());
+    assert_eq!(listed[0]["bundle"], x_bundle);
+}
+
+#[test]
 fn followed_page_failures_retain_prior_bundles_and_stay_unlisted() {
     let failing = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&failing);
