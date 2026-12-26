@@ -118,30 +118,25 @@ impl RobotsCache {
         scheduler: &Arc<Scheduler>,
         urls: impl IntoIterator<Item = &'a Url>,
     ) {
-        let mut pending: Vec<String> = Vec::new();
         let mut queued: HashSet<String> = HashSet::new();
-        let mut join_set: JoinSet<(usize, Rules)> = JoinSet::new();
+        let mut join_set: JoinSet<(String, Rules)> = JoinSet::new();
         for url in urls {
             let key = origin_key(url);
             if self.origins.contains_key(&key) || !queued.insert(key.clone()) {
                 continue;
             }
             let (http, scheduler, url) = (http.clone(), Arc::clone(scheduler), url.clone());
-            let slot = pending.len();
-            pending.push(key);
-            join_set.spawn(async move { (slot, Self::load(&http, &scheduler, &url).await) });
+            join_set.spawn(async move { (key, Self::load(&http, &scheduler, &url).await) });
         }
-        let mut loaded: Vec<Option<Rules>> = pending.iter().map(|_| None).collect();
         while let Some(joined) = join_set.join_next().await {
-            if let Ok((slot, rules)) = joined {
-                loaded[slot] = Some(rules);
+            if let Ok((key, rules)) = joined {
+                self.origins.insert(key, rules);
             }
         }
-        for (key, rules) in pending.into_iter().zip(loaded) {
-            // A fetch task that did not finish leaves its outcome unknown: the origin is
-            // disallowed rather than fetched a second time.
-            self.origins
-                .insert(key, rules.unwrap_or(Rules::DisallowAll));
+        // A fetch task that did not finish leaves its outcome unknown: the origin is
+        // disallowed rather than fetched a second time.
+        for key in queued {
+            self.origins.entry(key).or_insert(Rules::DisallowAll);
         }
     }
 
