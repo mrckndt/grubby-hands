@@ -9,7 +9,7 @@ use crate::extract::ExtractionMode;
 use crate::naming::INDEX_FILE;
 
 /// Current `metadata.json` schema version.
-pub(crate) const METADATA_SCHEMA_VERSION: u32 = 2;
+pub(crate) const METADATA_SCHEMA_VERSION: u32 = 3;
 
 /// Tool version recorded in metadata and capture reports.
 pub(crate) fn tool_version() -> String {
@@ -103,6 +103,17 @@ pub(crate) struct Artifacts {
     pub raw: String,
 }
 
+/// One Discovered List item: a page this bundle links to that the same run captured.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct DiscoveredPage {
+    /// Normalized link target as it appears in this page.
+    pub url: String,
+    /// The linked page's title, when it has one.
+    pub title: Option<String>,
+    /// Destination-relative bundle directory of the linked page.
+    pub bundle: String,
+}
+
 /// `metadata.json` for a complete or partial bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct BundleMetadata {
@@ -117,6 +128,8 @@ pub(crate) struct BundleMetadata {
     pub extraction: ExtractionInfo,
     pub artifacts: Artifacts,
     pub assets: Vec<AssetMetadata>,
+    /// The Discovered List; empty when the run did not follow links.
+    pub discovered: Vec<DiscoveredPage>,
     pub warnings: Vec<Warning>,
 }
 
@@ -150,6 +163,7 @@ impl BundleMetadata {
                 raw: raw_file.to_string(),
             },
             assets,
+            discovered: Vec::new(),
             warnings,
         }
     }
@@ -193,12 +207,24 @@ mod tests {
                 sha256: "ab".into(),
                 media_type: "image/png".into(),
             }],
+            discovered: vec![
+                DiscoveredPage {
+                    url: "https://example.com/b".into(),
+                    title: Some("B".into()),
+                    bundle: "example.com-b-00000000".into(),
+                },
+                DiscoveredPage {
+                    url: "https://example.com/c".into(),
+                    title: None,
+                    bundle: "example.com-c-00000000".into(),
+                },
+            ],
             warnings: vec![Warning::new(WarningCode::RenderSkipped, "kept")],
         };
         assert_eq!(
             serde_json::to_value(&metadata).unwrap(),
             serde_json::json!({
-                "schema_version": 2,
+                "schema_version": 3,
                 "tool_version": "0.1.0",
                 "status": "partial",
                 "source_url": "https://example.com/a#x",
@@ -221,6 +247,10 @@ mod tests {
                     "sha256": "ab",
                     "media_type": "image/png"
                 }],
+                "discovered": [
+                    {"url": "https://example.com/b", "title": "B", "bundle": "example.com-b-00000000"},
+                    {"url": "https://example.com/c", "title": null, "bundle": "example.com-c-00000000"}
+                ],
                 "warnings": [{"code": "render_skipped", "message": "kept"}]
             })
         );

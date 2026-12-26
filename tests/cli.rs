@@ -92,7 +92,7 @@ fn complete_http_capture_produces_bundle_and_json_report() {
         run.stderr
     );
     let report = run.json();
-    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["schema_version"], 2);
     assert_eq!(report["tool_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(report["destination"], dest.to_str().unwrap());
     assert!(report["error"].is_null());
@@ -125,7 +125,7 @@ fn complete_http_capture_produces_bundle_and_json_report() {
         "raw.html must be byte-exact decompressed HTTP body"
     );
     let (_, metadata, parsed) = read_bundle(&bundle);
-    assert_eq!(metadata["schema_version"], 2);
+    assert_eq!(metadata["schema_version"], 3);
     assert_eq!(metadata["tool_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(metadata["status"], "complete");
     assert_eq!(metadata["source_url"], url);

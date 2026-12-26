@@ -122,6 +122,8 @@ pub struct RequestLog {
     pub path: String,
     pub method: String,
     pub user_agent: Option<String>,
+    /// `Host` header without the port (`127.0.0.1` or `localhost`).
+    pub host: Option<String>,
     pub started: Instant,
     pub finished: Option<Instant>,
 }
@@ -130,7 +132,41 @@ pub struct Server {
     port: u16,
     logs: Arc<Mutex<Vec<RequestLog>>>,
     stop: Arc<AtomicBool>,
-    accept_thread: Option<JoinHandle<()>>,
+    accept_threads: Vec<JoinHandle<()>>,
+}
+
+fn spawn_accept_loop<F>(
+    listener: TcpListener,
+    handler: Arc<F>,
+    logs: Arc<Mutex<Vec<RequestLog>>>,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()>
+where
+    F: Fn(&Request) -> Response + Send + Sync + 'static,
+{
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
+    thread::spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _addr)) => {
+                    // Accepted streams must be blocking; nonblocking is not reliably
+                    // reset across platforms when inherited from the listener.
+                    let _ = stream.set_nonblocking(false);
+                    let handler = Arc::clone(&handler);
+                    let logs = Arc::clone(&logs);
+                    thread::spawn(move || {
+                        serve_connection(stream, handler, logs);
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+    })
 }
 
 impl Server {
@@ -140,40 +176,36 @@ impl Server {
     {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fixture listener");
         let port = listener.local_addr().expect("listener addr").port();
-        listener
-            .set_nonblocking(true)
-            .expect("nonblocking listener");
         let logs = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let handler = Arc::new(handler);
-        let accept_logs = Arc::clone(&logs);
-        let accept_stop = Arc::clone(&stop);
-        let accept_thread = thread::spawn(move || {
-            while !accept_stop.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _addr)) => {
-                        // Accepted streams must be blocking; nonblocking is not reliably
-                        // reset across platforms when inherited from the listener.
-                        let _ = stream.set_nonblocking(false);
-                        let handler = Arc::clone(&handler);
-                        let logs = Arc::clone(&accept_logs);
-                        thread::spawn(move || {
-                            serve_connection(stream, handler, logs);
-                        });
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
+        let mut accept_threads = vec![spawn_accept_loop(
+            listener,
+            Arc::clone(&handler),
+            Arc::clone(&logs),
+            Arc::clone(&stop),
+        )];
+        // Best effort: also answer on the IPv6 loopback at the same port, so a
+        // `localhost` URL reaches this server whichever address resolves first.
+        if let Ok(v6) = TcpListener::bind(("::1", port)) {
+            accept_threads.push(spawn_accept_loop(
+                v6,
+                handler,
+                Arc::clone(&logs),
+                Arc::clone(&stop),
+            ));
+        }
         Self {
             port,
             logs,
             stop,
-            accept_thread: Some(accept_thread),
+            accept_threads,
         }
+    }
+
+    /// `path` on this server through another loopback hostname, such as `localhost`.
+    pub fn url_on(&self, host: &str, path: &str) -> String {
+        format!("http://{host}:{}{path}", self.port)
     }
 
     pub fn port(&self) -> u16 {
@@ -217,7 +249,7 @@ impl Drop for Server {
         self.stop.store(true, Ordering::SeqCst);
         // Wake accept loop promptly.
         let _ = TcpStream::connect(("127.0.0.1", self.port));
-        if let Some(handle) = self.accept_thread.take() {
+        for handle in self.accept_threads.drain(..) {
             let _ = handle.join();
         }
     }
@@ -276,6 +308,11 @@ where
             path: request.path.clone(),
             method: request.method.clone(),
             user_agent,
+            host: request.header("host").map(|host| {
+                host.rsplit_once(':')
+                    .map_or(host, |(name, _)| name)
+                    .to_string()
+            }),
             started,
             finished: None,
         });
@@ -508,7 +545,14 @@ pub fn read_json(path: &Path) -> serde_json::Value {
 pub struct ParsedMarkdown {
     pub frontmatter: HashMap<String, String>,
     pub frontmatter_order: Vec<String>,
+    /// Items of the `discovered` list, each a map of its quoted string fields.
+    pub discovered: Vec<HashMap<String, String>>,
     pub body: String,
+}
+
+fn parse_quoted_scalar(value: &str) -> String {
+    serde_json::from_str(value)
+        .unwrap_or_else(|err| panic!("frontmatter scalar not safely quoted: {value:?}: {err}"))
 }
 
 pub fn parse_index_md(text: &str) -> ParsedMarkdown {
@@ -522,18 +566,44 @@ pub fn parse_index_md(text: &str) -> ParsedMarkdown {
     let body = &rest[end + 5..];
     let mut frontmatter = HashMap::new();
     let mut frontmatter_order = Vec::new();
+    let mut discovered: Vec<HashMap<String, String>> = Vec::new();
+    let mut in_discovered = false;
     for line in front.lines() {
+        if line == "discovered:" {
+            in_discovered = true;
+            frontmatter_order.push("discovered".to_string());
+            continue;
+        }
+        if in_discovered {
+            let (item_line, new_item) = if let Some(rest) = line.strip_prefix("  - ") {
+                (rest, true)
+            } else if let Some(rest) = line.strip_prefix("    ") {
+                (rest, false)
+            } else {
+                panic!("malformed discovered line: {line:?}")
+            };
+            if new_item {
+                discovered.push(HashMap::new());
+            }
+            let (key, value) = item_line
+                .split_once(": ")
+                .unwrap_or_else(|| panic!("malformed discovered field: {line:?}"));
+            discovered
+                .last_mut()
+                .expect("discovered item started")
+                .insert(key.to_string(), parse_quoted_scalar(value));
+            continue;
+        }
         let (key, value) = line
             .split_once(": ")
             .unwrap_or_else(|| panic!("malformed frontmatter line: {line:?}"));
-        let parsed: String = serde_json::from_str(value)
-            .unwrap_or_else(|err| panic!("frontmatter scalar not safely quoted: {value:?}: {err}"));
-        frontmatter.insert(key.to_string(), parsed);
+        frontmatter.insert(key.to_string(), parse_quoted_scalar(value));
         frontmatter_order.push(key.to_string());
     }
     ParsedMarkdown {
         frontmatter,
         frontmatter_order,
+        discovered,
         body: body.to_string(),
     }
 }

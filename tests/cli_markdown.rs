@@ -64,7 +64,7 @@ fn markdown_response_is_captured_as_source_markdown() {
     let entry = &report["entries"][0];
     assert_eq!(entry["status"], "complete", "{entry}");
     assert_eq!(entry["warnings"], 0, "{entry}");
-    assert_eq!(report["schema_version"], 1, "report schema is unchanged");
+    assert_eq!(report["schema_version"], 2);
 
     let bundle = bundle_path(&dest, &report);
     assert_eq!(
@@ -74,7 +74,7 @@ fn markdown_response_is_captured_as_source_markdown() {
     assert!(!bundle.join("raw.html").exists());
 
     let (_, metadata, parsed) = read_bundle(&bundle);
-    assert_eq!(metadata["schema_version"], 2);
+    assert_eq!(metadata["schema_version"], 3);
     assert_eq!(
         metadata["artifacts"],
         serde_json::json!({"markdown": "index.md", "raw": "raw.md"})
@@ -188,7 +188,7 @@ fn server_ignoring_accept_keeps_the_html_path() {
     assert!(bundle.join("raw.html").is_file());
     assert!(!bundle.join("raw.md").exists());
     let (_, metadata, _) = read_bundle(&bundle);
-    assert_eq!(metadata["schema_version"], 2);
+    assert_eq!(metadata["schema_version"], 3);
     assert_eq!(metadata["artifacts"]["raw"], "raw.html");
     assert_eq!(metadata["extraction"]["mode"], "main");
 }
@@ -232,7 +232,7 @@ fn schema_1_bundle_is_owned_and_replaced_on_rerun() {
     assert!(bundle.join("raw.md").is_file());
     assert!(!bundle.join("raw.html").exists());
     let (_, metadata, parsed) = read_bundle(&bundle);
-    assert_eq!(metadata["schema_version"], 2);
+    assert_eq!(metadata["schema_version"], 3);
     assert_eq!(metadata["artifacts"]["raw"], "raw.md");
     assert_eq!(parsed.frontmatter["title"], "Now Markdown");
 }

@@ -6,7 +6,7 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use grubby_hands::{
     BrowserEngine, CaptureConfig, CaptureEntry, CaptureError, CaptureReport, EntryStatus,
-    RenderMode,
+    LinkScope, RenderMode,
 };
 
 mod install_skill;
@@ -24,6 +24,21 @@ impl From<BrowserArg> for BrowserEngine {
             BrowserArg::Chromium => BrowserEngine::Chromium,
             BrowserArg::Firefox => BrowserEngine::Firefox,
             BrowserArg::Webkit => BrowserEngine::WebKit,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ScopeArg {
+    Host,
+    Any,
+}
+
+impl From<ScopeArg> for LinkScope {
+    fn from(value: ScopeArg) -> Self {
+        match value {
+            ScopeArg::Host => LinkScope::Host,
+            ScopeArg::Any => LinkScope::Any,
         }
     }
 }
@@ -103,6 +118,18 @@ struct CaptureArgs {
     /// Override the HTTP user agent
     #[arg(long, value_name = "STRING")]
     user_agent: Option<String>,
+
+    /// Follow links in captured pages up to N links away (0 follows none)
+    #[arg(long, value_name = "N", default_value_t = CaptureConfig::DEFAULT_DEPTH)]
+    depth: u32,
+
+    /// Most followed pages per run [default: 15; requires --depth 1 or more]
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    max_pages: Option<u32>,
+
+    /// Which hosts links may lead to [default: host; requires --depth 1 or more]
+    #[arg(long, value_enum)]
+    scope: Option<ScopeArg>,
 
     /// One or more explicit HTTP(S) URLs
     #[arg(value_name = "URL")]
@@ -191,6 +218,10 @@ fn run_capture(args: CaptureArgs) -> i32 {
         eprintln!("error: at least one URL is required\n\nUsage: grubby-hands [OPTIONS] <URL>...");
         return 2;
     }
+    if args.depth == 0 && (args.max_pages.is_some() || args.scope.is_some()) {
+        eprintln!("error: --max-pages and --scope require --depth 1 or more");
+        return 2;
+    }
     let render_mode = if args.render {
         RenderMode::Always
     } else if args.no_render {
@@ -205,7 +236,13 @@ fn run_capture(args: CaptureArgs) -> i32 {
         .with_delay(args.delay.into())
         .with_concurrency(args.concurrency)
         .with_timeout(args.timeout.into())
-        .with_retries(args.retries);
+        .with_retries(args.retries)
+        .with_depth(args.depth)
+        .with_max_pages(args.max_pages.unwrap_or(CaptureConfig::DEFAULT_MAX_PAGES))
+        .with_scope(
+            args.scope
+                .map_or(CaptureConfig::DEFAULT_SCOPE, LinkScope::from),
+        );
     if let Some(user_agent) = args.user_agent {
         config = config.with_user_agent(user_agent);
     }
@@ -217,11 +254,13 @@ fn run_capture(args: CaptureArgs) -> i32 {
             } else {
                 print_entries(&report);
             }
-            let all_complete = report
+            // Only Seed URLs decide the exit code; followed pages never fail a run.
+            let seeds_complete = report
                 .entries
                 .iter()
+                .filter(|entry| entry.depth == 0)
                 .all(|entry| entry.status == EntryStatus::Complete);
-            if all_complete { 0 } else { 1 }
+            if seeds_complete { 0 } else { 1 }
         }
         Err(CaptureError::Config(err)) => {
             eprintln!("error: {err}");
@@ -264,9 +303,19 @@ fn print_entries(report: &CaptureReport) {
     for entry in &report.entries {
         print_entry(&report.destination, entry);
     }
+    let not_followed = report.links_not_followed;
+    if not_followed.robots > 0 || not_followed.budget > 0 {
+        println!(
+            "links not followed: robots.txt: {}, budget: {}",
+            not_followed.robots, not_followed.budget
+        );
+    }
 }
 
 fn print_entry(destination: &str, entry: &CaptureEntry) {
+    if entry.depth > 0 {
+        print!("[depth {}] ", entry.depth);
+    }
     match entry.status {
         EntryStatus::Complete | EntryStatus::Partial => {
             let bundle = entry

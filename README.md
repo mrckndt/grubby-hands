@@ -43,6 +43,9 @@ grubby-hands --dir captures --render https://example.com/app
 
 # Capture several pages and print a JSON report
 grubby-hands --dir captures --json https://example.com/a https://example.com/b
+
+# Capture an article plus the pages its main content links to (same host, at most 15)
+grubby-hands --dir captures --depth 1 https://example.com/blog/post
 ```
 
 Feed the generated `index.md` files to your model.
@@ -68,10 +71,15 @@ grubby-hands install-skill [--project|--global]
 | `--timeout <DURATION>` | `30s` | Timeout per HTTP request and browser page load |
 | `--retries <N>` | `2` | HTTP retries after the first attempt |
 | `--user-agent <STRING>` | `grubby-hands/<version>` | User agent for HTTP requests |
+| `--depth <N>` | `0` | Follow links in captured pages up to N links away |
+| `--max-pages <N>` | `15` | Most followed pages per run (needs `--depth`) |
+| `--scope <host\|any>` | `host` | Follow links to the seeds' hosts only, or to any host (needs `--depth`) |
 
 Durations accept `500ms`, `1s`, `2m`, and similar forms. `--render` and `--no-render` cannot be combined.
 
-Human output is one summary line per URL on stdout; progress and errors go to stderr. `--json` prints one run report object to stdout. Exit codes: `0` all URLs complete, `1` any URL partial or failed, `2` bad usage or configuration.
+Link following takes links only from the Markdown each page captures, breadth-first, and skips links to files such as PDFs, archives, and images. Followed pages respect robots.txt (including `Crawl-delay`); the URLs you pass are captured regardless. Each bundle's `index.md` frontmatter then has a `discovered` list naming the captured pages it links to, with relative paths to their `index.md`.
+
+Human output is one summary line per URL on stdout; progress and errors go to stderr. `--json` prints one run report object to stdout. Exit codes: `0` all URLs you passed are complete, `1` any of them is partial or failed (followed pages never change the exit code), `2` bad usage or configuration.
 
 ## Output
 

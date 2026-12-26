@@ -346,12 +346,13 @@ fn destination_unusable_and_lock_failed_are_run_level_errors() {
             "entries",
             "error",
             "finished_at",
+            "links_not_followed",
             "schema_version",
             "started_at",
             "tool_version"
         ]
     );
-    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["schema_version"], 2);
     assert_eq!(report["tool_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(report["destination"], file_dest.to_str().unwrap());
     assert!(

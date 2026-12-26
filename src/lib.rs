@@ -9,6 +9,11 @@
 //! report with every URL's outcome; each bundle's `metadata.json` is the persistent
 //! per-URL record. A failed rerun retains the last good bundle.
 //!
+//! Link Following is opt-in: [`CaptureConfig::with_depth`] also captures pages linked
+//! from the captured Markdown, breadth-first within a [`LinkScope`] and a page budget
+//! ([`CaptureConfig::with_max_pages`]), respecting robots.txt for those followed pages.
+//! Every bundle such a run commits lists the captured pages it links to.
+//!
 //! # Library usage
 //!
 //! The destination is always explicit in the library API:
@@ -73,19 +78,21 @@ mod config;
 mod dom;
 mod error;
 mod extract;
+mod follow;
 mod http;
 mod markdown;
 mod naming;
 mod pipeline;
 mod policy;
+mod robots;
 mod util;
 
 use std::future::Future;
 
 use bundle::report::RunStart;
 
-pub use bundle::report::{CaptureEntry, CaptureReport};
-pub use config::{BrowserEngine, CaptureConfig, RenderMode};
+pub use bundle::report::{CaptureEntry, CaptureReport, LinksNotFollowed};
+pub use config::{BrowserEngine, CaptureConfig, LinkScope, RenderMode};
 pub use error::{
     CaptureError, ConfigError, ConfigErrorCode, EntryError, EntryErrorCode, EntryStatus,
     RunErrorCode, RunErrorInfo, Warning, WarningCode,

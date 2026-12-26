@@ -12,12 +12,22 @@ use crate::naming::destination_display;
 use crate::util::now_rfc3339;
 
 /// Current capture report schema version (independent of the metadata schema).
-pub(crate) const REPORT_SCHEMA_VERSION: u32 = 1;
+pub(crate) const REPORT_SCHEMA_VERSION: u32 = 2;
+
+/// Distinct in-scope Discovered URLs a run did not attempt, by reason.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinksNotFollowed {
+    /// Disallowed by robots.txt (including an unreachable robots.txt or an overlong
+    /// `Crawl-delay`).
+    pub robots: u32,
+    /// Left over after the Page Budget was exhausted.
+    pub budget: u32,
+}
 
 /// One URL's outcome in the run report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureEntry {
-    /// URL string supplied by the caller.
+    /// URL string supplied by the caller; for a Discovered URL, the normalized link target.
     pub source_url: String,
     /// Absolute final URL when known.
     pub final_url: Option<String>,
@@ -31,6 +41,10 @@ pub struct CaptureEntry {
     pub warnings: u32,
     /// Structured per-URL error when failed.
     pub error: Option<EntryError>,
+    /// Link Depth: 0 for Seed URLs.
+    pub depth: u32,
+    /// `source_url` of the entry whose page first linked to this one; `None` for seeds.
+    pub discovered_from: Option<String>,
 }
 
 impl CaptureEntry {
@@ -48,6 +62,8 @@ impl CaptureEntry {
             retained: false,
             warnings: 0,
             error: Some(error),
+            depth: 0,
+            discovered_from: None,
         }
     }
 
@@ -67,6 +83,8 @@ impl CaptureEntry {
             retained: true,
             warnings,
             error: Some(error),
+            depth: 0,
+            discovered_from: None,
         }
     }
 
@@ -86,7 +104,16 @@ impl CaptureEntry {
             retained: false,
             warnings,
             error: None,
+            depth: 0,
+            discovered_from: None,
         }
+    }
+
+    /// This entry placed at Link Depth `depth`, first linked from `discovered_from`.
+    pub(crate) fn discovered(mut self, depth: u32, discovered_from: String) -> Self {
+        self.depth = depth;
+        self.discovered_from = Some(discovered_from);
+        self
     }
 
     /// Create a preflight collision entry (no final URL, no bundle).
@@ -105,7 +132,7 @@ impl CaptureEntry {
 /// Completed or partial capture report matching `--json` output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureReport {
-    /// Schema version (1).
+    /// Schema version (2).
     pub schema_version: u32,
     /// Tool version.
     pub tool_version: String,
@@ -117,8 +144,11 @@ pub struct CaptureReport {
     pub finished_at: String,
     /// Null for completed runs; set on run-level failure reports.
     pub error: Option<RunErrorInfo>,
-    /// Per-URL entries in first-occurrence request order.
+    /// Seed entries in first-occurrence request order, then Discovered URL entries in
+    /// breadth-first selection order.
     pub entries: Vec<CaptureEntry>,
+    /// In-scope links Link Following did not attempt; zero when it did not run.
+    pub links_not_followed: LinksNotFollowed,
 }
 
 /// The report shell of a started run: its start time and normalized destination. Every
@@ -139,8 +169,12 @@ impl RunStart {
     }
 
     /// The completed run report, finishing now.
-    pub(crate) fn completed(self, entries: Vec<CaptureEntry>) -> CaptureReport {
-        self.finish(None, entries)
+    pub(crate) fn completed(
+        self,
+        entries: Vec<CaptureEntry>,
+        links_not_followed: LinksNotFollowed,
+    ) -> CaptureReport {
+        self.finish(None, entries, links_not_followed)
     }
 
     /// A run-level failure, finishing now, whose report holds only the per-URL
@@ -159,11 +193,16 @@ impl RunStart {
         CaptureError::Run {
             code,
             message,
-            report: self.finish(Some(error), finalized),
+            report: self.finish(Some(error), finalized, LinksNotFollowed::default()),
         }
     }
 
-    fn finish(self, error: Option<RunErrorInfo>, entries: Vec<CaptureEntry>) -> CaptureReport {
+    fn finish(
+        self,
+        error: Option<RunErrorInfo>,
+        entries: Vec<CaptureEntry>,
+        links_not_followed: LinksNotFollowed,
+    ) -> CaptureReport {
         CaptureReport {
             schema_version: REPORT_SCHEMA_VERSION,
             tool_version: tool_version(),
@@ -172,6 +211,7 @@ impl RunStart {
             finished_at: now_rfc3339(),
             error,
             entries,
+            links_not_followed,
         }
     }
 }

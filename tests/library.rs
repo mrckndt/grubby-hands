@@ -7,7 +7,8 @@ use std::time::Duration;
 use common::*;
 use grubby_hands::{
     BrowserEngine, CaptureConfig, CaptureError, CaptureReport, ConfigErrorCode, EntryError,
-    EntryErrorCode, EntryStatus, RenderMode, RunErrorCode, RunErrorInfo,
+    EntryErrorCode, EntryStatus, LinkScope, LinksNotFollowed, RenderMode, RunErrorCode,
+    RunErrorInfo,
 };
 
 fn quiet_config(dest: &Path) -> CaptureConfig {
@@ -48,7 +49,7 @@ fn assert_run_error_report(
     destination: &str,
     called_at: &str,
 ) {
-    assert_eq!(report.schema_version, 1);
+    assert_eq!(report.schema_version, 2);
     assert_eq!(report.tool_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(report.destination, destination);
     assert!(report.started_at.ends_with('Z') && report.started_at.len() == 20);
@@ -103,7 +104,7 @@ async fn async_capture_writes_bundle_and_returns_report() {
         .await
         .unwrap();
 
-    assert_eq!(report.schema_version, 1);
+    assert_eq!(report.schema_version, 2);
     assert_eq!(report.tool_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(report.destination, dest.to_str().unwrap());
     assert!(report.error.is_none());
@@ -129,7 +130,7 @@ async fn async_capture_writes_bundle_and_returns_report() {
     let raw = fs::read(bundle.join("raw.html")).unwrap();
     assert!(raw.starts_with(b"<!DOCTYPE html>"));
     let (_, metadata, parsed) = read_bundle(&bundle);
-    assert_eq!(metadata["schema_version"], 2);
+    assert_eq!(metadata["schema_version"], 3);
     assert_eq!(metadata["status"], "complete");
     assert_eq!(metadata["source_url"], url);
     assert_eq!(metadata["final_url"], url);
@@ -392,6 +393,10 @@ fn public_defaults_match_new_config_and_cli() {
         CaptureConfig::DEFAULT_USER_AGENT,
         format!("grubby-hands/{}", env!("CARGO_PKG_VERSION"))
     );
+    assert_eq!(CaptureConfig::DEFAULT_DEPTH, 0);
+    assert_eq!(CaptureConfig::DEFAULT_MAX_PAGES, 15);
+    assert_eq!(CaptureConfig::DEFAULT_SCOPE, LinkScope::Host);
+    assert_eq!(LinkScope::default(), LinkScope::Host);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -538,7 +543,7 @@ fn public_error_status_and_report_types_serialize_as_specified() {
 
     // Public report/entry fields are plain data and round-trip.
     let report = CaptureReport {
-        schema_version: 1,
+        schema_version: 2,
         tool_version: "0.1.0".into(),
         destination: ".".into(),
         started_at: "2026-12-24T00:00:00Z".into(),
@@ -552,10 +557,23 @@ fn public_error_status_and_report_types_serialize_as_specified() {
             retained: true,
             warnings: 2,
             error: Some(with_status),
+            depth: 1,
+            discovered_from: Some("https://example.com/start".into()),
         }],
+        links_not_followed: LinksNotFollowed {
+            robots: 3,
+            budget: 4,
+        },
     };
     let json = serde_json::to_value(&report).unwrap();
-    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["schema_version"], 2);
+    assert_eq!(json["entries"][0]["depth"], 1);
+    assert_eq!(
+        json["entries"][0]["discovered_from"],
+        "https://example.com/start"
+    );
+    assert_eq!(json["links_not_followed"]["robots"], 3);
+    assert_eq!(json["links_not_followed"]["budget"], 4);
     assert_eq!(json["destination"], ".");
     assert!(json["error"].is_null());
     assert_eq!(json["entries"][0]["status"], "failed");
@@ -658,4 +676,75 @@ fn quiet_config_http_only(dest: &Path) -> CaptureConfig {
         .with_delay(Duration::ZERO)
         .with_retries(0)
         .with_browser(BrowserEngine::WebKit)
+}
+
+#[tokio::test]
+async fn zero_page_budget_is_a_config_error_before_any_work() {
+    let server = Server::new(|_| Response::html(article_html("Unused", "")));
+    let dir = TestDir::new("lib-zero-budget");
+    let dest = dir.join("out");
+    let config = quiet_config(&dest).with_depth(1).with_max_pages(0);
+    let err = expect_config_error(grubby_hands::capture(&[server.url("/")], &config).await);
+    assert_eq!(err.code, ConfigErrorCode::InvalidInput);
+    assert!(server.paths().is_empty());
+    assert!(!dest.exists(), "no destination side effects");
+}
+
+#[tokio::test]
+async fn link_following_through_the_library_matches_the_cli_contract() {
+    let server = Server::new(|req| match req.path.as_str() {
+        "/" => Response::html(article_html(
+            "Seed",
+            "<p>The seed article links to <a href=\"/a\">the A page</a> and \
+             <a href=\"/b\">the B page</a> for readers who want more.</p>",
+        )),
+        "/a" => Response::html(article_html("A Page", "")),
+        "/b" => Response::html(article_html("B Page", "")),
+        _ => Response::new(404),
+    });
+    let dir = TestDir::new("lib-follow");
+    let dest = dir.join("out");
+    let seed = server.url("/");
+
+    // Budget and scope are inert at depth 0.
+    let inert = quiet_config(&dest)
+        .with_max_pages(1)
+        .with_scope(LinkScope::Any);
+    let report = grubby_hands::capture(std::slice::from_ref(&seed), &inert)
+        .await
+        .unwrap();
+    assert_eq!(report.entries.len(), 1);
+    assert_eq!(server.paths(), vec!["/"]);
+
+    let config = quiet_config(&dest)
+        .with_depth(1)
+        .with_max_pages(1)
+        .with_scope(LinkScope::Host);
+    let report = grubby_hands::capture(std::slice::from_ref(&seed), &config)
+        .await
+        .unwrap();
+    assert_eq!(report.schema_version, 2);
+    assert_eq!(report.entries.len(), 2);
+    assert_eq!(report.entries[0].depth, 0);
+    assert_eq!(report.entries[0].discovered_from, None);
+    let followed = &report.entries[1];
+    assert_eq!(followed.source_url, server.url("/a"));
+    assert_eq!(followed.depth, 1);
+    assert_eq!(followed.discovered_from.as_deref(), Some(seed.as_str()));
+    assert_eq!(followed.status, EntryStatus::Complete);
+    assert_eq!(
+        report.links_not_followed,
+        LinksNotFollowed {
+            robots: 0,
+            budget: 1
+        }
+    );
+    let seed_bundle = dest.join(report.entries[0].bundle.as_deref().unwrap());
+    let metadata = read_json(&seed_bundle.join("metadata.json"));
+    assert_eq!(metadata["discovered"][0]["url"], server.url("/a").as_str());
+    assert_eq!(metadata["discovered"][0]["title"], "A Page");
+    assert_eq!(
+        metadata["discovered"][0]["bundle"],
+        followed.bundle.as_deref().unwrap()
+    );
 }

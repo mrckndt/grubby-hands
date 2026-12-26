@@ -50,6 +50,17 @@ impl std::fmt::Display for BrowserEngine {
     }
 }
 
+/// Which Discovered URLs Link Following may capture (`--scope`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LinkScope {
+    /// Links to a hostname of any Seed URL, before or after redirects, with any scheme
+    /// or port (default).
+    #[default]
+    Host,
+    /// Links to any host.
+    Any,
+}
+
 /// Capture options for one run. The destination is required; other options default to CLI defaults.
 #[derive(Debug, Clone)]
 pub struct CaptureConfig {
@@ -62,6 +73,9 @@ pub struct CaptureConfig {
     pub(crate) timeout: Duration,
     pub(crate) retries: u32,
     pub(crate) user_agent: String,
+    pub(crate) depth: u32,
+    pub(crate) max_pages: u32,
+    pub(crate) scope: LinkScope,
 }
 
 impl CaptureConfig {
@@ -77,6 +91,12 @@ impl CaptureConfig {
     /// Default HTTP user agent, `grubby-hands/<version>` (`--user-agent`).
     pub const DEFAULT_USER_AGENT: &'static str =
         concat!("grubby-hands/", env!("CARGO_PKG_VERSION"));
+    /// Default Link Depth: 0 follows no links (`--depth`).
+    pub const DEFAULT_DEPTH: u32 = 0;
+    /// Default Page Budget for Discovered URLs (`--max-pages`).
+    pub const DEFAULT_MAX_PAGES: u32 = 15;
+    /// Default Link Scope (`--scope`).
+    pub const DEFAULT_SCOPE: LinkScope = LinkScope::Host;
 
     /// Creates a configuration with an explicit destination directory.
     ///
@@ -92,6 +112,9 @@ impl CaptureConfig {
             timeout: Self::DEFAULT_TIMEOUT,
             retries: Self::DEFAULT_RETRIES,
             user_agent: Self::DEFAULT_USER_AGENT.to_string(),
+            depth: Self::DEFAULT_DEPTH,
+            max_pages: Self::DEFAULT_MAX_PAGES,
+            scope: Self::DEFAULT_SCOPE,
         }
     }
 
@@ -142,6 +165,25 @@ impl CaptureConfig {
         self.user_agent = user_agent.into();
         self
     }
+
+    /// Follow links up to `depth` links away from the Seed URLs; 0 follows none.
+    pub fn with_depth(mut self, depth: u32) -> Self {
+        self.depth = depth;
+        self
+    }
+
+    /// Set the Page Budget: the most Discovered URLs one run attempts. Must be at least 1;
+    /// inert at depth 0.
+    pub fn with_max_pages(mut self, max_pages: u32) -> Self {
+        self.max_pages = max_pages;
+        self
+    }
+
+    /// Set the Link Scope; inert at depth 0.
+    pub fn with_scope(mut self, scope: LinkScope) -> Self {
+        self.scope = scope;
+        self
+    }
 }
 
 /// A validated input URL paired with its caller-supplied string and normalized identity.
@@ -173,6 +215,9 @@ pub(crate) fn validate_config(
     }
     if urls.is_empty() {
         return Err(invalid("at least one URL is required"));
+    }
+    if config.max_pages == 0 {
+        return Err(invalid("max pages must be at least 1"));
     }
     if config.concurrency == 0 {
         return Err(invalid("concurrency must be at least 1"));

@@ -170,7 +170,7 @@ fn foreign_collision_at_preflight_fails_without_requests_and_leaves_targets_unto
             }
             "/schema" => {
                 let metadata = format!(
-                    "{{\"schema_version\":3,\"status\":\"complete\",\"source_url\":\"{url}\",\"assets\":[],\"warnings\":[]}}"
+                    "{{\"schema_version\":4,\"status\":\"complete\",\"source_url\":\"{url}\",\"assets\":[],\"warnings\":[]}}"
                 );
                 write_foreign_bundle_with_metadata(&case_dest, &name, &metadata, true);
             }

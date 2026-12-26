@@ -5,7 +5,7 @@ mod assemble;
 pub(crate) mod metadata;
 pub(crate) mod report;
 
-pub(crate) use assemble::{CapturedPage, assemble_bundle};
+pub(crate) use assemble::{CapturedPage, StagedBundle, stage_bundle};
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -245,12 +245,12 @@ struct ArtifactsProbe {
 
 impl OwnershipProbe {
     /// The raw artifact file the bundle must hold: always `raw.html` in schema 1; in
-    /// schema 2 the `raw.html` or `raw.md` named in `artifacts.raw`. `None` for any
+    /// schemas 2 and 3 the `raw.html` or `raw.md` named in `artifacts.raw`. `None` for any
     /// other schema or raw name.
     fn raw_file(&self) -> Option<&'static str> {
         match self.schema_version {
             1 => Some(RAW_HTML_FILE),
-            2 => match self.artifacts.as_ref()?.raw.as_deref()? {
+            2 | 3 => match self.artifacts.as_ref()?.raw.as_deref()? {
                 RAW_HTML_FILE => Some(RAW_HTML_FILE),
                 RAW_MARKDOWN_FILE => Some(RAW_MARKDOWN_FILE),
                 _ => None,
@@ -379,17 +379,14 @@ impl RawArtifact {
     }
 }
 
-/// Write and flush all bundle files into staging. Assets are written only when non-empty.
-fn write_staging_bundle(
+/// Write and flush the raw page and assets into staging. Assets are written only when
+/// non-empty. `index.md` and `metadata.json` follow at commit time.
+fn write_staging_payload(
     staging: &Path,
-    index_md: &str,
     raw: &RawArtifact,
-    metadata_json: &str,
     files: &[AssetFile],
 ) -> Result<(), String> {
-    write_synced_file(&staging.join(INDEX_FILE), index_md.as_bytes())?;
     write_synced_file(&staging.join(raw.file), &raw.bytes)?;
-    write_synced_file(&staging.join(METADATA_FILE), metadata_json.as_bytes())?;
     if !files.is_empty() {
         let assets_dir = staging.join("assets");
         fs::create_dir(&assets_dir)
@@ -409,7 +406,18 @@ fn write_staging_bundle(
         sync_dir(&assets_dir)
             .map_err(|err| format!("failed to sync {}: {err}", assets_dir.display()))?;
     }
-    // Persist the directory entries themselves before staging is renamed into place.
+    Ok(())
+}
+
+/// Write and flush `index.md` and `metadata.json` into staging, then persist the
+/// directory entries themselves before staging is renamed into place.
+fn write_staging_documents(
+    staging: &Path,
+    index_md: &str,
+    metadata_json: &str,
+) -> Result<(), String> {
+    write_synced_file(&staging.join(INDEX_FILE), index_md.as_bytes())?;
+    write_synced_file(&staging.join(METADATA_FILE), metadata_json.as_bytes())?;
     sync_dir(staging).map_err(|err| format!("failed to sync {}: {err}", staging.display()))?;
     Ok(())
 }
@@ -568,19 +576,36 @@ mod tests {
                 raw: "raw.html".into(),
             },
             assets: vec![],
+            discovered: vec![],
             warnings: vec![],
         }
+    }
+
+    /// Stage every bundle file the way a commit does.
+    fn write_staging_bundle(
+        staging: &Path,
+        index_md: &str,
+        raw: &RawArtifact,
+        metadata_json: &str,
+        files: &[AssetFile],
+    ) -> Result<(), String> {
+        write_staging_payload(staging, raw, files)?;
+        write_staging_documents(staging, index_md, metadata_json)
     }
 
     fn write_bundle(dest: &Path, name: &str, normalized: &str, status: EntryStatus) {
         let staging = create_staging(dest, name).unwrap();
         let metadata = sample_metadata(normalized, status);
-        write_staging_bundle(
+        write_staging_payload(
+            &staging,
+            &RawArtifact::html(b"<html>raw</html>".to_vec()),
+            &[],
+        )
+        .unwrap();
+        write_staging_documents(
             &staging,
             "---\nsource_url: \"x\"\n---\n\n# Title\n",
-            &RawArtifact::html(b"<html>raw</html>".to_vec()),
             &serde_json::to_string_pretty(&metadata).unwrap(),
-            &[],
         )
         .unwrap();
         assert_eq!(
@@ -756,7 +781,7 @@ mod tests {
         );
 
         // Unsupported schema is foreign.
-        metadata["schema_version"] = serde_json::json!(3);
+        metadata["schema_version"] = serde_json::json!(4);
         set_raw(&mut metadata, "raw.html");
         assert_eq!(
             inspect_target(dest, &bundle_name, normalized),
@@ -889,7 +914,7 @@ mod tests {
             })
             .collect();
         assert!(leftover_trash.is_empty());
-        assert_eq!(super::metadata::METADATA_SCHEMA_VERSION, 2);
+        assert_eq!(super::metadata::METADATA_SCHEMA_VERSION, 3);
     }
 
     #[test]

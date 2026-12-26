@@ -195,6 +195,27 @@ pub(crate) fn first_atx_heading(markdown: &str) -> Option<String> {
     None
 }
 
+/// Destinations of every link in `markdown`, in document order: inline, reference,
+/// collapsed, shortcut, and autolinks. Image destinations, links in code, raw HTML
+/// anchors, and references without a definition are not links here.
+pub(crate) fn link_destinations(markdown: &str) -> Vec<String> {
+    Parser::new_ext(markdown, GFM)
+        .filter_map(|event| match event {
+            Event::Start(Tag::Link {
+                link_type:
+                    LinkType::Inline
+                    | LinkType::Reference
+                    | LinkType::Collapsed
+                    | LinkType::Shortcut
+                    | LinkType::Autolink,
+                dest_url,
+                ..
+            }) => Some(dest_url.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// What a Markdown destination belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DestinationKind {
@@ -420,6 +441,19 @@ pub(crate) struct Frontmatter<'a> {
     pub final_url: &'a str,
     pub fetched_at: &'a str,
     pub fetch_mode: &'a str,
+    /// The bundle's Discovered List; the `discovered` field is omitted when empty.
+    pub discovered: &'a [DiscoveredLink<'a>],
+}
+
+/// One `discovered` frontmatter item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DiscoveredLink<'a> {
+    /// Linked page title; the field is omitted when `None`.
+    pub title: Option<&'a str>,
+    /// Normalized link target.
+    pub url: &'a str,
+    /// Linked `index.md`, relative to this bundle directory.
+    pub path: String,
 }
 
 /// Characters YAML 1.2 does not allow unescaped (DEL, C1 controls) or treats as line
@@ -462,6 +496,18 @@ pub(crate) fn render_index_markdown(front: &Frontmatter<'_>, body: &str) -> Stri
     push_yaml_field(&mut out, "final_url", front.final_url);
     push_yaml_field(&mut out, "fetched_at", front.fetched_at);
     push_yaml_field(&mut out, "fetch_mode", front.fetch_mode);
+    if !front.discovered.is_empty() {
+        out.push_str("discovered:\n");
+        for link in front.discovered {
+            let mut prefix = "  - ";
+            if let Some(title) = link.title {
+                push_yaml_field(&mut out, &format!("{prefix}title"), title);
+                prefix = "    ";
+            }
+            push_yaml_field(&mut out, &format!("{prefix}url"), link.url);
+            push_yaml_field(&mut out, "    path", &link.path);
+        }
+    }
     out.push_str("---\n\n");
     // Leading spaces may be Markdown (an indented code block), so only blank lines
     // are trimmed from the start.
@@ -639,6 +685,7 @@ mod tests {
                     final_url: "https://example.com/a",
                     fetched_at: "2026-12-24T12:00:00Z",
                     fetch_mode: "http",
+                    discovered: &[],
                 },
                 "# Body\n\nText",
             );
@@ -676,10 +723,62 @@ mod tests {
                 final_url: "https://example.com/",
                 fetched_at: "2026-12-24T12:00:00Z",
                 fetch_mode: "browser",
+                discovered: &[],
             },
             "Body",
         );
         assert!(!no_title.contains("title:"));
         assert!(no_title.contains("fetch_mode: \"browser\""));
+        assert!(!no_title.contains("discovered"));
+    }
+
+    #[test]
+    fn discovered_list_renders_as_quoted_yaml_maps_after_fetch_mode() {
+        let rendered = render_index_markdown(
+            &Frontmatter {
+                title: Some("Seed"),
+                source_url: "https://example.com/",
+                final_url: "https://example.com/",
+                fetched_at: "2026-12-24T12:00:00Z",
+                fetch_mode: "http",
+                discovered: &[
+                    DiscoveredLink {
+                        title: Some("A \"quoted\": title"),
+                        url: "https://example.com/a",
+                        path: "../example.com-a-12345678/index.md".to_string(),
+                    },
+                    DiscoveredLink {
+                        title: None,
+                        url: "https://example.com/b?x=1",
+                        path: "../example.com-b-87654321/index.md".to_string(),
+                    },
+                ],
+            },
+            "Body",
+        );
+        let expected = concat!(
+            "fetch_mode: \"http\"\n",
+            "discovered:\n",
+            "  - title: \"A \\\"quoted\\\": title\"\n",
+            "    url: \"https://example.com/a\"\n",
+            "    path: \"../example.com-a-12345678/index.md\"\n",
+            "  - url: \"https://example.com/b?x=1\"\n",
+            "    path: \"../example.com-b-87654321/index.md\"\n",
+            "---\n\nBody\n",
+        );
+        assert!(rendered.ends_with(expected), "{rendered}");
+    }
+
+    #[test]
+    fn link_destinations_lists_links_in_document_order_without_images_or_raw_html() {
+        let markdown = "[first](/a) ![img](/i.png) [![wrapped](/w.png)](/b)\n\n\
+<https://example.com/auto> and <a href=\"/raw\">raw</a> [ref][r] [missing][nope]\n\n\
+`[code](/code)`\n\n\
+```\n[fenced](/fenced)\n```\n\n\
+[r]: /ref \"Title\"\n";
+        assert_eq!(
+            link_destinations(markdown),
+            vec!["/a", "/b", "https://example.com/auto", "/ref"]
+        );
     }
 }

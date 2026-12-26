@@ -21,12 +21,16 @@ use crate::util::{is_html_media_type, is_markdown_media_type, media_type_essence
 pub(crate) const MAX_HTML_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum image bytes (HTTP or decoded `data:`) accepted for an asset.
 pub(crate) const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum robots.txt bytes; RFC 9309 asks parsers to read at least 500 KiB.
+pub(crate) const MAX_ROBOTS_BYTES: usize = 512 * 1024;
 /// Maximum redirect hops followed per attempt.
 pub(crate) const MAX_REDIRECTS: u32 = 10;
 /// `Accept` for top-level page requests: Markdown preferred, then the HTML media types.
 const PAGE_ACCEPT: &str = "text/markdown, text/html;q=0.9, application/xhtml+xml;q=0.9";
 /// `Accept` for content image requests: the image formats capture saves.
 const IMAGE_ACCEPT: &str = "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8";
+/// `Accept` for robots.txt.
+const ROBOTS_ACCEPT: &str = "text/plain, */*;q=0.1";
 /// `Accept-Language` sent on every request: English preferred, anything accepted.
 const ACCEPT_LANGUAGE_VALUE: &str = "en, *;q=0.5";
 /// Maximum `Retry-After` delay honored when a retry would otherwise happen.
@@ -54,6 +58,9 @@ pub(crate) enum RequestKind {
 struct HostState {
     cooldown_until: Option<Instant>,
     next_page_start: Option<Instant>,
+    /// Page spacing raised above the run's delay for this host (robots.txt
+    /// `Crawl-delay`).
+    page_delay: Option<Duration>,
 }
 
 /// Capacity-one per-host gate guarding that host's cooldown and page spacing.
@@ -81,7 +88,11 @@ impl RequestPermit {
 impl Drop for RequestPermit {
     fn drop(&mut self) {
         if self.kind == RequestKind::Page {
-            self.gate.next_page_start = Some(Instant::now() + self.delay);
+            let delay = self
+                .gate
+                .page_delay
+                .map_or(self.delay, |raised| raised.max(self.delay));
+            self.gate.next_page_start = Some(Instant::now() + delay);
         }
     }
 }
@@ -116,6 +127,14 @@ impl Scheduler {
             Err(poisoned) => poisoned.into_inner(),
         };
         hosts.entry(key.to_string()).or_default().clone()
+    }
+
+    /// Space later page requests to `url`'s host by at least `delay` (never less than
+    /// the run's delay), effective from the next page request's completion.
+    pub(crate) async fn raise_page_delay(&self, url: &Url, delay: Duration) {
+        let host = self.host_gate(&host_key(url));
+        let mut gate = host.lock().await;
+        gate.page_delay = Some(gate.page_delay.map_or(delay, |raised| raised.max(delay)));
     }
 
     /// Acquire the global permit and host gate, waiting for host cooldown and
@@ -431,6 +450,24 @@ impl HttpClient {
             media: |_, essence| PageFormat::of(essence),
         };
         self.fetch(scheduler, source_url, &rule).await
+    }
+
+    /// Fetch a site's robots.txt as a page request: any media type, under the
+    /// robots.txt size bound, with the page redirect and retry policy.
+    pub(crate) async fn fetch_robots(
+        &self,
+        scheduler: &Arc<Scheduler>,
+        robots_url: &Url,
+    ) -> Result<PageResponse, PageFetchFailure> {
+        let rule = FetchRule {
+            kind: RequestKind::Page,
+            accept: ROBOTS_ACCEPT,
+            limit: MAX_ROBOTS_BYTES,
+            media: |_, _| Some(()),
+        };
+        self.fetch(scheduler, robots_url, &rule)
+            .await
+            .map(|(response, ())| response)
     }
 
     /// Fetch a content image under the same redirect, retry, timeout and size policy
