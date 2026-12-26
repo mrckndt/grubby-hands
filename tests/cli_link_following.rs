@@ -652,7 +652,21 @@ fn robots_txt_gates_discovered_urls_only() {
     let dir = TestDir::new("follow-robots");
     let dest = dir.join("out");
     let seed = server.url("/private/seed");
-    let run = capture(&dir, &dest, &["--depth", "1", &seed]);
+    // A non-zero --delay: robots.txt, a scheduler page request, waits for the spacing.
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "300ms",
+            "--no-render",
+            "--depth",
+            "1",
+            &seed,
+        ],
+        dir.path(),
+    );
     assert_eq!(run.code(), 0, "{}", run.stderr);
     assert_eq!(
         server.count("/private/seed"),
@@ -666,10 +680,12 @@ fn robots_txt_gates_discovered_urls_only() {
         "the grubby-hands group wins over *"
     );
     assert_eq!(server.count("/robots.txt"), 1, "fetched once per origin");
-    let robots_log = log_of(&server, "/robots.txt");
+    let robots_started = log_of(&server, "/robots.txt").started;
+    let seed_finished = log_of(&server, "/private/seed").finished.unwrap();
     assert!(
-        robots_log.started >= log_of(&server, "/private/seed").finished.unwrap(),
-        "robots.txt is a scheduler page request after the seed"
+        robots_started.duration_since(seed_finished) >= Duration::from_millis(250),
+        "robots.txt is a scheduler page request spaced by --delay after the seed: {:?}",
+        robots_started.duration_since(seed_finished)
     );
     let report = run.json();
     assert_eq!(sources(&report), vec![seed, server.url("/open")]);
