@@ -849,6 +849,118 @@ fn followed_page_failures_retain_prior_bundles_and_stay_unlisted() {
     );
 }
 
+/// The bundle name `url` gets, learned from a plain capture into a scratch destination.
+fn bundle_name_of(dir: &TestDir, scratch: &str, url: &str) -> String {
+    let run = capture(dir, &dir.join(scratch), &[url]);
+    assert_eq!(run.code(), 0, "{}", run.stderr);
+    run.json()["entries"][0]["bundle"]
+        .as_str()
+        .expect("scratch capture has a bundle")
+        .to_string()
+}
+
+#[test]
+fn discovered_preflight_collisions_use_page_budget() {
+    let server = site(vec![
+        (
+            "/",
+            page(
+                "Seed",
+                &format!(
+                    "{}, {} and {}",
+                    anchor("/p1", "P1"),
+                    anchor("/p2", "P2"),
+                    anchor("/p3", "P3")
+                ),
+            ),
+        ),
+        ("/p1", page("P1", "")),
+        ("/p2", page("P2", "")),
+        ("/p3", page("P3", "")),
+    ]);
+    let dir = TestDir::new("follow-collision-budget");
+    let p1_bundle = bundle_name_of(&dir, "scratch", &server.url("/p1"));
+    server.clear_logs();
+    let dest = dir.join("out");
+    let foreign = dest.join(&p1_bundle);
+    fs::create_dir_all(&foreign).unwrap();
+    fs::write(foreign.join("metadata.json"), "{not json").unwrap();
+    fs::write(foreign.join("index.md"), "user index").unwrap();
+
+    let seed = server.url("/");
+    let run = capture(&dir, &dest, &["--depth", "1", "--max-pages", "2", &seed]);
+    assert_eq!(run.code(), 0, "{}", run.stderr);
+    let report = run.json();
+    assert_eq!(
+        sources(&report),
+        vec![seed.clone(), server.url("/p1"), server.url("/p2")]
+    );
+    let collision = entry(&report, &server.url("/p1"));
+    assert_eq!(collision["status"], "failed");
+    assert_eq!(collision["error"]["code"], "collision");
+    assert_eq!(collision["depth"], 1);
+    assert_eq!(collision["discovered_from"], seed.as_str());
+    assert_eq!(server.count("/p1"), 0, "collision found before any request");
+    assert_eq!(entry(&report, &server.url("/p2"))["status"], "complete");
+    assert_eq!(server.count("/p3"), 0, "{:?}", server.paths());
+    assert_eq!(
+        report["links_not_followed"]["budget"], 1,
+        "the collision used budget"
+    );
+    assert_eq!(
+        fs::read(foreign.join("metadata.json")).unwrap(),
+        b"{not json"
+    );
+    assert_eq!(fs::read(foreign.join("index.md")).unwrap(), b"user index");
+}
+
+#[test]
+fn staging_left_by_an_interrupted_follow_run_is_removed_next_run() {
+    let server = site(vec![
+        ("/", page("Seed", &anchor("/a", "A"))),
+        ("/a", page("A Page", "")),
+    ]);
+    let dir = TestDir::new("follow-staging-orphans");
+    let seed = server.url("/");
+    let seed_bundle = bundle_name_of(&dir, "scratch-seed", &seed);
+    let a_bundle = bundle_name_of(&dir, "scratch-a", &server.url("/a"));
+    let dest = dir.join("out");
+    fs::create_dir_all(&dest).unwrap();
+    let orphans: Vec<_> = [
+        (&seed_bundle, "0123456789abcdef"),
+        (&a_bundle, "fedcba9876543210"),
+    ]
+    .into_iter()
+    .map(|(bundle, nonce)| {
+        let staging = dest.join(format!(".grubby-hands.staging.{bundle}.{nonce}"));
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("index.md"), "staged, never committed").unwrap();
+        staging
+    })
+    .collect();
+
+    let run = capture(&dir, &dest, &["--depth", "1", &seed]);
+    assert_eq!(run.code(), 0, "{}", run.stderr);
+    for staging in &orphans {
+        assert!(!staging.exists(), "{} left behind", staging.display());
+    }
+    let leftovers: Vec<String> = fs::read_dir(&dest)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".grubby-hands.staging."))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    let report = run.json();
+    for url in [&seed, &server.url("/a")] {
+        assert!(
+            bundle_of(&dest, entry(&report, url))
+                .join("index.md")
+                .is_file()
+        );
+    }
+}
+
 #[test]
 fn exit_code_reflects_seeds_only() {
     let server = site(vec![
