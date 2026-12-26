@@ -93,7 +93,7 @@ fn complete_http_capture_produces_bundle_and_json_report() {
     );
     let report = run.json();
     assert_eq!(report["schema_version"], 1);
-    assert_eq!(report["tool_version"], "0.1.0");
+    assert_eq!(report["tool_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(report["destination"], dest.to_str().unwrap());
     assert!(report["error"].is_null());
     let entries = report["entries"].as_array().unwrap();
@@ -126,7 +126,7 @@ fn complete_http_capture_produces_bundle_and_json_report() {
     );
     let (_, metadata, parsed) = read_bundle(&bundle);
     assert_eq!(metadata["schema_version"], 2);
-    assert_eq!(metadata["tool_version"], "0.1.0");
+    assert_eq!(metadata["tool_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(metadata["status"], "complete");
     assert_eq!(metadata["source_url"], url);
     assert_eq!(metadata["final_url"], url);
