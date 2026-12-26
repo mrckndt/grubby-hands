@@ -15,9 +15,9 @@ use crate::util::media_type_essence;
 /// Persistent destination lock file name.
 pub(crate) const LOCK_FILE: &str = ".grubby-hands.lock";
 /// Staging directory prefix.
-pub(crate) const STAGING_PREFIX: &str = ".grubby-hands.staging.";
+const STAGING_PREFIX: &str = ".grubby-hands.staging.";
 /// Trash directory prefix.
-pub(crate) const TRASH_PREFIX: &str = ".grubby-hands.trash.";
+const TRASH_PREFIX: &str = ".grubby-hands.trash.";
 /// Bundle Markdown file name (the model input).
 pub(crate) const INDEX_FILE: &str = "index.md";
 /// Bundle raw HTML file name.
@@ -37,7 +37,7 @@ pub(crate) enum UrlReject {
 }
 
 impl UrlReject {
-    pub(crate) fn describe(self) -> &'static str {
+    fn describe(self) -> &'static str {
         match self {
             Self::NotHttp => "URL must be an absolute http:// or https:// URL with a host",
             Self::Credentials => "URL must not contain embedded credentials",
@@ -301,7 +301,7 @@ pub(crate) fn image_type_for_extension(ext: &str) -> Option<(&'static str, &'sta
 }
 
 /// Sanitize an asset stem: ASCII letters, digits, hyphens; collapse/trim hyphens; cap 48.
-pub(crate) fn sanitize_asset_stem(raw: &str) -> String {
+fn sanitize_asset_stem(raw: &str) -> String {
     sanitize_segment(raw, |ch| ch.is_ascii_alphanumeric(), &['-'], 48, "image")
 }
 

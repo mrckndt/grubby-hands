@@ -14,6 +14,7 @@ use crate::assets::ContentMarkdown;
 use crate::dom;
 use crate::error::{Warning, WarningCode};
 use crate::markdown;
+use crate::naming;
 use crate::policy;
 
 /// Which extraction pipeline produced the cleaned content.
@@ -124,10 +125,6 @@ fn unwrap(node: &NodeRef<'_>) {
         node.insert_siblings_before(&first);
     }
     node.remove_from_parent();
-}
-
-fn is_full_cleanup_target(node: &NodeRef<'_>) -> bool {
-    dom::is_non_content(node) || dom::is_hidden(node)
 }
 
 const BOILERPLATE_MARKERS: &[&str] = &[
@@ -273,16 +270,13 @@ fn is_same_page_fragment(href: &str, base_url: &Url, page_url: &Url) -> bool {
     if trimmed.starts_with('#') {
         return true;
     }
-    let Ok(mut resolved) = base_url.join(trimmed) else {
+    let Ok(resolved) = base_url.join(trimmed) else {
         return false;
     };
     if resolved.fragment().is_none() {
         return false;
     }
-    resolved.set_fragment(None);
-    let mut page = page_url.clone();
-    page.set_fragment(None);
-    resolved == page
+    naming::normalized_url_string(&resolved) == naming::normalized_url_string(page_url)
 }
 
 fn is_same_page_anchor(node: &NodeRef<'_>, urls: &PageUrls<'_>) -> bool {
@@ -445,11 +439,10 @@ fn should_drop_readability_class_token(token: &str) -> bool {
     if token_is_css_utility(&lower) {
         return true;
     }
-    let mut saw_marker = false;
+    // The marker check above guarantees the loop sees at least one marker.
     for marker in READABILITY_NEGATIVE_MARKERS {
         let mut offset = 0;
         while let Some(found) = lower[offset..].find(marker) {
-            saw_marker = true;
             let start = offset + found;
             let before = lower[..start].chars().next_back();
             let after = lower[start + marker.len()..].chars().next();
@@ -466,7 +459,7 @@ fn should_drop_readability_class_token(token: &str) -> bool {
             offset = start + marker.len();
         }
     }
-    saw_marker
+    true
 }
 
 fn sanitize_readability_classes(root: NodeRef<'_>) {
@@ -863,7 +856,7 @@ fn full_body_extraction(
     let Candidate {
         content,
         text_chars,
-    } = content_candidate(body, urls, is_full_cleanup_target);
+    } = content_candidate(body, urls, dom::is_unrendered);
     let usable = policy::has_usable_markdown(&content.markdown);
     let warnings = if mode == ExtractionMode::FallbackFull {
         vec![extraction_fallback_warning()]

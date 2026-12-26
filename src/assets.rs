@@ -164,7 +164,7 @@ fn parse_srcset(input: &str) -> Vec<(String, Descriptor)> {
 }
 
 /// Choose the deterministic candidate from a `srcset` attribute value.
-pub(crate) fn select_srcset_candidate(input: &str) -> Option<String> {
+fn select_srcset_candidate(input: &str) -> Option<String> {
     let candidates = parse_srcset(input);
     if candidates.is_empty() {
         return None;
@@ -188,6 +188,10 @@ pub(crate) fn select_srcset_candidate(input: &str) -> Option<String> {
     best.map(|(idx, _)| candidates[idx].0.clone())
 }
 
+/// Single-URL lazy-loading attributes, read in this order before `srcset`/`src`.
+/// Normalization strips them together with the srcset attributes.
+const LAZY_SRC_ATTRS: [&str; 3] = ["data-src", "data-original", "data-lazy-src"];
+
 fn select_from_element(node: &NodeRef<'_>) -> Option<String> {
     // Lazy attributes first, then ordinary srcset/src.
     if let Some(value) = node.attr("data-srcset")
@@ -195,7 +199,7 @@ fn select_from_element(node: &NodeRef<'_>) -> Option<String> {
     {
         return Some(chosen);
     }
-    for attr in ["data-src", "data-original", "data-lazy-src"] {
+    for attr in LAZY_SRC_ATTRS {
         if let Some(value) = node.attr(attr) {
             let trimmed = value.trim();
             if !trimmed.is_empty() {
@@ -390,13 +394,8 @@ fn normalize_content_images(
         let raw = select_picture_source(&img);
         img.set_attr("src", &placeholders.token(sources.len()));
         sources.push(resolve_reference(&raw, base_url));
-        img.remove_attrs(&[
-            "srcset",
-            "data-srcset",
-            "data-src",
-            "data-original",
-            "data-lazy-src",
-        ]);
+        img.remove_attrs(&["srcset", "data-srcset"]);
+        img.remove_attrs(&LAZY_SRC_ATTRS);
         if let Some(picture) = picture_parent(&img)
             && picture.parent().is_some()
         {
@@ -732,7 +731,7 @@ async fn resolve_source_uri(
 }
 
 /// Assign deterministic `<stem>-<hash>.<ext>` filenames, extending hash suffixes on collision.
-pub(crate) fn assign_asset_filenames(items: &[(String, String, String)]) -> Vec<String> {
+fn assign_asset_filenames(items: &[(String, String, String)]) -> Vec<String> {
     // Each item: (stem, full_sha256_hex, extension).
     let n = items.len();
     let mut lengths = vec![8usize; n];

@@ -96,7 +96,7 @@ fn log_of(server: &Server, path: &str) -> RequestLog {
 }
 
 #[test]
-fn default_run_follows_no_links_and_writes_v1_shaped_outputs() {
+fn default_run_follows_no_links_and_leaves_discovery_fields_empty() {
     let server = site(vec![
         ("/", page("Seed", &anchor("/a", "A page"))),
         ("/a", page("A Page", "")),

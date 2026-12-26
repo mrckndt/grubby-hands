@@ -34,16 +34,6 @@ impl Rules {
     }
 }
 
-/// How a robots.txt body parsed.
-#[derive(Debug, Clone, PartialEq)]
-enum Outcome {
-    DisallowAll,
-    /// Parsed rules, with the matched group's `Crawl-delay` when present.
-    Parsed {
-        crawl_delay: Option<Duration>,
-    },
-}
-
 /// Whether a failed robots.txt fetch allows everything: 4xx other than 429 does; 429,
 /// 5xx after retries, transport failures, and any redirect, bound, or challenge
 /// failure disallow the origin. A 2xx response is parsed instead.
@@ -54,22 +44,21 @@ fn failure_allows_all(failure: &PageFetchFailure) -> bool {
     )
 }
 
-/// Parse a robots.txt body for [`ROBOTS_TOKEN`]. An unparseable body or a
-/// `Crawl-delay` over [`MAX_CRAWL_DELAY`] disallows the origin.
-fn parse(body: &[u8]) -> (Outcome, Option<Robot>) {
-    let Ok(robot) = Robot::new(ROBOTS_TOKEN, body) else {
-        return (Outcome::DisallowAll, None);
-    };
+/// Parse a robots.txt body for [`ROBOTS_TOKEN`] into its rules and the matched
+/// group's `Crawl-delay`, when present. `None` (an unparseable body or a
+/// `Crawl-delay` over [`MAX_CRAWL_DELAY`]) disallows the origin.
+fn parse(body: &[u8]) -> Option<(Robot, Option<Duration>)> {
+    let robot = Robot::new(ROBOTS_TOKEN, body).ok()?;
     let crawl_delay = match robot.delay {
         Some(seconds) if seconds.is_finite() && seconds > 0.0 => {
             match Duration::try_from_secs_f32(seconds) {
                 Ok(delay) if delay <= MAX_CRAWL_DELAY => Some(delay),
-                _ => return (Outcome::DisallowAll, None),
+                _ => return None,
             }
         }
         _ => None,
     };
-    (Outcome::Parsed { crawl_delay }, Some(robot))
+    Some((robot, crawl_delay))
 }
 
 /// `scheme://host:port` of `url`: robots.txt applies per origin.
@@ -148,15 +137,13 @@ impl RobotsCache {
             Err(failure) if failure_allows_all(&failure) => return Rules::AllowAll,
             Err(_) => return Rules::DisallowAll,
         };
-        match parse(&response.body) {
-            (Outcome::Parsed { crawl_delay }, Some(robot)) => {
-                if let Some(delay) = crawl_delay {
-                    scheduler.raise_page_delay(url, delay).await;
-                }
-                Rules::Parsed(Box::new(robot))
-            }
-            _ => Rules::DisallowAll,
+        let Some((robot, crawl_delay)) = parse(&response.body) else {
+            return Rules::DisallowAll;
+        };
+        if let Some(delay) = crawl_delay {
+            scheduler.raise_page_delay(url, delay).await;
         }
+        Rules::Parsed(Box::new(robot))
     }
 }
 
@@ -201,31 +188,20 @@ mod tests {
 
     #[test]
     fn parsing_matches_the_grubby_hands_group_and_caps_crawl_delay() {
-        let (outcome, robot) = parse(
+        let (robot, crawl_delay) = parse(
             b"User-agent: grubby-hands\nDisallow: /private\nCrawl-delay: 2.5\n\nUser-agent: *\nDisallow: /\n",
-        );
-        assert_eq!(
-            outcome,
-            Outcome::Parsed {
-                crawl_delay: Some(Duration::from_millis(2500))
-            }
-        );
-        let robot = robot.expect("parsed rules");
+        )
+        .expect("parsed rules");
+        assert_eq!(crawl_delay, Some(Duration::from_millis(2500)));
         assert!(!robot.allowed("https://e.x/private/a"));
         assert!(robot.allowed("https://e.x/public"));
 
-        let (outcome, _) = parse(b"User-agent: *\nDisallow: /tmp\n");
-        assert_eq!(outcome, Outcome::Parsed { crawl_delay: None });
-
-        let (outcome, robot) = parse(b"User-agent: *\nCrawl-delay: 31\n");
-        assert_eq!(outcome, Outcome::DisallowAll);
-        assert!(robot.is_none());
-        let (outcome, _) = parse(b"User-agent: *\nCrawl-delay: 30\n");
+        let delay = |body: &[u8]| parse(body).map(|(_, crawl_delay)| crawl_delay);
+        assert_eq!(delay(b"User-agent: *\nDisallow: /tmp\n"), Some(None));
+        assert_eq!(delay(b"User-agent: *\nCrawl-delay: 31\n"), None);
         assert_eq!(
-            outcome,
-            Outcome::Parsed {
-                crawl_delay: Some(Duration::from_secs(30))
-            }
+            delay(b"User-agent: *\nCrawl-delay: 30\n"),
+            Some(Some(Duration::from_secs(30)))
         );
     }
 

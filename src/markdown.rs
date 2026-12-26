@@ -463,7 +463,7 @@ fn needs_yaml_escape(ch: char) -> bool {
 }
 
 /// Quote a scalar as a YAML double-quoted string (JSON-compatible escaping).
-pub(crate) fn yaml_quoted(value: &str) -> String {
+fn yaml_quoted(value: &str) -> String {
     let json = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string());
     if !json.chars().any(needs_yaml_escape) {
         return json;

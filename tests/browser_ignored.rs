@@ -1022,23 +1022,12 @@ fn install_browser_cli_succeeds_and_smoke_tests() {
 fn missing_engine_outcome_uses_empty_browser_cache() {
     let server = Server::new(|_| Response::html(article_html("Static Page", "")));
     let dir = TestDir::new("real-browser-missing");
-    let cache = dir.join("empty-browsers");
-    fs::create_dir_all(&cache).unwrap();
     let dest = dir.join("dest");
-    let run = run_cli_env(
-        &[
-            "--dir",
-            dest.to_str().unwrap(),
-            "--json",
-            "--render",
-            "--delay",
-            "0",
-            "--retries",
-            "0",
-            &server.url("/page"),
-        ],
-        dir.path(),
-        &[("PLAYWRIGHT_BROWSERS_PATH", cache.to_str().unwrap())],
+    let run = run_json(
+        &dir,
+        &dest,
+        &["--render", "--retries", "0", &server.url("/page")],
+        true,
     );
     assert_eq!(
         run.code(),

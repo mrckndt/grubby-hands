@@ -6,14 +6,17 @@ use std::fs::{self, Metadata};
 use std::path::{Component, Path, PathBuf};
 
 const SKILL_NAME: &str = "grubby-hands";
-const SKILL_FILES: &[(&str, &str)] = &[
+/// Skill files as `(relative path, content, executable)`.
+const SKILL_FILES: &[(&str, &str, bool)] = &[
     (
         "SKILL.md",
         include_str!("../../skills/grubby-hands/SKILL.md"),
+        false,
     ),
     (
         "scripts/install.sh",
         include_str!("../../skills/grubby-hands/scripts/install.sh"),
+        true,
     ),
 ];
 const CLAUDE_SKILL_LINK_TARGET: &str = "../../.agents/skills/grubby-hands";
@@ -63,9 +66,9 @@ fn install_skill(root: &Path, global: bool) -> Result<String, String> {
         check_claude_entry(root, &claude_skills, &claude_entry)?;
     }
 
-    for (relative, content) in SKILL_FILES {
+    for (relative, content, executable) in SKILL_FILES {
         let destination = agents_skill.join(relative);
-        write_skill_file(&destination, content, *relative == "scripts/install.sh")?;
+        write_skill_file(&destination, content, *executable)?;
     }
 
     if !skip_claude_link {
@@ -120,7 +123,7 @@ fn check_parent_directories(root: &Path, agents_skills: &Path) -> Result<(), Str
 /// must be real directories and existing files regular files, never symlinks.
 fn check_agents_files(agents_skill: &Path) -> Result<(), String> {
     check_real_directory(agents_skill)?;
-    for (relative, _) in SKILL_FILES {
+    for (relative, _, _) in SKILL_FILES {
         let mut current = agents_skill.to_path_buf();
         let mut components = Path::new(relative).components().peekable();
         while let Some(component) = components.next() {

@@ -342,14 +342,11 @@ async fn capture_in_context(
 
     // After load: wait for network idle and DOM stability up to the fixed settle bound.
     let deadline = Instant::now() + SETTLE_BOUND;
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if !remaining.is_zero() {
-        let _ = tokio::time::timeout(
-            remaining,
-            page.wait_for_load_state(Some(WaitUntil::NetworkIdle)),
-        )
-        .await;
-    }
+    let _ = tokio::time::timeout(
+        SETTLE_BOUND,
+        page.wait_for_load_state(Some(WaitUntil::NetworkIdle)),
+    )
+    .await;
     let mut dom = operation("serialize rendered DOM", page.content()).await?;
     loop {
         let now = Instant::now();

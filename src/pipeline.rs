@@ -1,5 +1,6 @@
-//! Run orchestration: per-URL render-mode dispatch, extraction, images, and the
-//! transient run report. Bundle files are assembled by [`crate::bundle`].
+//! Run orchestration: per-URL render-mode dispatch, extraction, images, level-by-level
+//! Link Following with its deferred bundle commit, and the transient run report.
+//! Bundle files are assembled by [`crate::bundle`].
 
 use std::ops::{ControlFlow, Range};
 use std::path::{Path, PathBuf};
@@ -293,7 +294,7 @@ impl Follow {
             candidates.extend(
                 links
                     .iter()
-                    .filter(|link| is_followable(&link.url))
+                    .filter(|link| is_followable(&link.url) && self.scope.contains(&link.url))
                     .map(|link| (link.clone(), idx)),
             );
         }
@@ -301,9 +302,10 @@ impl Follow {
         // so slow or unreachable origins wait on one another only beyond --concurrency.
         // This may fetch robots.txt from origins the Page Budget never reaches.
         if self.selection.has_budget() {
-            let origins = candidates.iter().map(|(link, _)| link).filter(|link| {
-                self.selection.is_open(&link.normalized) && self.scope.contains(&link.url)
-            });
+            let origins = candidates
+                .iter()
+                .map(|(link, _)| link)
+                .filter(|link| self.selection.is_open(&link.normalized));
             self.robots
                 .prefetch(&ctx.http, &ctx.scheduler, origins.map(|link| &link.url))
                 .await
@@ -315,7 +317,7 @@ impl Follow {
                 })?;
         }
         for (link, parent) in candidates {
-            if !self.selection.is_open(&link.normalized) || !self.scope.contains(&link.url) {
+            if !self.selection.is_open(&link.normalized) {
                 continue;
             }
             if !self.selection.has_budget() {
@@ -645,13 +647,7 @@ impl Job {
             EntryErrorCode::NoUsableContent,
             "extraction produced no usable Markdown content",
         );
-        match self.extract(decoded, &page.final_url, unusable) {
-            Ok(extracted) => {
-                self.http_bundle(page, RawArtifact::html, extracted, Vec::new())
-                    .await
-            }
-            Err(entry) => entry,
-        }
+        self.http_html(page, decoded, unusable, Vec::new()).await
     }
 
     /// Keep a JS-shell page's HTTP HTML when it still yields usable Markdown, recording
@@ -663,9 +659,20 @@ impl Job {
         error: EntryError,
         warning: Warning,
     ) -> JobOutcome {
-        match self.extract(decoded, &page.final_url, error) {
+        self.http_html(page, decoded, error, vec![warning]).await
+    }
+
+    /// Extract and bundle decoded HTTP HTML with `warnings`, or fail with `unusable`.
+    async fn http_html(
+        &self,
+        page: PageResponse,
+        decoded: &str,
+        unusable: EntryError,
+        warnings: Vec<Warning>,
+    ) -> JobOutcome {
+        match self.extract(decoded, &page.final_url, unusable) {
             Ok(extracted) => {
-                self.http_bundle(page, RawArtifact::html, extracted, vec![warning])
+                self.http_bundle(page, RawArtifact::html, extracted, warnings)
                     .await
             }
             Err(entry) => entry,

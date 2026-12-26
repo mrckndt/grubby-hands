@@ -1,5 +1,5 @@
-//! Capture policy: JS-shell detection, the usable-Markdown predicate, and browser
-//! output validation.
+//! Capture policy: JS-shell detection, bot-challenge signals, the usable-Markdown
+//! predicate, and browser output validation.
 
 use dom_query::NodeRef;
 use pulldown_cmark::{BrokenLink, CowStr, Event, Parser, Tag, TagEnd};
@@ -24,9 +24,10 @@ const NOSCRIPT_MIN_CHARS: usize = 20;
 /// Inline script bytes that indicate script-heavy markup together with low readable text.
 const SCRIPT_HEAVY_BYTES: usize = 200;
 
-/// Maximum serialized rendered DOM bytes accepted from a browser capture.
+/// Maximum serialized rendered DOM bytes accepted from a browser capture: the same
+/// HTML size bound as plain HTTP.
 #[cfg(feature = "browser")]
-pub(crate) const MAX_DOM_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_DOM_BYTES: usize = crate::http::MAX_HTML_BYTES;
 
 /// A browser capture that passed the same final-response policy as plain HTTP.
 #[cfg(feature = "browser")]
@@ -96,7 +97,7 @@ fn readable_text_outside_ignored(root: NodeRef<'_>) -> String {
     while let Some(node) = stack.pop() {
         if node.is_text() {
             out.push_str(&node.text());
-        } else if node.is_element() && !dom::is_non_content(&node) && !dom::is_hidden(&node) {
+        } else if node.is_element() && !dom::is_unrendered(&node) {
             stack.extend(children_rev(&node));
         }
     }
@@ -141,7 +142,7 @@ fn subtree_is_empty_mount(mount: NodeRef<'_>) -> bool {
                 return false;
             }
         } else if node.is_element() {
-            if dom::is_non_content(&node) || dom::is_hidden(&node) {
+            if dom::is_unrendered(&node) {
                 continue;
             }
             if node.id != mount.id && MOUNT_CONTENT_TAGS.iter().any(|tag| node.has_name(tag)) {
@@ -183,11 +184,10 @@ fn visible_element_count(body: NodeRef<'_>) -> usize {
     let mut stack: Vec<NodeRef<'_>> = children_rev(&body).collect();
     while let Some(node) = stack.pop() {
         if node.is_element() {
-            if dom::is_non_content(&node)
+            if dom::is_unrendered(&node)
                 || ["html", "head", "body"]
                     .iter()
                     .any(|tag| node.has_name(tag))
-                || dom::is_hidden(&node)
             {
                 continue;
             }

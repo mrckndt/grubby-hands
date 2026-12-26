@@ -45,7 +45,7 @@ fn strip_css_priority(value: &str) -> &str {
 }
 
 /// Whether an inline `style` attribute declares `display: none` or `visibility: hidden`.
-pub(crate) fn style_declares_hidden(style: &str) -> bool {
+fn style_declares_hidden(style: &str) -> bool {
     for declaration in style.split(';') {
         let Some((prop, value)) = declaration.split_once(':') else {
             continue;
@@ -61,6 +61,11 @@ pub(crate) fn style_declares_hidden(style: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether an element never renders: non-content or hidden.
+pub(crate) fn is_unrendered(node: &NodeRef<'_>) -> bool {
+    is_non_content(node) || is_hidden(node)
 }
 
 /// Whether an element is hidden by the `hidden` attribute or inline CSS.

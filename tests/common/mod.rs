@@ -35,7 +35,6 @@ pub struct Response {
     pub delay: Duration,
     pub chunk_size: Option<usize>,
     pub chunk_delay: Duration,
-    pub omit_content_length: bool,
     pub drop_connection: bool,
 }
 
@@ -49,7 +48,6 @@ impl Response {
             delay: Duration::ZERO,
             chunk_size: None,
             chunk_delay: Duration::ZERO,
-            omit_content_length: false,
             drop_connection: false,
         }
     }
@@ -90,11 +88,6 @@ impl Response {
     pub fn chunked(mut self, chunk_size: usize, chunk_delay: Duration) -> Self {
         self.chunk_size = Some(chunk_size);
         self.chunk_delay = chunk_delay;
-        self
-    }
-
-    pub fn without_content_length(mut self) -> Self {
-        self.omit_content_length = true;
         self
     }
 
@@ -232,13 +225,6 @@ impl Server {
         self.paths().iter().filter(|p| p.as_str() == path).count()
     }
 
-    pub fn count_prefix(&self, prefix: &str) -> usize {
-        self.paths()
-            .iter()
-            .filter(|p| p.starts_with(prefix))
-            .count()
-    }
-
     pub fn clear_logs(&self) {
         self.logs.lock().unwrap().clear();
     }
@@ -343,7 +329,7 @@ where
     }
     if response.chunk_size.is_some() {
         out.push_str("Transfer-Encoding: chunked\r\n");
-    } else if !has_content_length && !response.omit_content_length {
+    } else if !has_content_length {
         out.push_str(&format!("Content-Length: {}\r\n", response.body.len()));
     }
     out.push_str("Connection: close\r\n\r\n");

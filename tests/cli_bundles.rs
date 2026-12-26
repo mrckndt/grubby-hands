@@ -877,10 +877,6 @@ fn install_browser_usage_and_install_stage_failure_exit_codes() {
 #[test]
 fn missing_browser_engine_is_auto_fallback_and_forced_render_failure() {
     let dir = TestDir::new("missing-browser");
-    let cache = dir.join("empty-browsers");
-    fs::create_dir_all(&cache).unwrap();
-    let cache_str = cache.to_str().unwrap();
-
     let usable = shell_usable_html();
     let unusable = shell_unusable_html();
     let plain = article_html("Bundle Page", "");
@@ -893,23 +889,13 @@ fn missing_browser_engine_is_auto_fallback_and_forced_render_failure() {
             .with_body(b"".to_vec()),
         _ => Response::new(404).without_content_type(),
     });
-    let envs = [("PLAYWRIGHT_BROWSERS_PATH", cache_str)];
-
     // Auto shell with usable HTTP HTML: browser missing -> partial HTTP bundle with fallback warning.
     let dest = dir.join("auto-usable");
-    let run = run_cli_env(
-        &[
-            "--dir",
-            dest.to_str().unwrap(),
-            "--json",
-            "--delay",
-            "0",
-            "--retries",
-            "0",
-            &server.url("/shell-usable"),
-        ],
-        dir.path(),
-        &envs,
+    let run = run_json(
+        &dir,
+        &dest,
+        &["--retries", "0", &server.url("/shell-usable")],
+        true,
     );
     assert_eq!(
         run.code(),
@@ -940,19 +926,11 @@ fn missing_browser_engine_is_auto_fallback_and_forced_render_failure() {
 
     // Auto shell with unusable HTTP HTML: fail with browser_missing and install guidance.
     let dest = dir.join("auto-unusable");
-    let run = run_cli_env(
-        &[
-            "--dir",
-            dest.to_str().unwrap(),
-            "--json",
-            "--delay",
-            "0",
-            "--retries",
-            "0",
-            &server.url("/shell-unusable"),
-        ],
-        dir.path(),
-        &envs,
+    let run = run_json(
+        &dir,
+        &dest,
+        &["--retries", "0", &server.url("/shell-unusable")],
+        true,
     );
     assert_eq!(run.code(), 1);
     let report = run.json();
@@ -998,20 +976,11 @@ fn missing_browser_engine_is_auto_fallback_and_forced_render_failure() {
         .to_string();
     let snapshot = snapshot_tree(&dest.join(&prior_bundle));
     let requests_before = server.paths().len();
-    let run = run_cli_env(
-        &[
-            "--dir",
-            dest.to_str().unwrap(),
-            "--json",
-            "--render",
-            "--delay",
-            "0",
-            "--retries",
-            "0",
-            &server.url("/plain"),
-        ],
-        dir.path(),
-        &envs,
+    let run = run_json(
+        &dir,
+        &dest,
+        &["--render", "--retries", "0", &server.url("/plain")],
+        true,
     );
     assert_eq!(
         run.code(),
@@ -1043,22 +1012,18 @@ fn missing_browser_engine_is_auto_fallback_and_forced_render_failure() {
 
     // Forced render with missing Firefox engine names the selected engine.
     let dest = dir.join("forced-fresh");
-    let run = run_cli_env(
+    let run = run_json(
+        &dir,
+        &dest,
         &[
-            "--dir",
-            dest.to_str().unwrap(),
-            "--json",
             "--render",
             "--browser",
             "firefox",
-            "--delay",
-            "0",
             "--retries",
             "0",
             &server.url("/plain"),
         ],
-        dir.path(),
-        &envs,
+        true,
     );
     assert_eq!(run.code(), 1);
     let report = run.json();

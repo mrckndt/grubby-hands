@@ -37,12 +37,10 @@ pub(crate) struct StagedBundle {
     staging: Option<PathBuf>,
     destination: PathBuf,
     bundle_name: String,
-    source_original: String,
     normalized_source: String,
     metadata: BundleMetadata,
     /// Final Markdown body of `index.md`.
     body: String,
-    warning_count: u32,
 }
 
 impl StagedBundle {
@@ -93,7 +91,7 @@ impl StagedBundle {
         let index_md = render_index_markdown(
             &Frontmatter {
                 title: self.metadata.extraction.title.as_deref(),
-                source_url: &self.source_original,
+                source_url: &self.metadata.source_url,
                 final_url: &self.metadata.final_url,
                 fetched_at: &self.metadata.fetched_at,
                 fetch_mode: self.metadata.fetch.mode.as_str(),
@@ -119,14 +117,14 @@ impl StagedBundle {
             &self.normalized_source,
         ) {
             ReplaceOutcome::Committed => Ok(CaptureEntry::bundled(
-                self.source_original.clone(),
+                self.metadata.source_url.clone(),
                 final_url,
                 self.metadata.status,
                 self.bundle_name.clone(),
-                self.warning_count,
+                self.metadata.warnings.len() as u32,
             )),
             ReplaceOutcome::Collision => Ok(CaptureEntry::failed(
-                self.source_original.clone(),
+                self.metadata.source_url.clone(),
                 Some(final_url),
                 EntryError::new(
                     EntryErrorCode::Collision,
@@ -175,7 +173,6 @@ pub(crate) fn stage_bundle(
     } else {
         EntryStatus::Complete
     };
-    let warning_count = warnings.len() as u32;
     let extraction = ExtractionInfo {
         mode: extracted.mode,
         title: extracted.metadata.title,
@@ -205,10 +202,8 @@ pub(crate) fn stage_bundle(
         staging: Some(staging),
         destination: destination.to_path_buf(),
         bundle_name: bundle_name.to_string(),
-        source_original: source.original.clone(),
         normalized_source: source.normalized.clone(),
         metadata,
         body: images.markdown,
-        warning_count,
     })
 }
