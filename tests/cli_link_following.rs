@@ -683,6 +683,39 @@ fn crawl_delay_spaces_followed_pages_and_overlong_delays_disallow() {
 }
 
 #[test]
+fn crawl_delay_spaces_the_first_followed_page_from_robots_txt() {
+    let server = site(vec![
+        ("/robots.txt", robots("User-agent: *\nCrawl-delay: 2\n")),
+        ("/", page("Seed", &anchor("/c1", "C1"))),
+        ("/c1", page("C1", "")),
+    ]);
+    let dir = TestDir::new("follow-crawl-delay-first");
+    let dest = dir.join("out");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "100ms",
+            "--no-render",
+            "--depth",
+            "1",
+            &server.url("/"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(run.code(), 0, "{}", run.stderr);
+    let robots_done = log_of(&server, "/robots.txt").finished.unwrap();
+    let followed = log_of(&server, "/c1").started;
+    assert!(
+        followed.duration_since(robots_done) >= Duration::from_millis(1950),
+        "first followed page started {:?} after robots.txt",
+        followed.duration_since(robots_done)
+    );
+}
+
+#[test]
 fn duplicates_and_failures_shape_discovered_lists() {
     let server = site(vec![
         (

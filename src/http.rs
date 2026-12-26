@@ -63,6 +63,13 @@ struct HostState {
     page_delay: Option<Duration>,
 }
 
+impl HostState {
+    /// Completion-to-start page spacing for this host given the run's `delay`.
+    fn page_spacing(&self, delay: Duration) -> Duration {
+        self.page_delay.map_or(delay, |raised| raised.max(delay))
+    }
+}
+
 /// Capacity-one per-host gate guarding that host's cooldown and page spacing.
 type HostGate = Arc<tokio::sync::Mutex<HostState>>;
 
@@ -88,11 +95,8 @@ impl RequestPermit {
 impl Drop for RequestPermit {
     fn drop(&mut self) {
         if self.kind == RequestKind::Page {
-            let delay = self
-                .gate
-                .page_delay
-                .map_or(self.delay, |raised| raised.max(self.delay));
-            self.gate.next_page_start = Some(Instant::now() + delay);
+            let spacing = self.gate.page_spacing(self.delay);
+            self.gate.next_page_start = Some(Instant::now() + spacing);
         }
     }
 }
@@ -129,12 +133,19 @@ impl Scheduler {
         hosts.entry(key.to_string()).or_default().clone()
     }
 
-    /// Space later page requests to `url`'s host by at least `delay` (never less than
-    /// the run's delay), effective from the next page request's completion.
+    /// Space every later page request to `url`'s host by at least `delay` (never less
+    /// than the run's delay) after the previous page request's completion, including
+    /// the pending start already set by the last completed page request.
     pub(crate) async fn raise_page_delay(&self, url: &Url, delay: Duration) {
         let host = self.host_gate(&host_key(url));
         let mut gate = host.lock().await;
+        let before = gate.page_spacing(self.delay);
         gate.page_delay = Some(gate.page_delay.map_or(delay, |raised| raised.max(delay)));
+        // The pending start is the last completion plus `before`; spacing only grows.
+        let extra = gate.page_spacing(self.delay).saturating_sub(before);
+        if let Some(start) = gate.next_page_start {
+            gate.next_page_start = Some(start + extra);
+        }
     }
 
     /// Acquire the global permit and host gate, waiting for host cooldown and
@@ -1021,5 +1032,29 @@ mod tests {
         let c = Url::parse("http://example.com:8080/z").unwrap();
         assert_eq!(host_key(&a), host_key(&b));
         assert_ne!(host_key(&a), host_key(&c));
+    }
+
+    #[tokio::test]
+    async fn raised_page_delay_spaces_the_next_page_from_the_last_completion() {
+        let scheduler = Arc::new(Scheduler::new(1, Duration::from_millis(10)));
+        let url = Url::parse("http://example.com/robots.txt").unwrap();
+        drop(scheduler.acquire(&url, RequestKind::Page).await);
+        let completed = Instant::now();
+        scheduler
+            .raise_page_delay(&url, Duration::from_millis(300))
+            .await;
+        drop(scheduler.acquire(&url, RequestKind::Page).await);
+        let spacing = completed.elapsed();
+        assert!(
+            spacing >= Duration::from_millis(290),
+            "next page started {spacing:?} after the last completion"
+        );
+        // An asset request is not spaced; a lower raise keeps the larger delay.
+        scheduler
+            .raise_page_delay(&url, Duration::from_millis(50))
+            .await;
+        let started = Instant::now();
+        drop(scheduler.acquire(&url, RequestKind::Asset).await);
+        assert!(started.elapsed() < Duration::from_millis(200));
     }
 }
