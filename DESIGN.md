@@ -311,7 +311,8 @@ Opt-in with `--depth N` (N ≥ 1). The externally observable contract is `docs/s
 
 **robots.txt**
 
-- Discovered URLs only. A per-run cache keyed by origin (scheme, host, port) fetches `/robots.txt` lazily, once, before the origin's first Discovered URL is selected. The fetch is a scheduler page request with v1 redirects, retries, `Retry-After`, timeout, and a streamed size bound.
+- Discovered URLs only. A per-run cache keyed by origin (scheme, host, port) fetches `/robots.txt` once, before the origin's first Discovered URL is selected. The fetch is a scheduler page request with v1 redirects, retries, `Retry-After`, timeout, and a streamed size bound.
+- Per-level prefetch: when Page Budget remains at the start of a level's selection, the cache fetches robots.txt for every not-yet-read origin among the level's unseen in-scope candidates concurrently under the shared scheduler (global permits and per-host gates unchanged), then the ordered walk checks candidates against the known outcomes. Selection and `links_not_followed` are the same as with one-at-a-time checks, and one unreachable origin's timeout and retries no longer add up across origins. Accepted trade-off: robots.txt may be fetched from origins the Page Budget never reaches.
 - Parsed with `texting_robots` for the `grubby-hands` product token. 2xx parses rules; 4xx other than 429 allows all; 429, 5xx after retries, transport failure, or any bound/redirect failure disallows the origin for the Run.
 - `Crawl-delay` up to 30 seconds raises the page spacing of every later page request to that host in the Run to `max(--delay, Crawl-delay)`; a larger value, or an unparseable robots.txt, disallows the origin for the Run.
 - Disallowed URLs consume no budget, get no entry, and are counted as `robots`. Redirect hops of an allowed Discovered URL are not rechecked.
@@ -718,7 +719,7 @@ Expected modules; names may adjust during implementation, responsibilities shoul
 - `assets`: image normalization, source selection, placeholders and their replacement, HTTP and data-URI resolution, bounded data identifiers, hashing, local rewriting.
 - `markdown`: HTML-to-Markdown conversion, source Markdown structure via `pulldown-cmark` (frontmatter split, title, link/image destination offsets, link extraction for Link Following), safe frontmatter rendering including the Discovered List.
 - `follow`: Link Following policy: non-page extension filter, Link Scope, level-synchronous frontier, Page Budget and not-followed accounting, final-URL duplicate resolution, Discovered List assembly. No I/O of its own.
-- `robots`: per-run robots.txt cache by origin, fetch through the shared scheduler, outcome table, `Crawl-delay` cap; the only module that touches the robots.txt parser crate.
+- `robots`: per-run robots.txt cache by origin, concurrent per-level prefetch through the shared scheduler, outcome table, `Crawl-delay` cap; the only module that touches the robots.txt parser crate.
 - `bundle`: destination lock, exact-name orphan recovery, ownership timing, staging/trash replacement (immediate, or deferred until Link Following finishes), retention, metadata serialization.
 - `report`: run aggregation, completed report vs partial run-level report, types shared with library and `--json`.
 - `error`: stable per-URL errors, warnings, run-level errors, exit-code mapping inputs.

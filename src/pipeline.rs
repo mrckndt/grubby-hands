@@ -296,6 +296,17 @@ impl Follow {
                     .map(|link| (link.clone(), idx)),
             );
         }
+        // Learn the robots.txt outcome of every origin the walk may ask about at once,
+        // so slow or unreachable origins do not wait on one another. This may fetch
+        // robots.txt from origins the Page Budget never reaches.
+        if self.selection.has_budget() {
+            let origins = candidates.iter().map(|(link, _)| link).filter(|link| {
+                self.selection.is_open(&link.normalized) && self.scope.contains(&link.url)
+            });
+            self.robots
+                .prefetch(&ctx.http, &ctx.scheduler, origins.map(|link| &link.url))
+                .await;
+        }
         for (link, parent) in candidates {
             if !self.selection.is_open(&link.normalized) || !self.scope.contains(&link.url) {
                 continue;

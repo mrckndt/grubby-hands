@@ -2,11 +2,12 @@
 //! shared scheduler, with the RFC 9309 outcome table and a `Crawl-delay` cap. This is
 //! the only module that touches the robots.txt parser.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use texting_robots::Robot;
+use tokio::task::JoinSet;
 use url::Url;
 
 use crate::http::{HttpClient, PageFetchError, PageFetchFailure, PageResponse, Scheduler};
@@ -89,7 +90,8 @@ pub(crate) struct RobotsCache {
 
 impl RobotsCache {
     /// Whether robots.txt allows capturing `url`. The origin's robots.txt is fetched
-    /// once per run, on first use; a `Crawl-delay` raises the host's page spacing.
+    /// once per run, by [`Self::prefetch`] or else on first use; a `Crawl-delay`
+    /// raises the host's page spacing.
     pub(crate) async fn allows(
         &mut self,
         http: &HttpClient,
@@ -104,6 +106,43 @@ impl RobotsCache {
         let allowed = rules.allows(url);
         self.origins.insert(key, rules);
         allowed
+    }
+
+    /// Fetch, concurrently through the shared scheduler, the robots.txt of every
+    /// origin among `urls` not already known, so later [`Self::allows`] calls answer
+    /// without waiting on one origin after another. Each origin is fetched once per
+    /// run; a `Crawl-delay` raises the host's page spacing before this returns.
+    pub(crate) async fn prefetch<'a>(
+        &mut self,
+        http: &HttpClient,
+        scheduler: &Arc<Scheduler>,
+        urls: impl IntoIterator<Item = &'a Url>,
+    ) {
+        let mut pending: Vec<String> = Vec::new();
+        let mut queued: HashSet<String> = HashSet::new();
+        let mut join_set: JoinSet<(usize, Rules)> = JoinSet::new();
+        for url in urls {
+            let key = origin_key(url);
+            if self.origins.contains_key(&key) || !queued.insert(key.clone()) {
+                continue;
+            }
+            let (http, scheduler, url) = (http.clone(), Arc::clone(scheduler), url.clone());
+            let slot = pending.len();
+            pending.push(key);
+            join_set.spawn(async move { (slot, Self::load(&http, &scheduler, &url).await) });
+        }
+        let mut loaded: Vec<Option<Rules>> = pending.iter().map(|_| None).collect();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((slot, rules)) = joined {
+                loaded[slot] = Some(rules);
+            }
+        }
+        for (key, rules) in pending.into_iter().zip(loaded) {
+            // A fetch task that did not finish leaves its outcome unknown: the origin is
+            // disallowed rather than fetched a second time.
+            self.origins
+                .insert(key, rules.unwrap_or(Rules::DisallowAll));
+        }
     }
 
     async fn load(http: &HttpClient, scheduler: &Arc<Scheduler>, url: &Url) -> Rules {

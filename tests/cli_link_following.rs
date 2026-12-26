@@ -505,6 +505,73 @@ fn host_scope_limits_hosts_and_any_scope_follows_them() {
 }
 
 #[test]
+fn robots_txt_of_a_levels_origins_is_fetched_concurrently() {
+    // Two origins (127.0.0.1 and localhost) whose robots.txt answers slowly: the
+    // level's robots.txt requests overlap instead of running one after another.
+    let localhost: Arc<std::sync::OnceLock<String>> = Arc::new(std::sync::OnceLock::new());
+    let other = Arc::clone(&localhost);
+    let server = Server::new(move |req| {
+        let on_localhost = req
+            .header("host")
+            .is_some_and(|host| host.starts_with("localhost"));
+        match (req.path.as_str(), on_localhost) {
+            ("/robots.txt", false) => {
+                robots("User-agent: *\nDisallow: /private\n").with_delay(Duration::from_millis(800))
+            }
+            ("/robots.txt", true) => {
+                robots("User-agent: *\nAllow: /\n").with_delay(Duration::from_millis(800))
+            }
+            ("/", false) => {
+                let other = other.get().expect("localhost base set");
+                page(
+                    "Seed",
+                    &format!(
+                        "{}, {} and {}",
+                        anchor("/private/x", "private x"),
+                        anchor(&format!("{other}/b"), "localhost b"),
+                        anchor("/open", "open page")
+                    ),
+                )
+            }
+            ("/b", true) => page("Localhost B", ""),
+            ("/open", false) => page("Open", ""),
+            _ => Response::new(404),
+        }
+    });
+    localhost.set(server.url_on("localhost", "")).unwrap();
+    let dir = TestDir::new("follow-robots-concurrent");
+    let seed = server.url("/");
+    let run = capture(
+        &dir,
+        &dir.join("out"),
+        &["--depth", "1", "--scope", "any", &seed],
+    );
+    assert_eq!(run.code(), 0, "{}", run.stderr);
+
+    let robots_logs: Vec<RequestLog> = server
+        .logs()
+        .into_iter()
+        .filter(|log| log.path == "/robots.txt")
+        .collect();
+    assert_eq!(robots_logs.len(), 2, "one robots.txt per origin");
+    assert_eq!(
+        max_overlap(&robots_logs),
+        2,
+        "robots.txt requests of one level overlap: {robots_logs:?}"
+    );
+    assert_eq!(server.count("/private/x"), 0);
+
+    // Selection keeps run order then link order and the same not-followed counts.
+    let report = run.json();
+    assert_eq!(
+        sources(&report),
+        vec![seed, server.url_on("localhost", "/b"), server.url("/open")]
+    );
+    assert_eq!(report["links_not_followed"]["robots"], 1);
+    assert_eq!(report["links_not_followed"]["budget"], 0);
+}
+
+#[test]
 fn scope_follows_seed_redirects_and_stops_at_out_of_scope_redirects() {
     let base: Arc<std::sync::OnceLock<(String, String)>> = Arc::new(std::sync::OnceLock::new());
     let urls = Arc::clone(&base);
