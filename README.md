@@ -79,7 +79,7 @@ Durations accept `500ms`, `1s`, `2m`, and similar forms. `--render` and `--no-re
 
 Link following takes links only from the Markdown each page captures, breadth-first, and skips links to files such as PDFs, archives, and images. Followed pages respect robots.txt (including `Crawl-delay`); the URLs you pass are captured regardless. Each bundle's `index.md` frontmatter then has a `discovered` list naming the captured pages it links to, with relative paths to their `index.md`.
 
-Human output is one summary line per URL on stdout; progress and errors go to stderr. `--json` prints one run report object to stdout. Exit codes: `0` all URLs you passed are complete, `1` any of them is partial or failed (followed pages never change the exit code), `2` bad usage or configuration.
+Human output is one summary line per URL on stdout, plus a trailing `links not followed: robots.txt: N, budget: M` line when link following skipped any; progress and errors go to stderr. `--json` prints one run report object to stdout. Exit codes: `0` all URLs you passed are complete, `1` any of them is partial or failed (followed pages never change the exit code), `2` bad usage or configuration.
 
 ## Output
 
