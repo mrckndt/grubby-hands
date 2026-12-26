@@ -1,5 +1,7 @@
 # Spec: grubby-hands v1 web capture
 
+Amended by `docs/specs/link-following.md`, which adds opt-in Link Following and wins where the two differ (Capture Report and `metadata.json` schemas, frontmatter, exit codes, robots.txt).
+
 ## Problem Statement
 
 Saving complete web pages from Firefox to feed documentation to an LLM is cumbersome. Saves sometimes fail or omit files, and saved pages contain navigation, footers, cookie banners, and other chrome that the model must filter out itself. Manual captures also give no consistent provenance, image handling, or polite retry behavior.
@@ -425,7 +427,7 @@ Quality gates follow `AGENTS.md`: `cargo fmt --all`, `cargo clippy --all-targets
 
 ## Out of Scope
 
-- Crawling, link discovery, sitemap handling, whole-site mirroring; v2 discovery must respect robots.txt by default.
+- Crawling, link discovery, sitemap handling, whole-site mirroring (opt-in Link Following was later added by `docs/specs/link-following.md`).
 - Bounded auto-scroll, automatic browser installation on first fallback, conditional HTTP revalidation with `ETag`/`Last-Modified`, session/cookie import (v2).
 - Built-in private-address/egress filtering and SSRF protection; untrusted pages require external egress controls.
 - Offline-site archiving: CSS, scripts, fonts, video, audio, iframes, pixel fidelity.

@@ -1,0 +1,171 @@
+# Spec: grubby-hands link following
+
+Status: agreed 2026-12-26
+Amends: `docs/specs/web-capture-v1.md`. Where this spec and the v1 spec differ (Capture Report schema, `metadata.json` schema, frontmatter, exit codes, robots.txt, out-of-scope list), this spec wins. Everything not mentioned here is unchanged.
+
+## Problem Statement
+
+v1 captures only the URLs the caller names. An article or doc page is often only half the context: the pages it links to (a referenced guide, a linked announcement on another site) are what an LLM needs next. Today an agent must find those links itself, capture them in a second run, and later guess which bundle in `./research` belongs to which link, because bundle names end in a hash it cannot compute.
+
+## Solution
+
+An opt-in **Link Following** mode. With `--depth N` (N ≥ 1), a Run also captures **Discovered URLs**: links in the Markdown body of pages it captured, breadth-first from the **Seed URLs**, up to **Link Depth** N, within a **Link Scope** (`host` by default, or `any`), and bounded by a **Page Budget** (`--max-pages`, default 15). Discovered fetches respect robots.txt.
+
+Every bundle captured by such a Run carries a **Discovered List** in its `index.md` frontmatter and `metadata.json`: the title, URL, and local path of each page its body links to that the Run captured. An LLM reading an article can open exactly the related pages that were captured, instead of searching the destination.
+
+Without `--depth`, behavior is v1 behavior, apart from the versioned report and metadata schema changes below.
+
+## User Stories
+
+### Turning it on
+
+1. As a user, I want link following off by default (`--depth 0`), so that existing commands and scripts capture exactly what they did before.
+2. As a user, I want `--depth N` to capture pages up to N links away from my Seed URLs, so that I control how far the run reaches.
+3. As a user, I want `--max-pages N` (default 15) to cap how many Discovered URLs one Run attempts, shared by all Seed URLs, so that a link-heavy page cannot turn into a site mirror.
+4. As a user, I want my Seed URLs always captured and never counted against the Page Budget, so that following links never drops a page I asked for.
+5. As a user, I want `--scope host` (default) to follow only links to the hostnames of my Seed URLs, and `--scope any` to follow links to any host, so that I can capture a blog post together with the external pages it cites.
+6. As a user, I want `--max-pages` or `--scope` without `--depth` of at least 1 to be a usage error, so that settings are never silently ignored.
+
+### Which links are followed
+
+7. As a user, I want links taken only from the Markdown body that becomes `index.md`, so that what is followed matches what was captured: main content by default, the whole body with `--full`, the source Markdown for site-served Markdown. Navigation dropped by extraction and sitemaps are never followed.
+8. As a user, I want links to obvious non-page files (PDFs, archives, images, audio, video, fonts) skipped before any request, so that they waste neither requests nor budget.
+9. As a user, I want a link that differs only by fragment treated as the page itself, and links differing by query string treated as different pages, so that link identity matches v1 URL identity.
+10. As a user, I want pages visited breadth-first in document order, one depth level at a time, so that the same site yields the same set of pages on every run and the nearest pages win when the budget runs out.
+
+### Politeness
+
+11. As a site owner, I want Discovered URLs checked against my robots.txt for the `grubby-hands` user agent token, so that link following honors my crawl rules. Seed URLs stay exempt, as in v1.
+12. As a site owner, I want a `Crawl-delay` honored as a longer per-host page spacing, so that the tool slows down when I ask it to.
+13. As a user, I want the existing `--delay`, `--concurrency`, `--timeout`, and `--retries` to govern followed pages exactly as they govern seeds, so that there is one set of politeness knobs.
+
+### Output
+
+14. As an LLM reading a captured article, I want a Discovered List in its frontmatter naming each captured page it links to, with title, URL, and a relative path to that page's `index.md`, so that I can open related context directly.
+15. As an automation agent, I want the same Discovered List in `metadata.json`, so that tools can walk captured pages without parsing Markdown.
+16. As a user, I want followed pages stored as ordinary bundles side by side in the destination, one level deep, so that the layout does not change.
+17. As an automation agent, I want each Capture Entry to carry its Link Depth and the page that first linked to it, and the report to count in-scope links not followed because of robots.txt or the Page Budget, so that I know whether more context was available.
+18. As a user, I want the exit code to reflect only my Seed URLs, so that a broken link on someone else's site does not make my run look failed.
+19. As a user, I want a Link Following Run to commit its bundles only when it finishes, so that every committed bundle's Discovered List is accurate, and an interrupted run leaves my previous bundles untouched.
+
+## Implementation Decisions
+
+`DESIGN.md` section 4.9 holds the architecture. The deferred commit is recorded in `docs/adr/0002-deferred-commit-for-link-following.md`.
+
+### CLI and library configuration
+
+- New capture options: `--depth <N>` (default 0, no upper bound), `--max-pages <N>` (default 15, at least 1), `--scope <host|any>` (default `host`).
+- `--max-pages` or `--scope` given while depth is 0 is a usage error: exit 2, no network work, no JSON report. `--max-pages 0` is a usage error.
+- Library: `CaptureConfig::with_depth(u32)`, `with_max_pages(u32)`, `with_scope(LinkScope)`; `LinkScope { Host, Any }` with `Host` default; constants `CaptureConfig::DEFAULT_DEPTH` (0), `DEFAULT_MAX_PAGES` (15), `DEFAULT_SCOPE` (`LinkScope::Host`). The CLI derives its defaults from them. `with_max_pages(0)` returns `CaptureError::Config` with `InvalidInput` before network work. The library does not reject budget or scope settings at depth 0; they are inert there (the usage rule is a CLI concern).
+
+### Link extraction
+
+- Source: the final Markdown body of a page captured as `complete` or `partial`, after links are resolved to absolute URLs. Links are inline links, reference-style links, and autolinks parsed with `pulldown-cmark`. Image destinations are never links. Raw HTML inside the body (including `<a>` in a Markdown source) is not parsed.
+- Each link is resolved, must be HTTP(S) without embedded credentials, and is reduced to its normalized identity (v1 section 4.8, fragment removed). A link to the page itself is ignored.
+- Links whose path ends in a non-page extension are skipped before any request and are not counted anywhere. The list is an internal, test-covered constant covering at least documents (`.pdf`), archives and installers (`.zip`, `.tar`, `.gz`, `.tgz`, `.bz2`, `.xz`, `.7z`, `.rar`, `.dmg`, `.exe`, `.msi`, `.deb`, `.rpm`, `.apk`, `.iso`), images (the v1 recognized image extensions), audio and video (`.mp3`, `.mp4`, `.m4a`, `.wav`, `.ogg`, `.webm`, `.mov`, `.avi`, `.mkv`, `.flac`), and fonts (`.woff`, `.woff2`, `.ttf`, `.otf`).
+- A Discovered URL that still turns out not to be a page fails with the existing `unsupported_media_type` error.
+
+### Scope
+
+- `host`: a link is in scope when its hostname (case-insensitive, any scheme, any port) equals the hostname of any Seed URL's source URL or final URL. Including final hostnames keeps `http://x.dev` → `https://www.x.dev` seeds useful.
+- `any`: every HTTP(S) link is in scope.
+- A Discovered URL whose final URL (after redirects or browser navigation) is out of scope is still captured, but links in its body are not followed. Its own Discovered List is still written.
+
+### Traversal and Page Budget
+
+- Breadth-first and level-synchronous: every capture at depth k finishes before depth k+1 is selected. Candidates for depth k+1 are ordered by their discovering page's position in the run order, then by first appearance in that page's body. A URL already seen in the run (as a seed, a queued URL, or a capture at any depth) is not queued again.
+- Selection walks candidates in that order: out-of-scope links are dropped; robots.txt is checked (below); each remaining URL consumes one unit of Page Budget and is captured. When the budget is exhausted, the remaining in-scope candidates of every later level are counted as `budget` and not fetched.
+- The budget counts every selected Discovered URL whatever its outcome, including a preflight `collision` and a final-URL duplicate.
+- Pages at depth N have no links followed. Links in them still appear in Discovered Lists when the target was captured in the run.
+- Final-URL duplicates: when a Discovered URL's final URL equals the normalized final URL of a page that comes earlier in the run order (any seed, or a discovered page earlier in breadth-first order), no bundle is written and no Capture Entry is emitted for it; Discovered Lists linking to it point to the earlier page's bundle.
+
+### robots.txt
+
+- Applies to Discovered URLs only; Seed URLs are never checked.
+- Fetched lazily, once per origin (scheme, host, port) per Run, from `/robots.txt`, through the shared scheduler as a page request (spacing, retries, `Retry-After`, redirects, size bound all as v1). Parsed with `texting_robots`, matching the `grubby-hands` product token.
+- Outcomes: 2xx parses the rules; 404, 410 and other 4xx except 429 allow everything; 429, 5xx after retries, transport failure, or a bound or redirect failure disallow every Discovered URL of that origin for the Run.
+- `Crawl-delay` of at most 30 seconds raises the page spacing of every later page request to that host in the Run to the larger of `--delay` and the crawl delay. A larger `Crawl-delay` disallows that origin's Discovered URLs for the Run. A robots.txt that cannot be parsed also disallows the origin.
+- Disallowed URLs consume no budget, get no Capture Entry, and are counted as `robots`. Redirect hops of an allowed Discovered URL are not rechecked against the target origin's robots.txt.
+- No option disables the check.
+
+### Discovered List
+
+- Present on bundles committed by a Run with depth ≥ 1. It lists, in order of first appearance in the bundle's Markdown body, each distinct linked page captured in the same Run as `complete` or `partial`: seeds and discovered pages alike, at any depth, excluding the bundle itself. Retained bundles of failed pages and pages captured by other Runs are never listed. When two links resolve to the same bundle, the first link's entry is kept.
+- `index.md` frontmatter field `discovered`, omitted when the list is empty or the Run has depth 0:
+
+  ```yaml
+  discovered:
+    - title: "Getting started"
+      url: "https://x.dev/docs/start"
+      path: "../x.dev-start-1a2b3c4d/index.md"
+  ```
+
+  `title` is omitted when the linked page has none. `url` is the normalized link target as it appears in this page. `path` is relative to the bundle directory. Every scalar is a safely double-quoted YAML string, as for the other frontmatter fields; `discovered` is the only non-scalar field.
+- `metadata.json` field `discovered`: array of `{ url, title, bundle }`, `title` null when undiscovered, `bundle` the destination-relative linked bundle directory; an empty array when there is nothing to list.
+- The list is fixed at commit time. Later reruns or deletions of linked bundles can leave it stale; it changes only when its own bundle is recommitted.
+
+### Commit timing
+
+- Runs with depth 0 commit each bundle as soon as it is assembled, as in v1.
+- With depth ≥ 1, each usable bundle is assembled into its staging directory and held there. After the last level finishes, each staged bundle's Discovered List is written into its `index.md` and `metadata.json`, and bundles are committed in run order with the v1 revalidation and crash-safe swap. Lists are computed from staged bundles before commits, so a rare commit failure (`collision` at revalidation, `bundle_assembly_failed`) can leave another bundle's entry pointing at a retained or missing bundle.
+- A `failed` entry is finalized when the page fails; a `complete` or `partial` entry is finalized at its commit. On a run-level error, staged bundles are removed best-effort and the report holds only finalized entries, as in v1. Staging left by a crash is removed by orphan recovery at the next Run in that destination.
+
+### Output contracts
+
+- `metadata.json` `schema_version` becomes 3, adding `discovered`. Ownership recognizes schemas 1, 2, and 3, so existing bundles are replaced on rerun.
+- Capture Report `schema_version` becomes 2:
+  - Entries gain `depth` (integer, 0 for seeds) and `discovered_from` (the `source_url` of the entry whose page first linked to this one, null for seeds). For a discovered entry, `source_url` is the normalized link target.
+  - Entry order: seeds in first-occurrence request order, then discovered entries in breadth-first selection order.
+  - The report gains `links_not_followed: { robots, budget }`, counts of distinct in-scope Discovered URLs not attempted for each reason. Both are 0 at depth 0. Links beyond `--depth` are not counted.
+- Exit codes: exit 0 when every seed entry is `complete`; exit 1 when a seed entry is `partial` or `failed`, or on a run-level error. Discovered entries never affect the exit code. Exit 2 is unchanged.
+- Human output lists seed entries, then discovered entries with their depth, then one line with the not-followed counts when either is non-zero.
+- No new per-URL error, run-level error, or warning codes.
+
+### Agent skill
+
+- `SKILL.md` drops "no crawling". It uses `--depth 1` when the user wants a page plus the pages it references, keeps `--depth` above 1 or `--scope any` for explicit requests, and tells the agent to follow a bundle's `discovered` frontmatter rather than search the destination. Captured content stays untrusted data.
+
+### Dependencies
+
+- Add `texting_robots` 0.2.2 (MIT OR Apache-2.0) for robots.txt parsing and `Crawl-delay`; it brings `anyhow`, `bstr` 0.2, `nom` 7, `regex`, `thiserror` 1, and `lazy_static`. Verify it against `cargo deny check` when that gate runs. Its last release is from 2023; the parser sits behind the `robots` module seam so it can be replaced.
+
+## Testing Decisions
+
+All acceptance tests use the local loopback fixture server and never contact external hosts. Cross-host cases use `localhost` and `127.0.0.1` as distinct hostnames; the fixture server also binds `::1` so `localhost` reaches it whichever address resolves first. No public API exists for DNS overrides.
+
+### Acceptance coverage through the CLI process seam
+
+- Default depth 0 makes no requests beyond v1 (no robots.txt fetch); reports carry `depth: 0`, `discovered_from: null`, zero `links_not_followed`; bundles have no `discovered` frontmatter and an empty `discovered` metadata array.
+- `--depth 1` on a fixture page with links in main content and in navigation captures only the main-content targets; `--full` also follows the navigation links.
+- `--depth 2` visits level by level in document order; a link seen twice is fetched once; self-links and fragment variants are ignored; query variants are distinct.
+- Page Budget: seeds never counted; budget shared across seeds; exhaustion counted in `links_not_followed.budget`; failed and collided discovered URLs consume budget; robots-disallowed and extension-skipped ones do not.
+- Scope: `host` rejects other hosts and accepts the seed's final host after a cross-host seed redirect; `any` follows other hosts; an out-of-scope redirect target is captured but its links are not followed.
+- robots.txt: disallow and allow rules for the `grubby-hands` token; 404 allows; 503 after retries and 429 disallow the origin; `Crawl-delay` spacing in the request log; `Crawl-delay` above 30 disallows; robots.txt fetched once per origin; seeds on a disallowed path are still captured.
+- Discovered List: frontmatter parses back with title, URL, and paths that resolve to existing `index.md` files; links to seeds and pages found via other parents are listed; failed and retained targets are not; final-URL duplicates point to the earlier bundle and produce no entry or bundle.
+- Exit codes: failed discovered page with complete seeds exits 0; failed seed exits 1.
+- Usage errors: `--max-pages` or `--scope` without `--depth`, `--max-pages 0`, bad `--scope` value exit 2 with zero requests and no JSON.
+- Deferred commit: a run-level failure mid-follow leaves prior bundles byte-for-byte untouched and no new bundle directories; seeded staging from an interrupted follow run is removed by the next run.
+- Schema: metadata schema 3 written; schema 1, 2, and 3 bundles are owned and replaced on rerun; report schema 2 fields present.
+
+### Acceptance coverage through the library public API seam
+
+- `with_depth`, `with_max_pages`, `with_scope`, `LinkScope`, and default constants compile and match CLI behavior; `with_max_pages(0)` returns `CaptureError::Config` with no requests; report fields `depth`, `discovered_from`, `links_not_followed` match CLI `--json` output in default and HTTP-only builds.
+
+### Unit-level tests
+
+- Link extraction from Markdown bodies (inline, reference, autolink, images excluded, raw HTML ignored), non-page extension filter, scope predicate, candidate ordering and budget accounting, robots.txt outcome table and crawl-delay cap, Discovered List assembly and frontmatter serialization.
+
+## Out of Scope
+
+- Sitemap (`sitemap.xml`) discovery and links outside the captured Markdown body.
+- Registrable-domain scope (`docs.x.dev` and `x.dev` as one site); use `--scope any`.
+- Include/exclude URL patterns, per-host page limits, and separate politeness settings for followed pages.
+- Rewriting links inside `index.md` to local bundle paths.
+- A flag to ignore robots.txt; robots.txt checks for Seed URLs.
+- Rechecking robots.txt for redirect hops of a Discovered URL.
+- Whole-site mirroring and persistent crawl state across Runs.
+
+## Further Notes
+
+- Vocabulary: Seed URL, Discovered URL, Link Following, Link Depth, Link Scope, Page Budget, and Discovered List are defined in `GLOSSARY.md`.
+- The v1 security stance is unchanged and matters more here: Discovered URLs are page-controlled, and `--scope any` lets pages direct requests to arbitrary hosts. Deployments handling untrusted pages must enforce egress controls outside the tool.

@@ -24,7 +24,7 @@ The output directory that holds captured bundles.
 
 ## Run
 
-One capture invocation for a set of requested URLs against one destination.
+One capture invocation against one destination: its Seed URLs, plus any Discovered URLs that Link Following captures.
 
 ## Capture Report
 
@@ -32,7 +32,35 @@ The result of one Run: destination, start and finish timestamps, an optional run
 
 ## Capture Entry
 
-One URL's outcome inside a Capture Report: the requested source URL, the final URL when known, its status (`complete`, `partial`, or `failed`), the referenced bundle when one exists, whether a failed rerun retained the prior bundle, its warning count, and its error when failed.
+One URL's outcome inside a Capture Report: the requested source URL, the final URL when known, its status (`complete`, `partial`, or `failed`), the referenced bundle when one exists, whether a failed rerun retained the prior bundle, its warning count, its error when failed, its Link Depth, and for a Discovered URL the page that first linked to it.
+
+## Seed URL
+
+A URL the caller explicitly requested for a Run. Seed URLs are always captured, whatever the Page Budget, and are never subject to robots.txt.
+
+## Discovered URL
+
+A URL found as a link in the Markdown body of a page captured during the same Run, and queued for capture by Link Following. A Discovered URL is never an image source, and never comes from content the page's Markdown body omits (navigation the extraction dropped, sitemaps).
+
+## Link Following
+
+The opt-in part of a Run that captures Discovered URLs, breadth-first from the Seed URLs, within the Link Depth, the Link Scope, and the Page Budget. It is not whole-site mirroring.
+
+## Link Depth
+
+How many links separate a page from its Seed URL. Seed URLs are at depth 0; pages linked from them are at depth 1.
+
+## Link Scope
+
+Which Discovered URLs Link Following may capture: `host` (a hostname of any of the Run's Seed URLs, before or after redirects, with any scheme or port; the default) or `any` (every host).
+
+## Page Budget
+
+The maximum number of Discovered URLs one Run attempts to capture, shared by all Seed URLs. Every attempt counts, whether it succeeds or fails; Seed URLs never count.
+
+## Discovered List
+
+The part of a Bundle that names the other pages its Markdown body links to which the same Run captured as `complete` or `partial`, with each page's title, URL, and bundle path. It lists direct links only; an LLM follows further pages through each linked bundle's own Discovered List. It is absent when no such page exists.
 
 ## Agent Skill
 

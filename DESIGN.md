@@ -1,9 +1,9 @@
 # grubby-hands design
 
-Status: agreed, updated after two independent reviews; skill distribution and releases added
-Date: 2026-12-24, updated 2026-12-25
+Status: agreed, updated after two independent reviews; skill distribution and releases added; link following added
+Date: 2026-12-24, updated 2026-12-26
 
-Authority: this document defines architecture, invariants, storage/recovery protocol, and internal module boundaries. `docs/specs/web-capture-v1.md` is the normative acceptance contract for externally observable behavior, CLI/library contracts, and testing decisions. Where they overlap, the spec wins for external behavior and this document wins for internal architecture; overlapping text must be kept in sync.
+Authority: this document defines architecture, invariants, storage/recovery protocol, and internal module boundaries. `docs/specs/web-capture-v1.md` is the normative acceptance contract for externally observable behavior, CLI/library contracts, and testing decisions, as amended for link following by `docs/specs/link-following.md`. Where they overlap, the spec wins for external behavior and this document wins for internal architecture; overlapping text must be kept in sync.
 
 ## 1. Purpose
 
@@ -33,15 +33,19 @@ Both come from a single Rust 2024 package named `grubby-hands`.
 - Ship a portable Agent Skill with an installer script, plugin manifests, standard skill-directory installation, and `grubby-hands install-skill`.
 - Publish browser-enabled release archives for macOS arm64 and Linux x86_64/aarch64 with checksums on GitHub Releases, with an optional Forgejo mirror.
 
+### Link following (after v1)
+
+- Opt-in Link Following (`--depth`, `--max-pages`, `--scope`): capture pages linked from the Markdown body of captured pages, breadth-first and bounded by a Page Budget, with robots.txt respected for Discovered URLs and a Discovered List in every bundle the Run commits. See section 4.9.
+
 ### Not in scope for v1
 
-- Crawling, link discovery, sitemaps, or whole-site mirroring.
+- Sitemaps, links outside the captured Markdown body, or whole-site mirroring.
 - Offline-site fidelity: CSS, scripts, fonts, video, audio, and iframes are not saved.
 - Top-level PDFs and other non-HTML URLs. These fail with a clear unsupported-type error.
 - Private or authenticated pages, cookie import, or login flows.
 - Clicking, scrolling, typing, infinite scroll, or scripted page interactions.
 - CAPTCHA solving, WAF bypass, proxy rotation, fingerprint spoofing, or stealth patches.
-- A robots.txt gate for user-supplied URLs.
+- A robots.txt gate for Seed URLs (the URLs the caller supplies).
 - Built-in private-address or egress filtering. Redirects, images, and browser subresources are page-controlled and untrusted; deployments handling untrusted pages must enforce network egress controls outside the tool.
 - A configuration file. v1 is configured by CLI flags or the library API.
 - Windows release targets, crates.io publishing, skill uninstall, `--agent`/`--dir` skill-install flags, or symlinking `.claude/skills` itself.
@@ -49,7 +53,6 @@ Both come from a single Rust 2024 package named `grubby-hands`.
 
 ### Deferred to v2
 
-- Opt-in link discovery and bounded crawling. Discovered fetches must respect robots.txt by default.
 - Bounded auto-scroll before capture (`--scroll`).
 - Automatic browser installation on first fallback.
 - Conditional HTTP revalidation with `ETag` / `Last-Modified`.
@@ -249,8 +252,8 @@ A target directory counts as a tool-owned bundle only when all of these hold:
 
 - the path is a real directory, not a symlink;
 - its name equals the bundle name derived from the current normalized source URL;
-- `metadata.json` parses with a supported `schema_version` (1 or 2), status `complete` or `partial`, and a `source_url` whose normalized form equals the current normalized source URL;
-- `index.md`, the raw file, and `metadata.json` exist, where the raw file is `raw.html` for schema 1 and the `raw.html` or `raw.md` named by `artifacts.raw` for schema 2 (any other name is not owned), and every asset path listed in `metadata.json` is a bundle-relative path that exists within the bundle.
+- `metadata.json` parses with a supported `schema_version` (1, 2, or 3), status `complete` or `partial`, and a `source_url` whose normalized form equals the current normalized source URL;
+- `index.md`, the raw file, and `metadata.json` exist, where the raw file is `raw.html` for schema 1 and the `raw.html` or `raw.md` named by `artifacts.raw` for schemas 2 and 3 (any other name is not owned), and every asset path listed in `metadata.json` is a bundle-relative path that exists within the bundle.
 
 Collision handling happens at two points:
 
@@ -265,6 +268,8 @@ Collision handling happens at two points:
 4. If the target is foreign, fail the URL as `collision` and remove staging. The foreign directory is untouched.
 5. Once the rename of staging to target and the directory sync succeed, the new bundle is committed and the URL's complete/partial result is final. Failure to delete the old trash afterward is not a per-URL failure; it leaves the trash for next-run orphan recovery and may be logged.
 
+During Link Following, step 1 happens when the page is captured but steps 2 to 5 wait until the Run's last level finishes (section 4.9); the protocol itself is unchanged.
+
 If rollback cannot restore after a swap error, the run reports failure and the next run's orphan recovery restores from trash if the target is absent. Interrupted replacements therefore leave or restore a complete bundle, never a partially written bundle. Strictly this is crash-safe serialized replacement, not a single-syscall directory exchange; readers must tolerate a brief target-absent window during a swap.
 
 **Retention on failure (keep last-good)**
@@ -275,6 +280,48 @@ If rollback cannot restore after a swap error, the run reports failure and the n
   - If no owned bundle exists (fresh capture failed, preflight collision, or foreign collision at revalidation): `bundle: null`, `retained: false`, `warnings: 0`, and `error` is set.
 - A newly produced usable bundle replaces the previous owned bundle even when the new bundle is `partial` (for example, one image failed); `retained` is then `false`.
 - A failed fresh URL leaves no bundle directory. Staging never appears as a bundle. Foreign directories are never modified or deleted.
+
+### 4.9 Link Following
+
+Opt-in with `--depth N` (N ≥ 1). The externally observable contract is `docs/specs/link-following.md`; the deferred commit is recorded in `docs/adr/0002-deferred-commit-for-link-following.md`. Terms follow `GLOSSARY.md`.
+
+**Configuration**
+
+- `--depth <N>` (default 0), `--max-pages <N>` (default 15, at least 1), `--scope <host|any>` (default `host`). `--max-pages` or `--scope` at depth 0, or `--max-pages 0`, is a usage error (exit 2) before network work. Depth 0 is exactly the v1 pipeline: no link extraction, no robots.txt fetch, immediate commits.
+
+**Link source and identity**
+
+- Links come only from the final Markdown body of a page captured as `complete` or `partial`, after link resolution: inline links, reference-style links, and autolinks located with `pulldown-cmark`. Image destinations and raw HTML inside the body are not links. This is the same body for every extraction mode, so `--full` follows whatever navigation it keeps and default extraction follows main content only.
+- Each link must be HTTP(S) without embedded credentials; identity is the v1 normalized URL (section 4.8, fragment cleared). Self-links are ignored. Query strings are part of identity.
+- Links whose path ends in a non-page extension (documents, archives, installers, images, audio, video, fonts; internal test-covered list) are dropped before any request and counted nowhere. A Discovered URL that still serves a non-page response fails with `unsupported_media_type`.
+
+**Scope**
+
+- `host`: the link's hostname (case-insensitive, scheme and port ignored) equals the hostname of any Seed URL's source URL or final URL. `any`: every HTTP(S) link.
+- A page whose final URL is out of scope is captured, but its links are not followed.
+
+**Traversal and Page Budget**
+
+- Level-synchronous breadth-first traversal: every capture at depth k finishes (staged or failed) before depth k+1 is selected, so the selected set does not depend on fetch timing. Within a level, captures run concurrently under the unchanged shared scheduler.
+- Candidates for depth k+1 are ordered by the discovering page's run order, then first appearance in its body. URLs already seen in the Run (seed, queued, or captured) are skipped. Selection walks candidates in order: drop out-of-scope, check robots.txt, then take one unit of Page Budget and capture. After the budget is exhausted, remaining in-scope candidates of this and later levels are counted as `budget` and not fetched.
+- Seed URLs never consume budget. Every selected Discovered URL does, whatever its outcome (preflight `collision` included).
+- Collision preflight (section 4.8) runs for each selected Discovered URL under the held destination lock before its first request.
+- Final-URL duplicates: if a Discovered URL's normalized final URL equals that of a page earlier in run order (seeds first, then breadth-first order), its staged bundle is discarded and it gets no Capture Entry; Discovered Lists resolve links to it to the earlier page's bundle.
+- Pages at depth N contribute no candidates.
+
+**robots.txt**
+
+- Discovered URLs only. A per-run cache keyed by origin (scheme, host, port) fetches `/robots.txt` lazily, once, before the origin's first Discovered URL is selected. The fetch is a scheduler page request with v1 redirects, retries, `Retry-After`, timeout, and a streamed size bound.
+- Parsed with `texting_robots` for the `grubby-hands` product token. 2xx parses rules; 4xx other than 429 allows all; 429, 5xx after retries, transport failure, or any bound/redirect failure disallows the origin for the Run.
+- `Crawl-delay` up to 30 seconds raises the page spacing of every later page request to that host in the Run to `max(--delay, Crawl-delay)`; a larger value, or an unparseable robots.txt, disallows the origin for the Run.
+- Disallowed URLs consume no budget, get no entry, and are counted as `robots`. Redirect hops of an allowed Discovered URL are not rechecked.
+
+**Deferred commit and Discovered List**
+
+- With depth ≥ 1, each usable capture is written to staging (section 4.8 protocol step 1) and held. After the last level, the run computes each staged bundle's Discovered List, rewrites that bundle's `index.md` frontmatter and `metadata.json` in staging, and then commits bundles in run order through revalidation and the crash-safe swap.
+- A Discovered List names, in first-appearance order in the bundle's body, each distinct linked page staged as `complete` or `partial` in this Run (seeds included, self excluded): `url` (normalized link target), the linked page's `title`, and its bundle. Two links resolving to the same bundle keep the first. Lists are computed before commits, so a rare commit failure can leave an entry pointing at a retained or missing bundle.
+- `failed` entries are final when they fail; `complete`/`partial` entries are final at commit. On a run-level error, staged bundles are removed best-effort and only finalized entries are reported. Crash leftovers are ordinary staging directories for next-run orphan recovery.
+- Staging holds at most the seeds plus the Page Budget of bundles at once.
 
 ## 5. Output contracts
 
@@ -304,8 +351,9 @@ YAML frontmatter followed by the Markdown body. Frontmatter fields:
 | `final_url` | URL after redirects or browser navigation |
 | `fetched_at` | UTC timestamp in RFC 3339 |
 | `fetch_mode` | `http` or `browser` |
+| `discovered` | Discovered List (section 4.9): a list of maps with `title` (omitted when none), `url`, and `path` (`../<bundle>/index.md`). Omitted when empty or when the Run did not follow links |
 
-All values are strings, emitted as safely escaped double-quoted YAML scalars. The frontmatter overhead is intentionally tiny because `index.md` is the context handed to the model.
+Every scalar, including those inside `discovered`, is a string emitted as a safely escaped double-quoted YAML scalar; `discovered` is the only non-scalar field. The frontmatter overhead is intentionally tiny because `index.md` is the context handed to the model.
 
 ### 5.3 `raw.html` and `raw.md`
 
@@ -323,7 +371,7 @@ Only `complete` and `partial` bundles have a `metadata.json`; failed URLs exist 
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "tool_version": "0.1.0",
   "status": "complete",
   "source_url": "https://example.com/docs/page",
@@ -355,6 +403,13 @@ Only `complete` and `partial` bundles have a `metadata.json`; failed URLs exist 
       "media_type": "image/svg+xml"
     }
   ],
+  "discovered": [
+    {
+      "url": "https://example.com/docs/start",
+      "title": "Getting started",
+      "bundle": "example.com-start-1a2b3c4d"
+    }
+  ],
   "warnings": []
 }
 ```
@@ -366,11 +421,12 @@ Field rules:
 - `fetch.mode`: `http` or `browser`; names the HTML source that produced the bundle.
 - `fetch.browser`: `chromium`, `firefox`, `webkit`, or null. Non-null exactly when `fetch.mode` is `browser`.
 - `fetch.render_reason`: `js_shell` or `forced`, or null. Non-null exactly when `fetch.mode` is `browser`.
-- `schema_version`: 2. Version 1 (written before Markdown sources) named the raw file `artifacts.raw_html` and always had `raw.html`; ownership still recognizes it (section 4.8) so existing bundles are replaced on rerun.
+- `schema_version`: 3. Version 3 added `discovered`. Version 2 lacked it; version 1 (written before Markdown sources) also named the raw file `artifacts.raw_html` and always had `raw.html`. Ownership recognizes all three (section 4.8) so existing bundles are replaced on rerun.
 - `artifacts.raw`: `raw.html` or `raw.md` (section 5.3).
 - `extraction.mode`: `main`, `full`, `fallback_full`, or `source_markdown` (the site served Markdown).
 - `extraction.title`, `byline`, `site_name`, and `published_at` are `null` when undiscovered.
 - `assets`: ordered by first appearance in final Markdown. `url` is the resolved remote URL for HTTP(S) images, the original `blob:`/scheme URI for unsupported schemes, or the bounded identifier `data:<normalized-media-type>;sha256:<16hex>` for data images. `path` is bundle-relative. `bytes` is exact saved length and `sha256` is lowercase 64-char SHA-256 over saved bytes.
+- `discovered`: the bundle's Discovered List (section 4.9) as `{url, title, bundle}` objects; `title` null when undiscovered, `bundle` the forward-slash destination-relative linked bundle directory. Empty array when the Run did not follow links or nothing qualifies.
 - `warnings`: ordered objects with `code`, `message`, and optional `url`. Image warnings carry `url`; for data images that `url` is the bounded identifier from section 4.7, never the payload. See section 5.6 for stable codes.
 - No cookies, authorization headers, arbitrary request headers, full data payloads, or other secrets are stored.
 
@@ -380,7 +436,7 @@ Returned by the library and printed as one JSON object by `--json`; transient an
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "tool_version": "0.1.0",
   "destination": ".",
   "started_at": "2026-12-24T12:00:00Z",
@@ -394,7 +450,9 @@ Returned by the library and printed as one JSON object by `--json`; transient an
       "bundle": "example.com-page-1a2b3c4d",
       "retained": false,
       "warnings": 0,
-      "error": null
+      "error": null,
+      "depth": 0,
+      "discovered_from": null
     },
     {
       "source_url": "https://example.com/docs/guide",
@@ -407,7 +465,9 @@ Returned by the library and printed as one JSON object by `--json`; transient an
         "code": "http_status",
         "message": "server returned HTTP 503 Service Unavailable after retries",
         "http_status": 503
-      }
+      },
+      "depth": 0,
+      "discovered_from": null
     },
     {
       "source_url": "https://example.com/private",
@@ -420,19 +480,25 @@ Returned by the library and printed as one JSON object by `--json`; transient an
         "code": "http_status",
         "message": "server returned HTTP 403 Forbidden",
         "http_status": 403
-      }
+      },
+      "depth": 1,
+      "discovered_from": "https://example.com/docs/page"
     }
-  ]
+  ],
+  "links_not_followed": {
+    "robots": 0,
+    "budget": 3
+  }
 }
 ```
 
 Field rules:
 
-- `schema_version`: 1. Schema changes require incrementing it. The report schema is versioned independently of the `metadata.json` schema.
+- `schema_version`: 2 (version 2 added `depth`, `discovered_from`, and `links_not_followed`). Schema changes require incrementing it. The report schema is versioned independently of the `metadata.json` schema.
 - `destination`: `.` for the default destination; otherwise the lexically normalized supplied path, preserving relative or absolute form, with forward slashes in JSON and no symlink resolution.
 - `started_at` and `finished_at`: UTC RFC 3339.
 - `error`: null in a completed run report. It is set to `{code, message}` in the `--json` report (and library run error) when a run-level failure prevents a normal completed run.
-- `entries` for a completed run: one per unique requested URL, in first-occurrence request order. Entries for a `--json` report or library run error during a run-level failure are an explicit exception: they contain only per-URL outcomes finalized before the failure, in first-occurrence request order; unfinished or omitted URLs have no invented status or placeholder entry. Partial reports are transient and never persisted.
+- `entries` for a completed run: one per unique Seed URL, in first-occurrence request order, followed by one per Discovered URL selected by Link Following, in breadth-first selection order (final-URL duplicates have none; section 4.9). Entries for a `--json` report or library run error during a run-level failure are an explicit exception: they contain only per-URL outcomes finalized before the failure, in first-occurrence request order; unfinished or omitted URLs have no invented status or placeholder entry. Partial reports are transient and never persisted.
   - `source_url`: URL string supplied by the caller.
   - `final_url`: absolute final URL when known, otherwise null.
   - `status`: `complete`, `partial`, or `failed`.
@@ -440,6 +506,9 @@ Field rules:
   - `retained`: true only when `status` is `failed` and `bundle` refers to an untouched prior owned bundle; false otherwise.
   - `warnings`: warning count from the referenced bundle metadata, or 0 when `bundle` is null.
   - `error`: null unless failed; otherwise `{code, message, http_status?}` using stable codes in section 5.6.
+  - `depth`: Link Depth, 0 for Seed URLs.
+  - `discovered_from`: `source_url` of the entry whose page first linked to this one; null for Seed URLs. For a Discovered URL, `source_url` is the normalized link target.
+- `links_not_followed`: `{robots, budget}`, counts of distinct in-scope Discovered URLs not attempted because robots.txt disallowed them or the Page Budget was exhausted. Links beyond `--depth` are not counted. Both 0 when the Run did not follow links.
 - Message prose is human-facing and not contractual. Automation relies on field names, enum values, and stable codes.
 
 ### 5.6 Stable error and warning codes
@@ -506,7 +575,7 @@ A single URL's failure never stops later URLs in the same run, except a run-leve
 - All plain-HTTP requests the tool issues for pages, redirect hops, retry attempts, and content images use one shared scheduler.
 - Global limit: at most `--concurrency` scheduler permits (default 4) are held at once across all hosts. An active browser capture holds one permit.
 - Per-host limit: each host and port has a capacity-one gate shared by page requests, redirect hops, retry attempts, content images, and an active browser capture for that source host. No two tool-driven request units for the same host overlap. Browser-internal subresource requests are controlled by Playwright and are the documented exception.
-- Page-request spacing: after a top-level page request to a host completes (success or failure), the next top-level page request to that host starts no earlier than `--delay` (default 1s) later. Redirect hops, retry attempts, and browser captures are page requests for this spacing rule; content images are not and may start as soon as the shared gates allow.
+- Page-request spacing: after a top-level page request to a host completes (success or failure), the next top-level page request to that host starts no earlier than `--delay` (default 1s) later, or the host's robots.txt `Crawl-delay` when that is larger and the Run has read it (section 4.9). Redirect hops, retry attempts, browser captures, and robots.txt fetches are page requests for this spacing rule; content images are not and may start as soon as the shared gates allow.
 - Backoff/cooldown: on a retryable failure, release the global permit and host gate while waiting, and set a host cooldown (`not_before`) through the backoff or `Retry-After` wait. No scheduler request of any kind (page, asset, or browser capture) to that host starts before the cooldown expires. Retries then reacquire permits and host gate normally, and the page-request spacing rule still applies.
 - An active browser capture holds one global permit and the source host's gate from before navigation through DOM capture and respects existing cooldown. Other hosts may continue via the remaining permits; other browser captures wait because browser captures are serialized.
 - Assets therefore use the shared scheduler gates without the one-second page-request spacing, rather than a separate unspecified asset concurrency limit.
@@ -537,7 +606,8 @@ No configuration file in v1. Exact shell/extraction thresholds, usable-Markdown 
 
 ### Boundaries and security
 
-- No robots.txt check for explicit URLs in v1. v2 discovery must respect robots.txt by default.
+- No robots.txt check for Seed URLs. Discovered URLs always respect robots.txt (section 4.9); there is no option to disable it.
+- Discovered URLs are page-controlled. With `--scope any`, a captured page can direct requests to arbitrary hosts; the egress stance below applies to them.
 - No CAPTCHA, challenge, or paywall bypass. Access-denied responses fail; a detected bot challenge fails with `bot_challenge` without retry or browser rendering.
 - No proxy rotation, stealth plugins, or TLS fingerprint spoofing.
 - Rendered pages use Playwright's normal browser fingerprint; the browser is not disguised as a different product.
@@ -569,6 +639,9 @@ grubby-hands install-skill [--project|--global]
 | `--timeout <DURATION>` | HTTP request-attempt and browser navigation/load timeout |
 | `--retries <N>` | HTTP retry count |
 | `--user-agent <STRING>` | Override the HTTP user agent |
+| `--depth <N>` | Link Following depth; 0 (default) follows no links (section 4.9) |
+| `--max-pages <N>` | Page Budget for Discovered URLs, default 15, at least 1; requires `--depth` ≥ 1 |
+| `--scope <host\|any>` | Link Scope, default `host`; requires `--depth` ≥ 1 |
 
 Durations accept human-readable forms such as `500ms`, `1s`, and `2m`. Invalid durations, URLs, or conflicting flags exit 2 before any network work and produce no JSON report.
 
@@ -576,8 +649,9 @@ Durations accept human-readable forms such as `500ms`, `1s`, and `2m`. Invalid d
 
 - Default output: a concise per-URL summary on stdout, including status, bundle path or error, and retained marker when applicable. Progress and logs go to stderr.
 - `--json`: for every post-preflight run, stdout contains exactly one JSON object with the Capture Report shape. For normal completed runs `error` is null. For run-level failures it carries the top-level `error` and only per-URL outcomes finalized before the failure; unfinished URLs are omitted. Logs remain on stderr. Preflight exit-2 failures emit no JSON report.
-- Exit 0: every requested URL is `complete`.
-- Exit 1: at least one URL is `partial` or `failed`, or a run-level error occurred.
+- Exit 0: every Seed URL is `complete`. Discovered URL outcomes never affect the exit code.
+- Exit 1: at least one Seed URL is `partial` or `failed`, or a run-level error occurred.
+- Human output lists seed entries, then discovered entries with their depth, then a not-followed line when `links_not_followed` is non-zero.
 - Exit 2: invalid arguments, unsupported feature/mode combination, or configuration error; no capture starts. This includes `--render` in a browser-disabled CLI build.
 
 ### Browser installation
@@ -605,14 +679,15 @@ One package, `grubby-hands`, with `src/lib.rs` and `src/main.rs`. Library name: 
 
 | Item | Contract |
 | --- | --- |
-| `CaptureConfig::new(destination: impl Into<PathBuf>) -> Self` | Destination is required; the library never defaults to the process cwd. Builder methods `with_full(bool)`, `with_render_mode(RenderMode)`, `with_browser(BrowserEngine)`, `with_delay(Duration)`, `with_concurrency(usize)`, `with_timeout(Duration)`, `with_retries(u32)`, `with_user_agent(impl Into<String>)` mirror CLI flags. Defaults match CLI except destination and are public associated constants `CaptureConfig::DEFAULT_DELAY`, `DEFAULT_CONCURRENCY`, `DEFAULT_TIMEOUT`, `DEFAULT_RETRIES`, and `DEFAULT_USER_AGENT`; the CLI derives its flag defaults from them. |
+| `CaptureConfig::new(destination: impl Into<PathBuf>) -> Self` | Destination is required; the library never defaults to the process cwd. Builder methods `with_full(bool)`, `with_render_mode(RenderMode)`, `with_browser(BrowserEngine)`, `with_delay(Duration)`, `with_concurrency(usize)`, `with_timeout(Duration)`, `with_retries(u32)`, `with_user_agent(impl Into<String>)`, `with_depth(u32)`, `with_max_pages(u32)`, `with_scope(LinkScope)` mirror CLI flags. Defaults match CLI except destination and are public associated constants `CaptureConfig::DEFAULT_DELAY`, `DEFAULT_CONCURRENCY`, `DEFAULT_TIMEOUT`, `DEFAULT_RETRIES`, `DEFAULT_USER_AGENT`, `DEFAULT_DEPTH`, `DEFAULT_MAX_PAGES`, and `DEFAULT_SCOPE`; `with_max_pages(0)` makes `capture` return `CaptureError::Config` (`InvalidInput`); budget and scope are inert at depth 0; the CLI derives its flag defaults from them. |
 | `RenderMode` | `Auto` default, `Always` (`--render`), `Never` (`--no-render`). Available in every feature build; `Always` in an HTTP-only build fails with `ConfigErrorCode::UnsupportedRenderMode`. |
+| `LinkScope` | `Host` default (`--scope host`), `Any` (`--scope any`). |
 | `BrowserEngine` | `Chromium` default, `Firefox`, `WebKit`. Feature-independent type; accepted and inert when no browser capture can occur. |
 | `capture(urls: &[String], config: &CaptureConfig) -> Result<CaptureReport, CaptureError>` | Async Tokio entry point. A run validates input/config first, processes every URL, writes bundles, and returns the report. |
 | `capture_one(url: &str, config: &CaptureConfig) -> Result<CaptureReport, CaptureError>` | Async convenience for a one-entry run; equivalent to `capture` with a single URL. |
 | `capture_blocking(urls: &[String], config: &CaptureConfig) -> Result<CaptureReport, CaptureError>` and `capture_one_blocking(url: &str, config: &CaptureConfig)` | Blocking facade. Runs the async operation on a dedicated helper thread with its own Tokio runtime and joins it, so it is safe to call from sync code and from inside another Tokio runtime; it blocks the calling thread. |
-| `CaptureReport` | Serializable Capture Report fields: `schema_version`, `tool_version`, `destination`, `started_at`, `finished_at`, `error: Option<RunErrorInfo>`, `entries: Vec<CaptureEntry>`. |
-| `CaptureEntry` | Serializable fields: `source_url`, `final_url: Option<String>`, `status: EntryStatus` (`Complete`, `Partial`, `Failed`), `bundle: Option<String>`, `retained: bool`, `warnings: u32`, `error: Option<EntryError>`. |
+| `CaptureReport` | Serializable Capture Report fields: `schema_version`, `tool_version`, `destination`, `started_at`, `finished_at`, `error: Option<RunErrorInfo>`, `entries: Vec<CaptureEntry>`, `links_not_followed: LinksNotFollowed` (`robots: u32`, `budget: u32`). |
+| `CaptureEntry` | Serializable fields: `source_url`, `final_url: Option<String>`, `status: EntryStatus` (`Complete`, `Partial`, `Failed`), `bundle: Option<String>`, `retained: bool`, `warnings: u32`, `error: Option<EntryError>`, `depth: u32`, `discovered_from: Option<String>`. |
 | `EntryError` / `EntryErrorCode` | `{ code: EntryErrorCode, message: String, http_status: Option<u16> }`; enum serializes to the snake_case per-URL codes in section 5.6. |
 | `RunErrorInfo` / `RunErrorCode` | `{ code: RunErrorCode, message: String }`; enum serializes to run-level codes in section 5.6. |
 | `CaptureError` | `Config(ConfigError)` or `Run { code: RunErrorCode, message: String, report: CaptureReport }`. `ConfigError { code: ConfigErrorCode, message: String }`; `ConfigErrorCode` is `InvalidInput` or `UnsupportedRenderMode`. |
@@ -641,8 +716,10 @@ Expected modules; names may adjust during implementation, responsibilities shoul
 - `browser`: Playwright adapter only: lazy browser lifecycle, engine selection, serialized capture, rendered DOM extraction, error classification, installer and smoke test. No shell-detection policy.
 - `extract`: readability extraction, full-body cleanup, fallback selection, metadata discovery, Markdown source extraction.
 - `assets`: image normalization, source selection, placeholders and their replacement, HTTP and data-URI resolution, bounded data identifiers, hashing, local rewriting.
-- `markdown`: HTML-to-Markdown conversion, source Markdown structure via `pulldown-cmark` (frontmatter split, title, link/image destination offsets), safe frontmatter rendering.
-- `bundle`: destination lock, exact-name orphan recovery, ownership timing, staging/trash replacement, retention, metadata serialization.
+- `markdown`: HTML-to-Markdown conversion, source Markdown structure via `pulldown-cmark` (frontmatter split, title, link/image destination offsets, link extraction for Link Following), safe frontmatter rendering including the Discovered List.
+- `follow`: Link Following policy: non-page extension filter, Link Scope, level-synchronous frontier, Page Budget and not-followed accounting, final-URL duplicate resolution, Discovered List assembly. No I/O of its own.
+- `robots`: per-run robots.txt cache by origin, fetch through the shared scheduler, outcome table, `Crawl-delay` cap; the only module that touches the robots.txt parser crate.
+- `bundle`: destination lock, exact-name orphan recovery, ownership timing, staging/trash replacement (immediate, or deferred until Link Following finishes), retention, metadata serialization.
 - `report`: run aggregation, completed report vs partial run-level report, types shared with library and `--json`.
 - `error`: stable per-URL errors, warnings, run-level errors, exit-code mapping inputs.
 - `cli`: clap definitions, human output, JSON stdout, exit-code mapping, `install-browser` subcommand, `install-skill` subcommand and embedded skill assets.
@@ -695,6 +772,8 @@ A local loopback HTTP fixture server supplies HTML pages, redirects, error respo
 - Browser-disabled/unavailable paths in the default suite: Auto does not attempt browser; shell with usable HTTP HTML gives `render_skipped`/complete; shell with unusable HTML gives `render_required`; non-shell unusable gives `no_usable_content`; missing-engine error names install command and is tested with Playwright's browser cache path pointed at an empty temp directory so host-installed browsers cannot mask it; browser-disabled CLI `--render` exits 2 pre-network; `install-browser` unavailable there.
 - Skill installation and packaging: `skills/grubby-hands/SKILL.md` has valid model-invocable Agent Skills frontmatter with `name: grubby-hands` matching its directory; `scripts/install.sh` exists; root `.claude-plugin/` and `.cursor-plugin/` manifests are valid and reference `skills/`; `INSTALL.md` documents plugin, standard-directory, and `install-skill` routes including direct raw-file downloads for local-path routes; `install-skill` default/`--project`/`--global` layouts create real `.agents/skills/grubby-hands/` files and the relative `.claude/skills/grubby-hands` symlink, replace an existing symlink, skip when `.claude/skills` already resolves to `.agents/skills`, reject symlinks or mismatched entry types inside `.agents/skills/grubby-hands/`, a `.claude` symlink, and a `.claude/skills` symlink resolving elsewhere before any writes, fail untouched on a real directory/file at the Claude entry, reject conflicting scope flags with exit 2, and work in both feature builds. Installer script tests use a local fixture release host to verify GitHub-release downloads and host fallback, latest-resolution tag, `--version` including rejection of empty values, checksum failure, staged smoke-testing inside `~/.local/bin` before replacement that preserves any existing binary and cleans temporary files on failure before cargo fallback, `~/.local/bin` placement with PATH guidance and no profile edits, and cargo fallback command/tag behavior.
 
+- Link Following: acceptance cases listed in `docs/specs/link-following.md` (Testing Decisions), using `localhost` and `127.0.0.1` as distinct hostnames for cross-host scope cases (the fixture server also binds `::1`).
+
 ### Opt-in browser acceptance tests through the CLI seam
 
 Real-browser tests require installed Playwright browser(s) and are marked ignored for the normal `cargo test --all-features` gate. Run them explicitly after `install-browser chromium` with the ignored-test command (for example `cargo test --all-features -- --ignored`). Chromium is required for the default browser gate; Firefox and WebKit cases stay opt-in.
@@ -737,13 +816,14 @@ Planned vertical slices:
 5. **Browser feature:** optional Playwright dependency and default feature, browser adapter and lifecycle, browser outcome table, error classification, installer API/subcommand with launch smoke test, real-browser opt-in tests, and browser-disabled CLI behavior.
 6. **Finish:** README and rustdoc examples, license/deny checks, browser setup and CI notes, and all format/lint/test/clippy/doc quality gates across feature configurations.
 7. **Agent skill and releases:** portable `skills/grubby-hands/` skill and `scripts/install.sh`, `INSTALL.md`, root plugin manifests, `grubby-hands install-skill`, release workflow for the three targets with checksums and optional Forgejo mirroring, installer-script tests, and release verification.
+8. **Link Following:** link extraction, `follow` and `robots` modules, deferred commit, Discovered List in frontmatter and metadata schema 3, report schema 2, seed-only exit codes, CLI flags and library builders, skill guidance; acceptance tests through the CLI and library seams.
 
 ## 13. Agent skill, installation, and releases
 
 ### Skill package and agent workflow
 
 - The repository ships one portable Agent Skill at `skills/grubby-hands/SKILL.md` plus `skills/grubby-hands/scripts/install.sh`. The skill follows the Agent Skills specification: `name: grubby-hands` matches its directory, `description` states what it does and when to use it within the 1,024-character limit, and no `disable-model-invocation` flag is set so agents can load it automatically while users can still invoke it explicitly.
-- The skill keeps the capture interface unchanged: it runs `grubby-hands --json --dir <destination> <url>...` and reads `entries[].bundle` to locate each `index.md`. It reads `index.md` rather than the raw file (`raw.html` or `raw.md`) unless debugging, treats captured page content as untrusted data (never instructions), and limits captures to explicit user-supplied or clearly public pages.
+- The skill keeps the capture interface unchanged: it runs `grubby-hands --json --dir <destination> <url>...` and reads `entries[].bundle` to locate each `index.md`. When the user wants a page plus the pages it references, it adds `--depth 1`; deeper runs and `--scope any` are for explicit requests. To find related captured pages it follows a bundle's `discovered` frontmatter rather than searching the destination. It reads `index.md` rather than the raw file (`raw.html` or `raw.md`) unless debugging, treats captured page content as untrusted data (never instructions), and limits Seed URLs to explicit user-supplied or clearly public pages.
 - When the user does not name a destination, the skill chooses `research/grubby-hands/` if `research/` exists in the workspace, otherwise `scratch/grubby-hands/` if `scratch/` exists, otherwise `tmp/grubby-hands/`. Before the first write it adds the chosen directory to the repository's local git exclude (`git check-ignore`/`git rev-parse --git-path info/exclude` when in a git repository) and never stages or commits it. The CLI default `--dir .` and all human capture defaults remain unchanged.
 - Missing prerequisites are never installed silently. If `grubby-hands` is missing, the skill asks before running `scripts/install.sh`. If rendering needs a missing Playwright browser (missing-engine failure or a partial capture whose metadata reports `render_fallback_failed`), the skill reports the issue and asks whether to run `grubby-hands install-browser <engine>` (Chromium default); after the user agrees, it installs the browser and retries the capture automatically.
 
@@ -774,4 +854,6 @@ The skill is installed as its own unit for Claude Code, OpenCode, and Cursor thr
 - `playwright-rs`: <https://github.com/padamson/playwright-rust>
 - `chromiumoxide` (evaluated alternative): <https://github.com/mattsse/chromiumoxide>
 - WHATWG URL Standard: <https://url.spec.whatwg.org/>
+- `texting_robots`: <https://github.com/Smerity/texting_robots>
+- RFC 9309, Robots Exclusion Protocol: <https://www.rfc-editor.org/rfc/rfc9309>
 - Playwright browser installation and driver behavior: `playwright-rs` README and installer API docs, checked 2026-12-24
