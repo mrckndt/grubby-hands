@@ -37,3 +37,12 @@ Things agents get wrong here. Follow these strictly:
 - Don't add new dependencies without checking the lockfile and existing conventions first.
 - Never commit secrets, API keys, or `.env` files.
 - Match existing patterns. Don't introduce a new library for something the codebase already solves.
+
+## Git
+
+- Use Conventional Commits: `feat:`, `fix:`, `chore:`, `docs:`, `refactor:`.
+- Keep commits and PRs focused; describe what changed and why.
+- Push branches and tags to both `origin` and `github`.
+- Release with annotated Semantic Versioning tags (`vMAJOR.MINOR.PATCH`) on `main`.
+- Give each tag a subject and body: a short `vX.Y.Z: <summary>` line, a blank line, then one concise paragraph on what changed and why.
+- Do not create or push version tags unless explicitly asked.
