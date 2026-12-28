@@ -13,6 +13,7 @@ use url::Url;
 
 use crate::dom;
 use crate::error::{Warning, WarningCode};
+use crate::filetypes;
 use crate::http::{HttpClient, ImageFetchError, MAX_IMAGE_BYTES, Scheduler};
 use crate::markdown::{self, DestinationKind};
 use crate::naming;
@@ -665,14 +666,22 @@ async fn resolve_source_uri(
             );
         };
         return match decode_data_uri_payload(source_uri) {
-            DataUriDecode::Bytes(bytes) => SourceOutcome::Success(SourceSuccess {
-                source_uri: source_uri.to_string(),
-                asset_url: naming::data_identifier(source_uri, &normalized),
-                media_type,
-                extension,
-                bytes,
-                is_data: true,
-            }),
+            DataUriDecode::Bytes(bytes) if filetypes::validate_image_magic(extension, &bytes) => {
+                SourceOutcome::Success(SourceSuccess {
+                    source_uri: source_uri.to_string(),
+                    asset_url: naming::data_identifier(source_uri, &normalized),
+                    media_type,
+                    extension,
+                    bytes,
+                    is_data: true,
+                })
+            }
+            DataUriDecode::Bytes(_) => data_failure_outcome(
+                source_uri,
+                &normalized,
+                WarningCode::ImageDownloadFailed,
+                &format!("bytes do not match declared image type {extension}"),
+            ),
             DataUriDecode::Invalid(detail) => data_failure_outcome(
                 source_uri,
                 &normalized,
@@ -702,14 +711,24 @@ async fn resolve_source_uri(
                 );
             }
             match http.fetch_image(scheduler, &url).await {
-                Ok(data) => SourceOutcome::Success(SourceSuccess {
-                    source_uri: source_uri.to_string(),
-                    asset_url: source_uri.to_string(),
-                    media_type: data.media_type,
-                    extension: data.extension,
-                    bytes: data.bytes,
-                    is_data: false,
-                }),
+                Ok(data) if filetypes::validate_image_magic(data.extension, &data.bytes) => {
+                    SourceOutcome::Success(SourceSuccess {
+                        source_uri: source_uri.to_string(),
+                        asset_url: source_uri.to_string(),
+                        media_type: data.media_type,
+                        extension: data.extension,
+                        bytes: data.bytes,
+                        is_data: false,
+                    })
+                }
+                Ok(data) => plain_failure_outcome(
+                    source_uri,
+                    WarningCode::ImageDownloadFailed,
+                    format!(
+                        "image bytes do not match chosen image extension {}",
+                        data.extension
+                    ),
+                ),
                 Err(ImageFetchError::TooLarge) => plain_failure_outcome(
                     source_uri,
                     WarningCode::ImageTooLarge,
@@ -731,7 +750,7 @@ async fn resolve_source_uri(
 }
 
 /// Assign deterministic `<stem>-<hash>.<ext>` filenames, extending hash suffixes on collision.
-fn assign_asset_filenames(items: &[(String, String, String)]) -> Vec<String> {
+pub(crate) fn assign_asset_filenames(items: &[(String, String, String)]) -> Vec<String> {
     // Each item: (stem, full_sha256_hex, extension).
     let n = items.len();
     let mut lengths = vec![8usize; n];
@@ -1280,6 +1299,49 @@ mod tests {
         let serialized = serde_json::to_string(&result.assets).unwrap();
         assert!(!serialized.contains(&b64));
         assert!(!serialized.contains("aGVsbG8"));
+    }
+
+    #[tokio::test]
+    async fn data_images_validate_declared_image_magic_and_svg_root() {
+        let (http, scheduler) = test_client();
+        let base = Url::parse("https://example.com/").unwrap();
+        let gif_bytes = b"GIF89a-not-a-png-payload";
+        let bad_png = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(gif_bytes)
+        );
+        let good_svg = "data:image/svg+xml,%3C%3Fxml%20version%3D%221.0%22%3F%3E%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%2F%3E";
+        let bad_svg = "data:image/svg+xml,%3Chtml%3E%3Cbody%3Ehi%3C%2Fbody%3E%3C%2Fhtml%3E";
+        let html = format!(
+            r#"<p>Text</p><img src="{bad_png}" alt="mismatch"><img src="{good_svg}" alt="ok svg"><img src="{bad_svg}" alt="html svg">"#
+        );
+        let result = process_html(&html, &base, &http, &scheduler).await;
+        assert_eq!(result.assets.len(), 1, "{result:?}");
+        assert_eq!(result.files.len(), 1);
+        assert!(result.assets[0].path.ends_with(".svg"));
+        assert_eq!(result.warnings.len(), 2);
+        for warning in &result.warnings {
+            assert_eq!(warning.code, WarningCode::ImageDownloadFailed);
+            let url = warning.url.as_deref().unwrap_or("");
+            assert!(
+                url.starts_with("data:image/png;sha256:")
+                    || url.starts_with("data:image/svg+xml;sha256:"),
+                "{url}"
+            );
+            assert!(url.len() <= "data:image/svg+xml;sha256:".len() + 16);
+        }
+        assert!(!result.markdown.contains("not-a-png"));
+        assert!(
+            !result
+                .markdown
+                .contains(&base64::engine::general_purpose::STANDARD.encode(gif_bytes))
+        );
+        assert_eq!(
+            result.markdown.matches("[image omitted: data:").count(),
+            2,
+            "{}",
+            result.markdown
+        );
     }
 
     #[test]

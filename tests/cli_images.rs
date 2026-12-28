@@ -12,6 +12,96 @@ fn b64(bytes: &[u8]) -> String {
 }
 
 #[test]
+fn content_images_validate_chosen_saved_extension_magic_and_svg_root() {
+    let png_magic = b"\x89PNG\r\n\x1a\n";
+    let mut jpeg_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    jpeg_bytes.extend_from_slice(b"jpeg body bytes");
+    let mut bad_png_as_jpeg = png_magic.to_vec();
+    bad_png_as_jpeg.extend_from_slice(b"labeled png");
+    let mut one_byte_off_png = png_magic.to_vec();
+    one_byte_off_png[2] = b'X';
+    one_byte_off_png.extend_from_slice(b"corrupt");
+
+    let jpeg_for_handler = jpeg_bytes.clone();
+    let server = Server::new(move |req| {
+        match req.path.as_str() {
+        "/page" => Response::html(article_html(
+            "Magic Check",
+            r#"
+            <p><img src="/a.png" alt="cross mime png url"></p>
+            <p><img src="/b.png" alt="gif bytes as png"></p>
+            <p><img src="/c.png" alt="one byte off png"></p>
+            <p><img src="/p.svg" alt="svg with prolog"></p>
+            <p><img src="/bad.svg" alt="svg html body"></p>
+            "#,
+        )),
+        "/a.png" => Response::new(200)
+            .content_type("image/jpeg")
+            .with_body(jpeg_for_handler.clone()),
+        "/b.png" => Response::new(200)
+            .content_type("image/png")
+            .with_body(b"GIF89a\nGIFDATA".to_vec()),
+        "/c.png" => Response::new(200)
+            .content_type("image/png")
+            .with_body(one_byte_off_png.clone()),
+        "/p.svg" => Response::new(200)
+            .content_type("image/svg+xml")
+            .with_body(b"<?xml version=\"1.0\"?>\n<!-- ok -->\n<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".to_vec()),
+        "/bad.svg" => Response::new(200)
+            .content_type("image/svg+xml")
+            .with_body(b"<!DOCTYPE html><html><body>nope</body></html>".to_vec()),
+        _ => Response::new(404),
+    }
+    });
+    let dir = TestDir::new("image-magic-chosen-ext");
+    let dest = dir.join("dest");
+    let run = run_json(
+        &dir,
+        &dest,
+        &["--no-render", "--no-documents", &server.url("/page")],
+        false,
+    );
+    assert_eq!(run.code(), 1, "seed partial exits 1: {}", run.stdout);
+    let report = run.json();
+    assert_eq!(report["schema_version"], 3);
+    assert_eq!(report["entries"][0]["status"], "partial");
+    let bundle = bundle_path(&dest, &report);
+    let (_, metadata, parsed) = read_bundle(&bundle);
+    assert_eq!(metadata["schema_version"], 4);
+    assert_eq!(metadata["attachments"], serde_json::json!([]));
+
+    let assets = metadata["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 2, "{assets:#?}");
+    assert_eq!(assets[0]["url"], server.url("/a.png"));
+    assert!(
+        assets[0]["path"].as_str().unwrap().ends_with(".jpg"),
+        "{assets:#?}"
+    );
+    assert_eq!(assets[0]["media_type"], "image/jpeg");
+    assert_eq!(assets[0]["bytes"], jpeg_bytes.len() as u64);
+    assert_eq!(assets[0]["sha256"], sha256_hex(&jpeg_bytes));
+    assert_eq!(
+        fs::read(bundle.join(assets[0]["path"].as_str().unwrap())).unwrap(),
+        jpeg_bytes
+    );
+    assert_eq!(assets[1]["media_type"], "image/svg+xml");
+    assert_eq!(
+        assets[1]["sha256"],
+        sha256_hex(b"<?xml version=\"1.0\"?>\n<!-- ok -->\n<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")
+    );
+
+    let warnings = metadata["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 3, "{warnings:#?}");
+    for (idx, path) in ["/b.png", "/c.png", "/bad.svg"].iter().enumerate() {
+        assert_eq!(warnings[idx]["code"], "image_download_failed");
+        assert_eq!(warnings[idx]["url"], server.url(path));
+    }
+    assert!(parsed.body.contains(&server.url("/b.png")));
+    assert!(parsed.body.contains(&server.url("/c.png")));
+    assert!(parsed.body.contains(&server.url("/bad.svg")));
+}
+
+#[test]
 fn image_source_selection_dedupe_and_unused_candidates() {
     // Re-create with the actual port known through the Host header on the page request.
     let requested: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -51,7 +141,7 @@ fn image_source_selection_dedupe_and_unused_candidates() {
             }
             "/img/pic.webp" => Response::new(200)
                 .with_header("Content-Type", "image/webp")
-                .with_body(b"bytes-for-pic-webp".to_vec()),
+                .with_body(b"RIFF\x00\x00\x00\x00WEBPbytes-for-pic-webp".to_vec()),
             "/img/lazy.png"
             | "/img/large.png"
             | "/img/density2.png"
@@ -61,7 +151,13 @@ fn image_source_selection_dedupe_and_unused_candidates() {
             | "/img/lazyattr.png"
             | "/img/dup.png" => Response::new(200)
                 .with_header("Content-Type", "image/png")
-                .with_body(format!("bytes-for-{path}").into_bytes()),
+                .with_body(
+                    [
+                        b"\x89PNG\r\n\x1a\n".as_slice(),
+                        format!("bytes-for-{path}").as_bytes(),
+                    ]
+                    .concat(),
+                ),
             _ => Response::new(200)
                 .with_header("Content-Type", "image/png")
                 .with_body(format!("unexpected-{path}").into_bytes()),
@@ -155,8 +251,17 @@ fn image_source_selection_dedupe_and_unused_candidates() {
     let lazy_url = server.url("/img/lazy.png");
     let expected_lazy = format!("assets/lazy-{}.png", &sha256_hex(lazy_url.as_bytes())[..8]);
     assert_eq!(assets[0]["path"], expected_lazy);
-    assert_eq!(assets[0]["bytes"], "bytes-for-/img/lazy.png".len() as u64);
-    assert_eq!(assets[0]["sha256"], sha256_hex(b"bytes-for-/img/lazy.png"));
+    let lazy_bytes = [
+        b"\x89PNG\r\n\x1a\n".as_slice(),
+        b"bytes-for-/img/lazy.png".as_slice(),
+    ]
+    .concat();
+    assert_eq!(assets[0]["bytes"], lazy_bytes.len() as u64);
+    assert_eq!(assets[0]["sha256"], sha256_hex(&lazy_bytes));
+    assert_eq!(
+        fs::read(bundle.join(assets[0]["path"].as_str().unwrap())).unwrap(),
+        lazy_bytes
+    );
     assert_eq!(assets[0]["media_type"], "image/png");
     let pic_url = server.url("/img/pic.webp");
     assert_eq!(
@@ -196,10 +301,10 @@ fn image_media_type_acceptance_extension_precedence_and_redirects() {
         )),
         "/img/octet.png" => Response::new(200)
             .with_header("Content-Type", "application/octet-stream")
-            .with_body(b"octet-bytes".to_vec()),
+            .with_body(b"\x89PNG\r\n\x1a\noctet-bytes".to_vec()),
         "/img/no-type.jpg" => Response::new(200)
             .without_content_type()
-            .with_body(b"jpeg-bytes".to_vec()),
+            .with_body(b"\xFF\xD8\xFFjpeg-bytes".to_vec()),
         "/img/real.svg" => Response::new(200)
             .with_header("Content-Type", "image/svg+xml; charset=utf-8")
             .with_body(b"<svg>real</svg>".to_vec()),
@@ -212,7 +317,7 @@ fn image_media_type_acceptance_extension_precedence_and_redirects() {
         "/img/redir.png" => Response::redirect(302, "/cdn/final.webp"),
         "/cdn/final.webp" => Response::new(200)
             .with_header("Content-Type", "image/webp")
-            .with_body(b"webp-final".to_vec()),
+            .with_body(b"RIFF\x00\x00\x00\x00WEBPwebp-final".to_vec()),
         "/img/badredir.png" => Response::redirect(302, "ftp://example.com/image.png"),
         _ => Response::new(404).without_content_type(),
     });
@@ -254,13 +359,13 @@ fn image_media_type_acceptance_extension_precedence_and_redirects() {
             "/img/octet.png",
             "image/png",
             ".png",
-            b"octet-bytes".as_slice(),
+            b"\x89PNG\r\n\x1a\noctet-bytes".as_slice(),
         ),
         (
             "/img/no-type.jpg",
             "image/jpeg",
             ".jpg",
-            b"jpeg-bytes".as_slice(),
+            b"\xFF\xD8\xFFjpeg-bytes".as_slice(),
         ),
         (
             "/img/real.svg",
@@ -272,7 +377,7 @@ fn image_media_type_acceptance_extension_precedence_and_redirects() {
             "/img/redir.png",
             "image/webp",
             ".webp",
-            b"webp-final".as_slice(),
+            b"RIFF\x00\x00\x00\x00WEBPwebp-final".as_slice(),
         ),
     ];
     for (asset, (path, media_type, ext, bytes)) in assets.iter().zip(expectations.iter()) {
@@ -449,7 +554,8 @@ fn data_uri_srcset_candidate_is_saved_and_recorded() {
 
 #[test]
 fn unpadded_base64_data_uri_is_decoded() {
-    let data = b"unpadded-base64-data-image".to_vec();
+    let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+    data.extend_from_slice(b"unpadded-base64-data-image");
     let encoded = b64(&data);
     assert!(encoded.ends_with('='), "fixture must need padding");
     let uri = format!("data:image/png;base64,{}", encoded.trim_end_matches('='));
@@ -501,7 +607,7 @@ fn unpadded_base64_data_uri_is_decoded() {
 
 #[test]
 fn data_uris_blob_and_credentialed_sources_are_bounded_and_classified() {
-    let png_data = b"data-png-bytes".to_vec();
+    let png_data = b"\x89PNG\r\n\x1a\ndata-png-bytes".to_vec();
     let png_uri = format!("data:image/png;base64,{}", b64(&png_data));
     let svg_uri = "data:image/svg+xml,%3Csvg%3Edata-svg%3C/svg%3E".to_string();
     let plain_payload = b64(b"secret plain data payload");
@@ -537,7 +643,7 @@ fn data_uris_blob_and_credentialed_sources_are_bounded_and_classified() {
         }
         "/img/ok.png" => Response::new(200)
             .with_header("Content-Type", "image/png")
-            .with_body(b"http-ok-bytes".to_vec()),
+            .with_body(b"\x89PNG\r\n\x1a\nhttp-ok-bytes".to_vec()),
         "/secret.png" => Response::new(200)
             .with_header("Content-Type", "image/png")
             .with_body(b"secret".to_vec()),
@@ -699,7 +805,7 @@ fn image_fetches_obey_retry_policy_and_redirect_limits() {
             } else {
                 Response::new(200)
                     .with_header("Content-Type", "image/png")
-                    .with_body(b"flaky-image-bytes".to_vec())
+                    .with_body(b"\x89PNG\r\n\x1a\nflaky-image-bytes".to_vec())
             }
         }
         "/img/always503.png" => Response::new(503)
@@ -819,7 +925,7 @@ fn non_ascii_image_sources_are_resolved_without_panicking() {
         )),
         _ => Response::new(200)
             .with_header("Content-Type", "image/png")
-            .with_body(b"png-bytes".to_vec()),
+            .with_body(b"\x89PNG\r\n\x1a\npng-bytes".to_vec()),
     });
     let dir = TestDir::new("non-ascii-image");
     let dest = dir.join("dest");
@@ -938,7 +1044,10 @@ fn capture_page(server: &Server, dir: &TestDir) -> (CliRun, std::path::PathBuf) 
 
 #[test]
 fn image_media_type_aliases_are_accepted_and_canonicalized() {
-    let jpg_data_uri = format!("data:image/jpg;base64,{}", b64(b"data-jpg-bytes"));
+    let jpg_data_uri = format!(
+        "data:image/jpg;base64,{}",
+        b64(b"\xFF\xD8\xFFdata-jpg-bytes")
+    );
     let page = article_html(
         "Image Page",
         &format!(
@@ -950,9 +1059,9 @@ fn image_media_type_aliases_are_accepted_and_canonicalized() {
     let server = Server::new(move |req| {
         let (media_type, body): (&str, &[u8]) = match req.path.as_str() {
             "/page" => return Response::html(page.clone()),
-            "/img/a" => ("image/jpg", b"jpg-bytes"),
-            "/img/b" => ("image/pjpeg; charset=binary", b"pjpeg-bytes"),
-            "/img/c" => ("IMAGE/X-PNG", b"x-png-bytes"),
+            "/img/a" => ("image/jpg", b"\xFF\xD8\xFFjpg-bytes"),
+            "/img/b" => ("image/pjpeg; charset=binary", b"\xFF\xD8\xFFpjpeg-bytes"),
+            "/img/c" => ("IMAGE/X-PNG", b"\x89PNG\r\n\x1a\nx-png-bytes"),
             "/img/d" => ("image/svg", b"<svg></svg>"),
             _ => return Response::new(404).without_content_type(),
         };
@@ -1070,7 +1179,13 @@ fn consecutive_images_with_the_same_alt_keep_only_the_first() {
         )),
         path => Response::new(200)
             .with_header("Content-Type", "image/png")
-            .with_body(format!("bytes-for-{path}").into_bytes()),
+            .with_body(
+                [
+                    b"\x89PNG\r\n\x1a\n".as_slice(),
+                    format!("bytes-for-{path}").as_bytes(),
+                ]
+                .concat(),
+            ),
     });
     let dir = TestDir::new("theme-variant-images");
     let dest = dir.join("dest");
@@ -1165,7 +1280,13 @@ fn repeated_images_separated_only_by_textless_controls_keep_the_first_in_full_mo
         )),
         path => Response::new(200)
             .with_header("Content-Type", "image/png")
-            .with_body(format!("bytes-for-{path}").into_bytes()),
+            .with_body(
+                [
+                    b"\x89PNG\r\n\x1a\n".as_slice(),
+                    format!("bytes-for-{path}").as_bytes(),
+                ]
+                .concat(),
+            ),
     });
     let dir = TestDir::new("theme-variant-controls");
     let dest = dir.join("dest");

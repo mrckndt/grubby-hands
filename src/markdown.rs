@@ -283,48 +283,180 @@ fn resolve_broken_link<'a>(
         .map(|definition| (CowStr::from(definition.dest.clone()), CowStr::from("")))
 }
 
+/// Syntax form of a Markdown link for span-preserving rewriting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkSyntax {
+    /// Inline `[label](dest ...)`: replace `dest_span` for this occurrence only.
+    Inline,
+    /// Reference, collapsed, or shortcut link: replace shared definition `dest_span`.
+    Reference,
+    /// Autolink `<url>`: replace the whole `<...>` `construct_span`.
+    Autolink,
+}
+
+/// One Markdown link occurrence (never an image) with exact source spans.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LinkSpan {
+    /// Parser destination URL (entity-decoded; resolved through definitions).
+    pub url: String,
+    pub syntax: LinkSyntax,
+    /// Whole link construct span (`<...>` included for autolinks).
+    pub construct_span: Range<usize>,
+    /// Span to replace with a local target for inline/reference links: the destination
+    /// token (`<...>` included when angle-written) or the shared definition token.
+    pub dest_span: Option<Range<usize>>,
+}
+
 /// Destinations of every link in `markdown`, in document order: inline, reference,
 /// collapsed, shortcut, and autolinks, plus Markdown lines inside standalone JSX/MDX
 /// wrapper blocks. Image destinations, links in code, raw HTML anchors, and references
 /// without a definition are not links here.
 pub(crate) fn link_destinations(markdown: &str) -> Vec<String> {
+    scan_link_spans(markdown)
+        .into_iter()
+        .map(|link| link.url)
+        .collect()
+}
+
+/// Every Markdown link occurrence in document order with parser `url` and source spans
+/// derived from `markdown_structure` + reference resolution. Shares one link model with
+/// [`link_destinations`] so Link Following and attachment rewriting agree on links.
+pub(crate) fn scan_link_spans(markdown: &str) -> Vec<LinkSpan> {
     let structure = markdown_structure(markdown);
-    let mut links = Vec::new();
+    let mut found: Vec<(usize, usize, LinkSpan)> = Vec::new();
     for range in &structure.segments {
         let slice = &markdown[range.clone()];
         let mut resolve =
             |broken: BrokenLink<'_>| resolve_broken_link(&structure.definitions, broken);
-        let parser = Parser::new_with_broken_link_callback(slice, GFM, Some(&mut resolve));
-        for (event, event_range) in parser.into_offset_iter() {
-            let url = match event {
+        let mut events = Parser::new_with_broken_link_callback(slice, GFM, Some(&mut resolve))
+            .into_offset_iter();
+        let mut open: Vec<OpenLink> = Vec::new();
+        for (event, event_range) in events.by_ref() {
+            let abs_start = range.start + event_range.start;
+            let abs_end = range.start + event_range.end;
+            let opened = match event {
                 Event::Start(Tag::Link {
-                    link_type: LinkType::Inline | LinkType::Autolink,
-                    dest_url,
-                    ..
-                }) => dest_url.to_string(),
-                Event::Start(Tag::Link {
-                    link_type:
-                        LinkType::Reference
-                        | LinkType::ReferenceUnknown
-                        | LinkType::Collapsed
-                        | LinkType::CollapsedUnknown
-                        | LinkType::Shortcut
-                        | LinkType::ShortcutUnknown,
+                    link_type,
                     dest_url,
                     id,
                     ..
-                }) => structure
-                    .definitions
-                    .get(id.as_ref())
-                    .map(|definition| definition.dest.clone())
-                    .unwrap_or_else(|| dest_url.to_string()),
-                _ => continue,
+                }) => Some((DestinationKind::Link, link_type, dest_url, id)),
+                Event::Start(Tag::Image {
+                    link_type,
+                    dest_url,
+                    id,
+                    ..
+                }) => Some((DestinationKind::Image, link_type, dest_url, id)),
+                Event::End(TagEnd::Link | TagEnd::Image) => {
+                    let Some(link) = open.pop() else {
+                        continue;
+                    };
+                    if let Some(parent) = open.last_mut() {
+                        parent.children_end = parent.children_end.max(link.span.end);
+                    }
+                    if link.kind == DestinationKind::Link {
+                        let link_span = match link.link_type {
+                            LinkType::Inline => {
+                                inline_token_span(markdown, link.children_end..link.span.end).map(
+                                    |dest_span| LinkSpan {
+                                        url: link.url.clone(),
+                                        syntax: LinkSyntax::Inline,
+                                        construct_span: link.span.clone(),
+                                        dest_span: Some(dest_span),
+                                    },
+                                )
+                            }
+                            LinkType::Autolink => Some(LinkSpan {
+                                url: link.url.clone(),
+                                syntax: LinkSyntax::Autolink,
+                                construct_span: link.span.clone(),
+                                dest_span: None,
+                            }),
+                            LinkType::Reference
+                            | LinkType::ReferenceUnknown
+                            | LinkType::Collapsed
+                            | LinkType::CollapsedUnknown
+                            | LinkType::Shortcut
+                            | LinkType::ShortcutUnknown => {
+                                let definition =
+                                    structure.definitions.get(&link.id).or_else(|| {
+                                        structure.definitions.iter().find_map(|(key, def)| {
+                                            key.eq_ignore_ascii_case(&link.id).then_some(def)
+                                        })
+                                    });
+                                let dest_span = definition.and_then(|definition| {
+                                    definition_token_span(markdown, definition.span.clone())
+                                });
+                                Some(LinkSpan {
+                                    url: link.url.clone(),
+                                    syntax: LinkSyntax::Reference,
+                                    construct_span: link.span.clone(),
+                                    dest_span,
+                                })
+                            }
+                            _ => None,
+                        };
+                        if let Some(record) = link_span {
+                            let order_start = link.span.start;
+                            found.push((order_start, found.len(), record));
+                        }
+                    }
+                    None
+                }
+                _ => {
+                    if let Some(parent) = open.last_mut() {
+                        parent.children_end = parent.children_end.max(abs_end);
+                    }
+                    None
+                }
             };
-            links.push((range.start + event_range.start, url));
+            if let Some((kind, link_type, url, id)) = opened {
+                open.push(OpenLink {
+                    kind,
+                    link_type,
+                    url: url.to_string(),
+                    id: id.to_string(),
+                    children_end: abs_start + 1,
+                    span: abs_start..abs_end,
+                });
+            }
         }
     }
-    links.sort_by_key(|(start, _)| *start);
-    links.into_iter().map(|(_, url)| url).collect()
+    found.sort_by_key(|(start, seq, _)| (*start, *seq));
+    found.into_iter().map(|(_, _, link)| link).collect()
+}
+
+/// Destination token span in an inline link tail (`...](dest "title")`), located by
+/// syntax boundaries alone so entity-escaped destinations keep exact spans.
+fn inline_token_span(markdown: &str, search: Range<usize>) -> Option<Range<usize>> {
+    let text = markdown.get(search.clone())?;
+    let opener = search.start + text.find("](")? + 2;
+    token_span_after(markdown, opener..search.end)
+}
+
+/// Destination token span in a reference definition `[id]: dest "title"`.
+fn definition_token_span(markdown: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let text = markdown.get(span.clone())?;
+    let after_colon = span.start + text.find("]:")? + 2;
+    token_span_after(markdown, after_colon..span.end)
+}
+
+/// Span of the destination token at the start of `markdown[window]` after whitespace,
+/// angle brackets included when angle-written. Empty tokens return `None`.
+fn token_span_after(markdown: &str, window: Range<usize>) -> Option<Range<usize>> {
+    let text = markdown.get(window.clone())?;
+    let start = window.start + (text.len() - text.trim_start().len());
+    let rest = markdown.get(start..window.end)?;
+    if let Some(bracketed) = rest.strip_prefix('<') {
+        let end = destination_token_len(bracketed, true);
+        bracketed
+            .get(end..)
+            .is_some_and(|tail| tail.starts_with('>'))
+            .then(|| start..start + end + 2)
+    } else {
+        let end = destination_token_len(rest, false);
+        (end > 0).then(|| start..start + end)
+    }
 }
 
 /// What a Markdown destination belongs to.
@@ -1017,6 +1149,100 @@ After [also outer][inside].
             "---\n\nBody\n",
         );
         assert!(rendered.ends_with(expected), "{rendered}");
+    }
+
+    #[test]
+    fn link_spans_cover_forms_entities_spans_and_document_order() {
+        let source = "[first](https://x/one.pdf \"T\") and [two][r] then <https://x/auto.pdf#page=3>\n\
+                     [ent](https://x/e?a=1&amp;b=2) [ang](<https://x/angle.pdf>) [![im](i.png)](outer.pdf)\n\
+                     [col][] [short] [missing][nope] ![img][r] <a href=\"https://x/raw.pdf\">raw</a>\n\
+                     `<https://x/code.pdf>` <a@b.example>\n\n\
+                     [r]: https://x/ref.pdf \"Ref\"\n\
+                     [col]: /col.pdf\n\
+                     [short]: https://x/short.pdf\n\n\
+                     <Frame>\n[frame](https://x/frame.pdf)\n</Frame>\n\n\
+                     <div>\n[rawdiv](https://x/div.pdf)\n</div>\n";
+        let spans = scan_link_spans(source);
+        let urls: Vec<&str> = spans.iter().map(|s| s.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://x/one.pdf",
+                "https://x/ref.pdf",
+                "https://x/auto.pdf#page=3",
+                "https://x/e?a=1&b=2",
+                "https://x/angle.pdf",
+                "outer.pdf",
+                "/col.pdf",
+                "https://x/short.pdf",
+                "https://x/frame.pdf",
+            ],
+            "{spans:#?}"
+        );
+
+        // Inline with title: dest_span is just the URL token, construct_span is whole construct.
+        assert_eq!(spans[0].syntax, LinkSyntax::Inline);
+        assert_eq!(
+            &source[spans[0].construct_span.clone()],
+            "[first](https://x/one.pdf \"T\")"
+        );
+        assert_eq!(
+            spans[0].dest_span.as_ref().map(|s| &source[s.clone()]),
+            Some("https://x/one.pdf")
+        );
+
+        // Reference link points at its definition token span.
+        let r_ref = &spans[1];
+        assert_eq!(r_ref.syntax, LinkSyntax::Reference);
+        assert_eq!(
+            r_ref.dest_span.as_ref().map(|s| &source[s.clone()]),
+            Some("https://x/ref.pdf")
+        );
+
+        // Autolink: whole <...> construct span.
+        assert_eq!(spans[2].syntax, LinkSyntax::Autolink);
+        assert_eq!(spans[2].dest_span, None);
+        assert_eq!(
+            &source[spans[2].construct_span.clone()],
+            "<https://x/auto.pdf#page=3>"
+        );
+
+        // Entity-escaped inline destination: span found by syntax boundaries.
+        assert_eq!(
+            spans[3].dest_span.as_ref().map(|s| &source[s.clone()]),
+            Some("https://x/e?a=1&amp;b=2")
+        );
+
+        // Angle inline destination span includes angle brackets.
+        assert_eq!(
+            spans[4].dest_span.as_ref().map(|s| &source[s.clone()]),
+            Some("<https://x/angle.pdf>")
+        );
+
+        // Nested image inside link does not confuse outer destination lookup.
+        assert_eq!(
+            spans[5].dest_span.as_ref().map(|s| &source[s.clone()]),
+            Some("outer.pdf")
+        );
+
+        // Shared definition used twice produces one dest_span in two occurrences.
+        let shared = "[a][id] [b][id]\n\n[id]: https://x/shared.pdf#page=1\n";
+        let shared_spans = scan_link_spans(shared);
+        assert_eq!(shared_spans.len(), 2);
+        assert_eq!(shared_spans[0].dest_span, shared_spans[1].dest_span);
+        assert_eq!(
+            shared_spans[0]
+                .dest_span
+                .as_ref()
+                .map(|s| &shared[s.clone()]),
+            Some("https://x/shared.pdf#page=1")
+        );
+
+        // link_destinations agrees with scanner url sequence on the same source.
+        assert_eq!(
+            link_destinations(source),
+            urls.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
     }
 
     #[test]

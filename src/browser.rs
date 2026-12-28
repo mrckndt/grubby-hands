@@ -21,6 +21,7 @@ use crate::config::BrowserEngine;
 use crate::error::{InstallError, InstallStage};
 use crate::http::{RequestKind, Scheduler};
 use crate::policy::{self, ChallengeHeader};
+use crate::util::{is_html_media_type, media_type_essence};
 
 /// Fixed internal post-load settle bound; on expiry the current DOM is captured.
 const SETTLE_BOUND: Duration = Duration::from_millis(2_000);
@@ -322,6 +323,61 @@ fn select_current_document_response<'a>(
     select_final_navigation_response(responses, page_url).or_else(|| responses.last())
 }
 
+/// Navigation disposition used to decide whether a tracked non-HTML response is a
+/// file/download navigation rather than a page DOM capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GotoDisposition {
+    Succeeded,
+    DownloadAborted,
+    OtherError,
+}
+
+fn is_download_abort_error(err: &PlaywrightError) -> bool {
+    let text = err.to_string().to_ascii_lowercase();
+    text.contains("err_aborted") || text.contains("download is starting")
+}
+
+fn is_non_http_url_string(value: &str) -> bool {
+    Url::parse(value)
+        .map(|url| !matches!(url.scheme(), "http" | "https"))
+        .unwrap_or(false)
+}
+
+/// Build non-DOM browser data from the last tracked non-HTML main-frame response when
+/// navigation aborted into a download or landed on a non-HTTP viewer URL. Missing or
+/// HTML content types never produce non-DOM data (page policy keeps handling them).
+fn non_dom_browser_data(
+    disposition: GotoDisposition,
+    page_url: &str,
+    responses: &[NavigationResponse],
+) -> Option<BrowserCaptureData> {
+    match disposition {
+        GotoDisposition::DownloadAborted => {}
+        GotoDisposition::Succeeded if is_non_http_url_string(page_url) => {}
+        GotoDisposition::Succeeded | GotoDisposition::OtherError => return None,
+    }
+    let candidate = select_current_document_response(responses, page_url)?;
+    let essence = candidate
+        .content_type
+        .as_deref()
+        .map(media_type_essence)
+        .unwrap_or_default();
+    if essence.is_empty() || is_html_media_type(&essence) {
+        return None;
+    }
+    let url = Url::parse(&candidate.url).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    Some(BrowserCaptureData {
+        final_url: candidate.url.clone(),
+        http_status: Some(candidate.status),
+        content_type: candidate.content_type.clone(),
+        challenge_header: candidate.challenge_header,
+        dom: String::new(),
+    })
+}
+
 /// Poll DOM serialization until it is stable, a navigation-induced transient error
 /// clears, or `deadline` expires. On expiry after an earlier attempt, make one final
 /// bounded serialization so DOM changes from the last polling interval are kept.
@@ -417,7 +473,18 @@ async fn capture_in_context(
         .await;
     let goto_response = match goto_result {
         Ok(response) => response,
-        Err(err) => return Err(capture_failed("navigation through load failed", err)),
+        Err(err) => {
+            let disposition = if is_download_abort_error(&err) {
+                GotoDisposition::DownloadAborted
+            } else {
+                GotoDisposition::OtherError
+            };
+            let responses = lock_navigation_responses(&tracked_responses).clone();
+            if let Some(data) = non_dom_browser_data(disposition, &page.url(), &responses) {
+                return Ok(data);
+            }
+            return Err(capture_failed("navigation through load failed", err));
+        }
     };
     if let Some(response) = &goto_response {
         let mut guard = lock_navigation_responses(&tracked_responses);
@@ -432,6 +499,16 @@ async fn capture_in_context(
         }
     }
 
+    // A non-HTTP viewer URL (for example Chromium's PDF viewer) after a tracked non-HTML
+    // response yields the tracked response directly without serializing viewer DOM.
+    if let Some(data) = non_dom_browser_data(
+        GotoDisposition::Succeeded,
+        &page.url(),
+        &lock_navigation_responses(&tracked_responses),
+    ) {
+        return Ok(data);
+    }
+
     // After load: wait for network idle and DOM stability up to the fixed settle bound.
     let deadline = Instant::now() + SETTLE_BOUND;
     let _ = tokio::time::timeout(
@@ -443,6 +520,9 @@ async fn capture_in_context(
 
     let page_url = page.url();
     let responses = lock_navigation_responses(&tracked_responses).clone();
+    if let Some(data) = non_dom_browser_data(GotoDisposition::Succeeded, &page_url, &responses) {
+        return Ok(data);
+    }
     let final_response = select_current_document_response(&responses, &page_url);
     let final_url = if page_url.is_empty() {
         final_response
@@ -921,5 +1001,128 @@ mod tests {
         );
         server.join().expect("fixture thread");
         backend.close().await;
+    }
+
+    #[test]
+    fn non_dom_browser_data_handles_download_abort_and_viewer_urls_for_c28() {
+        let pdf_response = NavigationResponse {
+            url: "https://example.com/files/doc.pdf".to_string(),
+            status: 200,
+            content_type: Some("application/pdf; charset=binary".to_string()),
+            challenge_header: None,
+        };
+        let responses = vec![pdf_response.clone()];
+
+        // goto download-abort error after tracked 200 application/pdf -> non-DOM outcome with HTTP response URL.
+        let abort_err = PlaywrightError::ProtocolError(
+            "net::ERR_ABORTED at https://example.com/files/doc.pdf".to_string(),
+        );
+        assert!(is_download_abort_error(&abort_err));
+        let by_abort = non_dom_browser_data(
+            GotoDisposition::DownloadAborted,
+            "https://example.com/files/doc.pdf",
+            &responses,
+        )
+        .expect("abort non-dom data");
+        assert_eq!(by_abort.final_url, "https://example.com/files/doc.pdf");
+        assert_eq!(by_abort.http_status, Some(200));
+        assert!(by_abort.dom.is_empty());
+
+        // Viewer page.url() on chrome-extension:// with tracked 200 application/pdf -> response.url, not extension URL.
+        let by_viewer = non_dom_browser_data(
+            GotoDisposition::Succeeded,
+            "chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/index.html",
+            &responses,
+        )
+        .expect("viewer non-dom data");
+        assert_eq!(by_viewer.final_url, "https://example.com/files/doc.pdf");
+        assert!(urls_match_ignoring_fragment(
+            &by_viewer.final_url,
+            "https://example.com/files/doc.pdf"
+        ));
+
+        // Non-abort goto failure -> None (never turn ordinary navigation failure into refetch).
+        assert!(
+            non_dom_browser_data(
+                GotoDisposition::OtherError,
+                "https://example.com/files/doc.pdf",
+                &responses
+            )
+            .is_none()
+        );
+        // Plain HTTP page URL on successful goto -> None.
+        assert!(
+            non_dom_browser_data(
+                GotoDisposition::Succeeded,
+                "https://example.com/files/doc.pdf",
+                &responses
+            )
+            .is_none()
+        );
+
+        // Tracked non-2xx and challenge header flow through policy BEFORE NonHtmlSeed (fail before refetch).
+        let not_found = vec![NavigationResponse {
+            status: 404,
+            ..pdf_response.clone()
+        }];
+        let data_404 = non_dom_browser_data(
+            GotoDisposition::DownloadAborted,
+            "https://example.com/files/doc.pdf",
+            &not_found,
+        )
+        .unwrap();
+        let err_404 = policy::validate_browser_data(data_404, true)
+            .unwrap_err()
+            .to_entry_error();
+        assert_eq!(err_404.code, crate::error::EntryErrorCode::HttpStatus);
+        assert_eq!(err_404.http_status, Some(404));
+
+        let chal = vec![NavigationResponse {
+            challenge_header: Some(ChallengeHeader {
+                name: "cf-mitigated",
+                value: "challenge",
+            }),
+            ..pdf_response.clone()
+        }];
+        let data_chal = non_dom_browser_data(
+            GotoDisposition::DownloadAborted,
+            "https://example.com/files/doc.pdf",
+            &chal,
+        )
+        .unwrap();
+        let err_chal = policy::validate_browser_data(data_chal, true)
+            .unwrap_err()
+            .to_entry_error();
+        assert_eq!(err_chal.code, crate::error::EntryErrorCode::BotChallenge);
+
+        // Tracked missing content type does NOT produce non-DOM data: page policy path keeps working.
+        let no_ct = vec![NavigationResponse {
+            content_type: None,
+            ..pdf_response.clone()
+        }];
+        assert!(
+            non_dom_browser_data(
+                GotoDisposition::Succeeded,
+                "chrome-extension://abc/viewer.html",
+                &no_ct
+            )
+            .is_none()
+        );
+        let html_ct = vec![NavigationResponse {
+            content_type: Some("text/html".to_string()),
+            ..pdf_response
+        }];
+        assert!(
+            non_dom_browser_data(
+                GotoDisposition::DownloadAborted,
+                "https://example.com/x",
+                &html_ct
+            )
+            .is_none()
+        );
+
+        assert!(!is_download_abort_error(&PlaywrightError::LaunchFailed(
+            "timeout".to_string()
+        )));
     }
 }

@@ -302,7 +302,7 @@ fn markdown_seed_follows_links_and_writes_discovered_list() {
     const MARKDOWN: &str = "---\ntitle: \"Markdown Seed\"\n---\n\n# Markdown Seed\n\n\
         This served Markdown page links [the next page](next) and a [reference page][ref], \
         and includes ![Diagram](diagram.png).\n\n[ref]: /ref\n";
-    let image = b"markdown-diagram-bytes".to_vec();
+    let image = b"\x89PNG\r\n\x1a\nmarkdown-diagram-bytes".to_vec();
     let server = Server::new(move |req| match req.path.as_str() {
         "/md" => Response::new(200)
             .with_header("Content-Type", "text/markdown; charset=utf-8")

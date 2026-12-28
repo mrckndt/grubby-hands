@@ -26,6 +26,8 @@ pub(crate) enum ExtractionMode {
     FallbackFull,
     /// The site served Markdown; it is kept as written.
     SourceMarkdown,
+    /// A non-page file saved directly from an explicit Seed URL as `raw.<ext>`.
+    SourceDocument,
 }
 
 /// Discovered page metadata.

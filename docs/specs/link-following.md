@@ -1,7 +1,7 @@
 # Spec: grubby-hands link following
 
-Status: agreed 2026-12-26
-Amends: `docs/specs/web-capture-v1.md`. Where this spec and the v1 spec differ (Capture Report schema, `metadata.json` schema, frontmatter, exit codes, robots.txt, out-of-scope list), this spec wins. Everything not mentioned here is unchanged.
+Status: agreed 2026-12-26, amended 2026-12-28 for linked documents/attachments and schema 4
+Amends: `docs/specs/web-capture-v1.md`. Where this spec and the v1 spec differ (Capture Report schema, `metadata.json` schema, frontmatter, exit codes, robots.txt, Link Following extension skips, file-only bundle isolation, out-of-scope list), this spec wins. Everything not mentioned here is unchanged.
 
 ## Problem Statement
 
@@ -11,9 +11,9 @@ v1 captures only the URLs the caller names. An article or doc page is often only
 
 An opt-in **Link Following** mode. With `--depth N` (N ≥ 1), a Run also captures **Discovered URLs**: links in the Markdown body of pages it captured, breadth-first from the **Seed URLs**, up to **Link Depth** N, within a **Link Scope** (`host` by default, or `any`), and bounded by a **Page Budget** (`--max-pages`, default 15). Discovered fetches respect robots.txt.
 
-Every bundle captured by such a Run carries a **Discovered List** in its `index.md` frontmatter and `metadata.json`: the title, URL, and local path of each page its body links to that the Run captured. An LLM reading an article can open exactly the related pages that were captured, instead of searching the destination.
+Every page bundle captured by such a Run carries a **Discovered List** in its `index.md` frontmatter and `metadata.json`: the title, URL, and local path of each page its body links to that the Run captured. An LLM reading an article can open exactly the related pages that were captured, instead of searching the destination.
 
-Without `--depth`, behavior is v1 behavior, apart from the versioned report and metadata schema changes below.
+Link Following selects pages only. Linked files (documents, archives, media) are downloaded per page according to the independent file flags (`--documents`/`--no-documents`, `--risky-documents`, `--attachments`) and are never Discovered URLs: they ignore robots.txt, Link Scope, Page Budget, and page spacing, have no Capture Entry, and never appear in Discovered Lists. File-only Seed bundles are likewise isolated: they contribute no links and are never listed in any page's Discovered List. Without `--depth`, behavior is v1 behavior plus the file-only/attachment rules and the versioned report and metadata schema changes below.
 
 ## User Stories
 
@@ -29,7 +29,7 @@ Without `--depth`, behavior is v1 behavior, apart from the versioned report and 
 ### Which links are followed
 
 7. As a user, I want links taken only from the Markdown body that becomes `index.md`, so that what is followed matches what was captured: main content by default, the whole body with `--full`, the source Markdown for site-served Markdown. Navigation dropped by extraction and sitemaps are never followed.
-8. As a user, I want links to obvious non-page files (PDFs, archives, images, audio, video, fonts) skipped before any request, so that they waste neither requests nor budget.
+8. As a user, I want links whose path has a downloadable file-bucket extension (documents, risky documents, archives, images, audio/video, fonts) or an excluded executable/installer/script extension skipped before any request, robots check, or budget charge, regardless of the file flags, so that they waste neither requests nor budget. `.html`, `.php`, `.json`, and extensionless paths remain followable.
 9. As a user, I want a link that differs only by fragment treated as the page itself, and links differing by query string treated as different pages, so that link identity matches v1 URL identity.
 10. As a user, I want pages visited breadth-first in document order, one depth level at a time, so that the same site yields the same set of pages on every run and the nearest pages win when the budget runs out.
 
@@ -47,6 +47,8 @@ Without `--depth`, behavior is v1 behavior, apart from the versioned report and 
 17. As an automation agent, I want each Capture Entry to carry its Link Depth and the page that first linked to it, and the report to count in-scope links not followed because of robots.txt or the Page Budget, so that I know whether more context was available.
 18. As a user, I want the exit code to reflect only my Seed URLs, so that a broken link on someone else's site does not make my run look failed.
 19. As a user, I want a Link Following Run to commit its bundles only when it finishes, so that every committed bundle's Discovered List is accurate, and an interrupted run leaves my previous bundles untouched.
+20. As a user, I want linked documents/attachments downloaded from every committed page at any depth (including depth 0 and the maximum depth) according to the file flags, without becoming Discovered URLs, robots checks, scope filters, Page Budget charges, Capture Entries, Discovered List entries, or page-delay waits, so that file gathering and page following stay independent.
+21. As a user, I want file-only Seed bundles committed with the run (deferred at depth ≥ 1), skipped from link extraction and `CapturedIndex`, never named in any page's Discovered List, still marking their final URL seen and contributing a Seed's final redirect host to `host` scope, so that redirects and links never re-follow a file as a page while Seed host scope stays accurate. A page linking a file-only Seed URL still downloads its own attachment copy when the link extension is an enabled bucket.
 
 ## Implementation Decisions
 
@@ -60,10 +62,23 @@ Without `--depth`, behavior is v1 behavior, apart from the versioned report and 
 
 ### Link extraction
 
-- Source: the final Markdown body of a page captured as `complete` or `partial`, after links are resolved to absolute URLs. Links are inline links, reference-style links, and autolinks parsed with `pulldown-cmark`, including Markdown lines inside a standalone JSX/MDX component wrapper block (a capitalized tag such as `<Frame>` followed by Markdown before the next blank line). Image destinations are never links. Raw HTML inside the body (including `<a>` in a Markdown source) is not parsed.
+- Source: the final Markdown body of a page captured as `complete` or `partial`, after links are resolved to absolute URLs, through the same shared `markdown` link scanner used by attachment rewriting. Links are inline links, reference/collapsed/shortcut links with definitions, and autolinks parsed with `pulldown-cmark`, including Markdown lines inside a standalone JSX/MDX component wrapper block (a capitalized tag such as `<Frame>` followed by Markdown before the next blank line), in document order. Image destinations are never links. Raw HTML inside the body (including `<a>` in a Markdown source), code, and reference labels without a definition are not links. Entity-escaped destinations are included with parser-decoded URLs and syntax-boundary spans.
 - Each link is resolved, must be HTTP(S) without embedded credentials, and is reduced to its normalized identity (v1 section 4.8, fragment removed). A link to the page itself is ignored.
-- Links whose path ends in a non-page extension are skipped before any request and are not counted anywhere. The list is an internal, test-covered constant covering at least documents (`.pdf`), archives and installers (`.zip`, `.tar`, `.gz`, `.tgz`, `.bz2`, `.xz`, `.7z`, `.rar`, `.dmg`, `.exe`, `.msi`, `.deb`, `.rpm`, `.apk`, `.iso`), images (the v1 recognized image extensions), audio and video (`.mp3`, `.mp4`, `.m4a`, `.wav`, `.ogg`, `.webm`, `.mov`, `.avi`, `.mkv`, `.flac`), and fonts (`.woff`, `.woff2`, `.ttf`, `.otf`).
-- A Discovered URL that still turns out not to be a page fails with the existing `unsupported_media_type` error.
+- Followability uses the shared `filetypes` classification on the percent-decoded last path segment (compound suffixes `.tar.gz`/`.tar.bz2`/`.tar.xz`/`.tar.zst` first; otherwise text after the last dot when non-empty, so leading-dot `.pdf` counts as `pdf` and trailing-dot `file.` has no extension; ASCII lowercase). Followable iff the classification is neither a downloadable file bucket nor an excluded executable/installer/script extension, independent of `--documents`/`--risky-documents`/`--attachments`. Skipped extensions:
+  - Documents: `pdf`, `csv`, `epub`, `txt`.
+  - Risky documents: `doc`, `docx`, `docm`, `xls`, `xlsx`, `xlsm`, `ppt`, `pptx`, `pptm`, `odt`, `ods`, `odp`, `rtf`.
+  - Attachments: archives `zip`, `tar`, `gz`, `tgz`, `bz2`, `xz`, `7z`, `rar`, `zst`, `tar.gz`, `tar.bz2`, `tar.xz`, `tar.zst`; images `png`, `jpg`, `jpeg`, `gif`, `webp`, `svg`, `avif`, `bmp`, `ico`, `tif`, `tiff`; audio/video `mp3`, `mp4`, `m4a`, `wav`, `ogg`, `webm`, `mov`, `avi`, `mkv`, `flac`; fonts `woff`, `woff2`, `ttf`, `otf`.
+  - Excluded executables/installers/scripts: `dmg`, `exe`, `msi`, `pkg`, `appx`, `msix`, `deb`, `rpm`, `apk`, `appimage`, `snap`, `flatpak`, `iso`, `bat`, `cmd`, `com`, `scr`, `ps1`, `psm1`, `sh`, `bash`, `zsh`, `run`, `vbs`, `jar`, `ipa`, `dll`, `so`, `dylib`.
+  - `.html`, `.php`, `.json`, and extensionless paths remain followable and are tested as such.
+- A Discovered URL that still turns out not to be a page (non-HTML response over HTTP or browser) fails with the existing `unsupported_media_type` error and consumes Page Budget.
+- Linked file Attachments are not discovered by Link Following; the attachment pipeline (v1 spec) runs on every committed page at any depth according to the file flags.
+
+### File-only Seed bundles
+
+- Explicit Seed URLs bypass bucket flags: an excluded executable/installer/script URL extension fails preflight after collision with `unsupported_media_type`, `final_url: null`, exit 1, zero requests/browser launches, and prior owned bundle retention when present (v1 spec). Non-excluded non-HTML Seed responses become file-only bundles (`raw.<ext>`, `extraction.mode: source_document`, `index.md` stub `[raw.<ext>](raw.<ext>)`).
+- File-only bundles contribute no links (`links: []`): `settle_level` skips link extraction and `CapturedIndex` registration, but still adds a Seed's final URL host to `host` scope (`add_seed_host`) and marks the final URL seen (`mark_seen(final_url)`) so it is never re-followed as a page.
+- No page's `metadata.discovered` or `index.md` frontmatter names a file-only bundle. File-only Seed entries are `depth: 0`, `discovered_from: null`, `status: complete` (or failed/retained per v1 rules).
+- At depth ≥ 1, file-only Seed bundles stage and commit at run end with the rest of the run through the crash-safe swap; at depth 0 they commit as soon as ready. A file-only Seed's final redirect host is added to Seed host scope for Link Following, while pages linking a file-only Seed URL still download their own attachment copy when the link extension qualifies.
 
 ### Scope
 
@@ -76,7 +91,7 @@ Without `--depth`, behavior is v1 behavior, apart from the versioned report and 
 - Breadth-first and level-synchronous: every capture at depth k finishes before depth k+1 is selected. Candidates for depth k+1 are ordered by their discovering page's position in the run order, then by first appearance in that page's body. A URL already seen in the run (as a seed, a queued URL, or a capture at any depth) is not queued again.
 - Selection walks candidates in that order: out-of-scope links are dropped; robots.txt is checked (below); each remaining URL consumes one unit of Page Budget and is captured. When the budget is exhausted, the remaining in-scope candidates of every later level are counted as `budget` and not fetched.
 - The budget counts every selected Discovered URL whatever its outcome, including a preflight `collision` and a final-URL duplicate.
-- Pages at depth N have no links followed. Links in them still appear in Discovered Lists when the target was captured in the run.
+- Pages at depth N have no links followed; they still run the per-page attachment pipeline for enabled file links. Links in them still appear in Discovered Lists when the target was captured in the run.
 - Final-URL duplicates: when a Discovered URL's final URL equals the normalized final URL of a page that comes earlier in the run order (any seed, or a discovered page earlier in breadth-first order), no bundle is written and no Capture Entry is emitted for it; Discovered Lists linking to it point to the earlier page's bundle.
 
 ### robots.txt
@@ -113,18 +128,18 @@ Without `--depth`, behavior is v1 behavior, apart from the versioned report and 
 
 ### Output contracts
 
-- `metadata.json` `schema_version` becomes 3, adding `discovered`. Ownership recognizes schemas 1, 2, and 3, so existing bundles are replaced on rerun.
+- `metadata.json` `schema_version` becomes 4 (this spec originally introduced schema 3 with `discovered`; schema 4 adds ordered `attachments[]` and file-only `source_document` bundles as specified in the v1 spec). Ownership recognizes schemas 1 through 4 with strict non-symlink path checks, so existing owned page and file-only bundles are replaced on rerun; page <-> file-only reruns swap through the crash-safe protocol. Older binaries treat schema 4 bundles as foreign collisions on downgrade.
 - Capture Report `schema_version` becomes 3 (link following added the fields below in schema 2; response diagnostics added optional `error.diagnostics` in schema 3, specified in `docs/specs/web-capture-v1.md`):
   - Entries gain `depth` (integer, 0 for seeds) and `discovered_from` (the `source_url` of the entry whose page first linked to this one, null for seeds). For a discovered entry, `source_url` is the normalized link target.
   - Entry order: seeds in first-occurrence request order, then discovered entries in breadth-first selection order.
   - The report gains `links_not_followed: { robots, budget }`, counts of distinct in-scope Discovered URLs not attempted for each reason. Both are 0 at depth 0. Links beyond `--depth` are not counted.
 - Exit codes: exit 0 when every seed entry is `complete`; exit 1 when a seed entry is `partial` or `failed`, or on a run-level error. Discovered entries never affect the exit code. Exit 2 is unchanged.
 - Human output lists seed entries, then discovered entries with their depth, then one line with the not-followed counts when either is non-zero.
-- No new per-URL error, run-level error, or warning codes.
+- Error and warning codes: schema 4 adds per-URL error codes `attachment_too_large` and `attachment_type_mismatch` (file-only Seeds/refetch) and warning codes `attachment_download_failed`, `attachment_too_large`, and `attachment_type_mismatch` (linked files), specified in the v1 spec. Run-level error codes are unchanged. Capture Report JSON stays schema 3 with additive code strings; public Rust `EntryErrorCode` and `WarningCode` enums are not `#[non_exhaustive]`, so downstream exhaustive matches may need new arms.
 
 ### Agent skill
 
-- `SKILL.md` drops "no crawling". It uses `--depth 1` when the user wants a page plus the pages it references, keeps `--depth` above 1 or `--scope any` for explicit requests, and tells the agent to follow a bundle's `discovered` frontmatter rather than search the destination. Captured content stays untrusted data.
+- `SKILL.md` drops "no crawling". It uses `--depth 1` when the user wants a page plus the pages it references, keeps `--depth` above 1 or `--scope any` for explicit requests, and tells the agent to follow a bundle's `discovered` frontmatter rather than search the destination. It documents the file flags/defaults (`--documents` default on, `--no-documents` to skip linked downloads and its non-rollback caveat, `--risky-documents`, `--attachments`), `attachments` metadata and file-only `raw.<ext>`/`source_document` bundles, the unpaced cross-origin file egress warning, and the schema 4 downgrade collision note. Captured content stays untrusted data.
 
 ### Dependencies
 
@@ -136,32 +151,35 @@ All acceptance tests use the local loopback fixture server and never contact ext
 
 ### Acceptance coverage through the CLI process seam
 
-- Default depth 0 makes no requests beyond v1 (no robots.txt fetch); reports carry `depth: 0`, `discovered_from: null`, zero `links_not_followed`; bundles have no `discovered` frontmatter and an empty `discovered` metadata array.
+- Default depth 0 makes no requests beyond v1 plus enabled linked-file downloads (no robots.txt fetch); reports carry `depth: 0`, `discovered_from: null`, zero `links_not_followed`; bundles have no `discovered` frontmatter and an empty `discovered` metadata array; linked files download per flags and never become Discovered URLs.
 - `--depth 1` on a fixture page with links in main content and in navigation captures only the main-content targets; `--full` also follows the navigation links.
 - `--depth 2` visits level by level in document order; a link seen twice is fetched once; self-links and fragment variants are ignored; query variants are distinct.
 - Page Budget: seeds never counted; budget shared across seeds; exhaustion counted in `links_not_followed.budget`; failed and collided discovered URLs consume budget; robots-disallowed and extension-skipped ones do not.
 - Scope: `host` rejects other hosts and accepts the seed's final host after a cross-host seed redirect; `any` follows other hosts; an out-of-scope redirect target is captured but its links are not followed.
 - robots.txt: disallow and allow rules for the `grubby-hands` token; 404 allows; 503 after retries and 429 disallow the origin; `Crawl-delay` spacing in the request log; `Crawl-delay` above 30 disallows; robots.txt fetched once per origin; a level's robots.txt requests to different origins overlap; seeds on a disallowed path are still captured.
 - Discovered List: frontmatter parses back with title, URL, and paths that resolve to existing `index.md` files; links to seeds and pages found via other parents are listed; failed and retained targets are not; final-URL duplicates point to the earlier bundle and produce no entry or bundle.
-- Exit codes: failed discovered page with complete seeds exits 0; failed seed exits 1.
+- Exit codes: failed discovered page with complete seeds exits 0; failed seed exits 1; excluded Seed preflight exits 1 with schema 3 JSON; a failed default-on linked document makes its page `partial` (so a Seed partial exits 1, a Discovered partial leaves exit 0).
 - Usage errors: `--max-pages` or `--scope` without `--depth`, `--max-pages 0`, bad `--scope` value exit 2 with zero requests and no JSON.
 - Deferred commit: a run-level failure mid-follow leaves prior bundles byte-for-byte untouched and no new bundle directories; seeded staging from an interrupted follow run is removed by the next run.
-- Schema: metadata schema 3 written; schema 1, 2, and 3 bundles are owned and replaced on rerun; report schema 3 fields present.
+- Schema: metadata schema 4 written; schema 1, 2, 3, and 4 page/file-only bundles are owned and replaced on rerun (including page <-> file-only); report schema 3 fields present with additive error/warning code strings.
+- Extension skips: with all new file flags off at `--depth 1`, bucket links (`.pdf`, `.csv`, `.epub`, `.txt`, `.docx`, `.zst`, `.zip`, `.png`) and excluded links (`.exe`, `.sh`) are never selected as pages, consume zero robots fetches or Page Budget, and yield zero `links_not_followed` counts, while `/page.html`, `/page.php`, `/data.json`, and extensionless paths stay followable; dotfile `.pdf`, trailing-dot `file.`, percent-encoded `setup%2Eexe`, and compound `.tar.gz`/`.tar.bz2`/`.tar.xz`/`.tar.zst` vectors are pinned; the legacy `/doc.pdf` filter test runs with explicit `--no-documents`.
+- Attachments and file-only isolation: at `--depth 1` linked documents download into page bundles with zero budget/robots/Discovered List effect (including cross-host under `--scope host` and at max depth); file-only Seeds (extensionless plus redirecting final PDF) commit at run end with `depth: 0`, never appear in any page's `discovered`/frontmatter, are not re-followed via redirect final URL, add final redirect host to `host` scope, and a page linking a file-only Seed URL downloads its own attachment copy when the link extension qualifies; zero extra PDF requests from link selection.
 
 ### Acceptance coverage through the library public API seam
 
-- `with_depth`, `with_max_pages`, `with_scope`, `LinkScope`, and default constants compile and match CLI behavior; `with_max_pages(0)` returns `CaptureError::Config` with no requests; report fields `depth`, `discovered_from`, `links_not_followed` match CLI `--json` output in default and HTTP-only builds.
+- `with_depth`, `with_max_pages`, `with_scope`, `LinkScope`, file flag builders (`with_documents`, `with_risky_documents`, `with_attachments`) and default constants compile and match CLI behavior; `with_max_pages(0)` returns `CaptureError::Config` with no requests; report fields `depth`, `discovered_from`, `links_not_followed` and schema 4 bundle metadata match CLI `--json` output in default and HTTP-only builds.
 
 ### Unit-level tests
 
-- Link extraction from Markdown bodies (inline, reference, autolink, images excluded, raw HTML ignored), non-page extension filter, scope predicate, candidate ordering and budget accounting, robots.txt outcome table and crawl-delay cap, Discovered List assembly and frontmatter serialization.
+- Shared Markdown link scanner (inline, angle, reference/collapsed/shortcut, autolinks, entity-escaped spans, JSX wrappers, images/raw HTML/code excluded), `filetypes` bucket/excluded classification and extension vectors (compound/dotfile/trailing-dot/percent-decoded), scope predicate, candidate ordering and budget accounting, robots.txt outcome table and crawl-delay cap, Discovered List assembly and frontmatter serialization, and file-only `settle_level` isolation.
 
 ## Out of Scope
 
 - Sitemap (`sitemap.xml`) discovery and links outside the captured Markdown body.
 - Registrable-domain scope (`docs.x.dev` and `x.dev` as one site); use `--scope any`.
 - Include/exclude URL patterns, per-host page limits, and separate politeness settings for followed pages.
-- Rewriting links inside `index.md` to local bundle paths.
+- Rewriting page links to other bundle `index.md` paths (ADR 0002 stays in force for page links; only successful same-bundle attachment links become relative `attachments/...` paths).
+- Link Following robots.txt, Link Scope, Page Budget, Capture Entries, or Discovered List entries for linked file Attachments; recursive link discovery inside downloaded files; treating file-only Seed URLs as pages.
 - A flag to ignore robots.txt; robots.txt checks for Seed URLs.
 - Rechecking robots.txt for redirect hops of a Discovered URL.
 - Whole-site mirroring and persistent crawl state across Runs.
@@ -169,4 +187,4 @@ All acceptance tests use the local loopback fixture server and never contact ext
 ## Further Notes
 
 - Vocabulary: Seed URL, Discovered URL, Link Following, Link Depth, Link Scope, Page Budget, and Discovered List are defined in `GLOSSARY.md`.
-- The v1 security stance is unchanged and matters more here: Discovered URLs are page-controlled, and `--scope any` lets pages direct requests to arbitrary hosts. Deployments handling untrusted pages must enforce egress controls outside the tool.
+- The v1 security stance is unchanged and matters more here: Discovered URLs are page-controlled, `--scope any` lets pages direct requests to arbitrary hosts, and linked document downloads (on by default for document extensions) fetch page-controlled links including cross-origin/internal hosts without robots.txt, scope, budget, or page-delay gating. Deployments handling untrusted pages must enforce egress controls outside the tool.

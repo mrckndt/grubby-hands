@@ -131,6 +131,22 @@ struct CaptureArgs {
     #[arg(long, value_enum)]
     scope: Option<ScopeArg>,
 
+    /// Download linked document files (PDF, CSV, EPUB, TXT) [default on]
+    #[arg(long = "documents", conflicts_with = "no_documents")]
+    documents: bool,
+
+    /// Do not download linked document files
+    #[arg(long = "no-documents", conflicts_with = "documents")]
+    no_documents: bool,
+
+    /// Download linked risky Office documents (doc, docx, docm, xls, xlsx, etc.)
+    #[arg(long = "risky-documents")]
+    risky_documents: bool,
+
+    /// Download linked archive, image, audio/video, and font files
+    #[arg(long = "attachments")]
+    attachments: bool,
+
     /// One or more explicit HTTP(S) URLs
     #[arg(value_name = "URL")]
     urls: Vec<String>,
@@ -242,7 +258,10 @@ fn run_capture(args: CaptureArgs) -> i32 {
         .with_scope(
             args.scope
                 .map_or(CaptureConfig::DEFAULT_SCOPE, LinkScope::from),
-        );
+        )
+        .with_documents(args.documents || !args.no_documents)
+        .with_risky_documents(args.risky_documents)
+        .with_attachments(args.attachments);
     if let Some(user_agent) = args.user_agent {
         config = config.with_user_agent(user_agent);
     }

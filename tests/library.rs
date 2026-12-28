@@ -130,7 +130,7 @@ async fn async_capture_writes_bundle_and_returns_report() {
     let raw = fs::read(bundle.join("raw.html")).unwrap();
     assert!(raw.starts_with(b"<!DOCTYPE html>"));
     let (_, metadata, parsed) = read_bundle(&bundle);
-    assert_eq!(metadata["schema_version"], 3);
+    assert_eq!(metadata["schema_version"], 4);
     assert_eq!(metadata["status"], "complete");
     assert_eq!(metadata["source_url"], url);
     assert_eq!(metadata["final_url"], url);
@@ -383,6 +383,69 @@ async fn per_url_failures_are_entries_and_run_level_errors_carry_reports() {
     );
 }
 
+#[tokio::test]
+async fn library_builders_control_linked_file_buckets_like_cli() {
+    let pdf = b"%PDF-1.7\nlib-pdf\n%%EOF\n".to_vec();
+    let zip = {
+        // Minimal empty EOCD ZIP is valid for `.zip` magic/structure checks.
+        let mut bytes = b"PK\x05\x06".to_vec();
+        bytes.extend_from_slice(&[0u8; 18]);
+        bytes
+    };
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/page" => Response::html(article_html(
+            "Lib Docs",
+            r#"<a href="/a.pdf">pdf</a> <a href="/p.zip">zip</a>"#,
+        )),
+        "/a.pdf" => Response::new(200)
+            .content_type("application/pdf")
+            .with_body(pdf.clone()),
+        "/p.zip" => Response::new(200)
+            .content_type("application/zip")
+            .with_body(zip.clone()),
+        _ => Response::new(404),
+    });
+    let dir = TestDir::new("library-buckets");
+    let dest = dir.join("dest");
+    let url = server.url("/page");
+
+    // Default: documents downloaded, zip off.
+    let report = grubby_hands::capture(std::slice::from_ref(&url), &quiet_config(&dest))
+        .await
+        .unwrap();
+    assert_eq!(report.schema_version, 3);
+    let bundle = dest.join(report.entries[0].bundle.as_deref().unwrap());
+    let (_, meta, parsed) = read_bundle(&bundle);
+    assert_eq!(meta["schema_version"], 4);
+    assert_eq!(meta["attachments"].as_array().unwrap().len(), 1);
+    assert_eq!(meta["attachments"][0]["url"], server.url("/a.pdf"));
+    assert!(parsed.body.contains("attachments/"));
+
+    // Risky/documents independent override via builders: documents off, attachments on -> zip only.
+    server.clear_logs();
+    let config = quiet_config(&dir.join("dest2"))
+        .with_documents(false)
+        .with_risky_documents(false)
+        .with_attachments(true);
+    let report2 = grubby_hands::capture(std::slice::from_ref(&url), &config)
+        .await
+        .unwrap();
+    let meta2 = read_bundle(
+        &dir.join("dest2")
+            .join(report2.entries[0].bundle.as_deref().unwrap()),
+    )
+    .1;
+    assert_eq!(
+        report2.entries[0].status,
+        EntryStatus::Complete,
+        "{report2:?} {meta2:?}"
+    );
+    assert_eq!(meta2["attachments"].as_array().unwrap().len(), 1);
+    assert_eq!(meta2["attachments"][0]["url"], server.url("/p.zip"));
+    assert_eq!(server.count("/a.pdf"), 0);
+    assert_eq!(server.count("/p.zip"), 1);
+}
+
 #[test]
 fn public_defaults_match_new_config_and_cli() {
     assert_eq!(CaptureConfig::DEFAULT_DELAY, Duration::from_secs(1));
@@ -397,6 +460,46 @@ fn public_defaults_match_new_config_and_cli() {
     assert_eq!(CaptureConfig::DEFAULT_MAX_PAGES, 15);
     assert_eq!(CaptureConfig::DEFAULT_SCOPE, LinkScope::Host);
     assert_eq!(LinkScope::default(), LinkScope::Host);
+    assert_eq!(
+        (
+            CaptureConfig::DEFAULT_DOCUMENTS,
+            CaptureConfig::DEFAULT_RISKY_DOCUMENTS,
+            CaptureConfig::DEFAULT_ATTACHMENTS
+        ),
+        (true, false, false)
+    );
+
+    for code in [
+        EntryErrorCode::AttachmentTooLarge,
+        EntryErrorCode::AttachmentTypeMismatch,
+    ] {
+        assert_eq!(code.to_string(), code.as_str());
+        assert_eq!(
+            serde_json::to_value(code).unwrap(),
+            serde_json::Value::String(code.as_str().to_string())
+        );
+    }
+    for (code, wire) in [
+        (
+            grubby_hands::WarningCode::AttachmentDownloadFailed,
+            "attachment_download_failed",
+        ),
+        (
+            grubby_hands::WarningCode::AttachmentTooLarge,
+            "attachment_too_large",
+        ),
+        (
+            grubby_hands::WarningCode::AttachmentTypeMismatch,
+            "attachment_type_mismatch",
+        ),
+    ] {
+        assert_eq!(code.as_str(), wire);
+        assert_eq!(code.to_string(), wire);
+        assert_eq!(
+            serde_json::to_value(code).unwrap(),
+            serde_json::Value::String(wire.to_string())
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

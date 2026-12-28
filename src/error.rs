@@ -24,6 +24,8 @@ pub enum EntryErrorCode {
     BrowserCaptureFailed,
     Collision,
     BundleAssemblyFailed,
+    AttachmentTooLarge,
+    AttachmentTypeMismatch,
 }
 
 impl EntryErrorCode {
@@ -45,6 +47,8 @@ impl EntryErrorCode {
             Self::BrowserCaptureFailed => "browser_capture_failed",
             Self::Collision => "collision",
             Self::BundleAssemblyFailed => "bundle_assembly_failed",
+            Self::AttachmentTooLarge => "attachment_too_large",
+            Self::AttachmentTypeMismatch => "attachment_type_mismatch",
         }
     }
 }
@@ -299,6 +303,9 @@ pub enum WarningCode {
     ImageDownloadFailed,
     ImageTooLarge,
     ImageUnsupportedSource,
+    AttachmentDownloadFailed,
+    AttachmentTooLarge,
+    AttachmentTypeMismatch,
 }
 
 impl WarningCode {
@@ -311,6 +318,9 @@ impl WarningCode {
             Self::ImageDownloadFailed => "image_download_failed",
             Self::ImageTooLarge => "image_too_large",
             Self::ImageUnsupportedSource => "image_unsupported_source",
+            Self::AttachmentDownloadFailed => "attachment_download_failed",
+            Self::AttachmentTooLarge => "attachment_too_large",
+            Self::AttachmentTypeMismatch => "attachment_type_mismatch",
         }
     }
 
@@ -322,6 +332,9 @@ impl WarningCode {
                 | Self::ImageDownloadFailed
                 | Self::ImageTooLarge
                 | Self::ImageUnsupportedSource
+                | Self::AttachmentDownloadFailed
+                | Self::AttachmentTooLarge
+                | Self::AttachmentTypeMismatch
         )
     }
 }
@@ -472,3 +485,52 @@ impl fmt::Display for InstallError {
 
 #[cfg(feature = "browser")]
 impl std::error::Error for InstallError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attachment_codes_wire_names_and_partial_degradation() {
+        for (code, wire) in [
+            (
+                WarningCode::AttachmentDownloadFailed,
+                "attachment_download_failed",
+            ),
+            (WarningCode::AttachmentTooLarge, "attachment_too_large"),
+            (
+                WarningCode::AttachmentTypeMismatch,
+                "attachment_type_mismatch",
+            ),
+        ] {
+            assert_eq!(code.as_str(), wire);
+            assert_eq!(code.to_string(), wire);
+            assert!(code.makes_partial(), "{wire} makes bundle partial");
+            assert_eq!(
+                serde_json::to_value(code).unwrap(),
+                serde_json::Value::String(wire.to_string())
+            );
+            let back: WarningCode = serde_json::from_value(serde_json::json!(wire)).unwrap();
+            assert_eq!(back, code);
+        }
+        assert!(!WarningCode::RenderSkipped.makes_partial());
+        for (code, wire) in [
+            (EntryErrorCode::AttachmentTooLarge, "attachment_too_large"),
+            (
+                EntryErrorCode::AttachmentTypeMismatch,
+                "attachment_type_mismatch",
+            ),
+        ] {
+            assert_eq!(code.as_str(), wire);
+            assert_eq!(code.to_string(), wire);
+            assert_eq!(
+                serde_json::to_value(code).unwrap(),
+                serde_json::Value::String(wire.to_string())
+            );
+            assert_eq!(
+                serde_json::from_value::<EntryErrorCode>(serde_json::json!(wire)).unwrap(),
+                code
+            );
+        }
+    }
+}

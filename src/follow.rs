@@ -9,21 +9,9 @@ use url::Url;
 use crate::bundle::metadata::DiscoveredPage;
 use crate::bundle::report::LinksNotFollowed;
 use crate::config::LinkScope;
+use crate::filetypes;
 use crate::markdown::link_destinations;
 use crate::naming;
-
-/// Path extensions of files that are never pages: documents, archives and installers,
-/// images, audio and video, and fonts. Links to them are dropped before any request.
-const NON_PAGE_EXTENSIONS: &[&str] = &[
-    // Documents.
-    "pdf", // Archives and installers.
-    "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "dmg", "exe", "msi", "pkg", "appx",
-    "msix", "deb", "rpm", "apk", "appimage", "snap", "flatpak", "iso", // Images.
-    "png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "bmp", "ico", "tif", "tiff",
-    // Audio and video.
-    "mp3", "mp4", "m4a", "wav", "ogg", "webm", "mov", "avi", "mkv", "flac", // Fonts.
-    "woff", "woff2", "ttf", "otf",
-];
 
 /// A link target in its normalized identity: fragment cleared, WHATWG serialization.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,13 +43,10 @@ pub(crate) fn page_links(body: &str, final_url: &Url) -> Vec<Link> {
     links
 }
 
-/// Whether a link may be a page: its last path segment has no non-page extension.
+/// Whether a link may be a page: its path classifies as neither a downloadable bucket
+/// extension nor an excluded executable/installer extension (independent of file flags).
 pub(crate) fn is_followable(url: &Url) -> bool {
-    let segment = url.path().rsplit('/').next().unwrap_or("");
-    let extension = segment
-        .rsplit_once('.')
-        .map(|(_, ext)| ext.to_ascii_lowercase());
-    !extension.is_some_and(|ext| NON_PAGE_EXTENSIONS.contains(&ext.as_str()))
+    filetypes::path_extension(url.path()).is_none_or(|ext| !filetypes::is_non_page_extension(&ext))
 }
 
 /// The Link Scope of one run: its kind and the hostnames of its Seed URLs.
@@ -253,6 +238,21 @@ mod tests {
             "https://e.x/clip.mp4",
             "https://e.x/font.woff2",
             "https://e.x/setup.exe",
+            "https://e.x/data.csv",
+            "https://e.x/book.epub",
+            "https://e.x/readme.txt",
+            "https://e.x/report.docx",
+            "https://e.x/legacy.doc",
+            "https://e.x/sheet.ods",
+            "https://e.x/archive.zst",
+            "https://e.x/pkg.tar.bz2",
+            "https://e.x/run.sh",
+            "https://e.x/install.ps1",
+            "https://e.x/lib.dll",
+            "https://e.x/lib.so",
+            "https://e.x/.pdf",
+            "https://e.x/SETUP.EXE",
+            "https://e.x/setup%2Eexe",
         ] {
             assert!(!is_followable(&url(raw)), "{raw}");
         }
@@ -260,7 +260,10 @@ mod tests {
             "https://e.x/",
             "https://e.x/docs/page",
             "https://e.x/page.html",
+            "https://e.x/page.php",
+            "https://e.x/data.json",
             "https://e.x/notes.md",
+            "https://e.x/file.",
             "https://e.x/v1.2/guide",
             "https://e.x/download?file=a.pdf",
         ] {

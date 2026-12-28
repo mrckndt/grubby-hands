@@ -305,6 +305,18 @@ fn sanitize_asset_stem(raw: &str) -> String {
     sanitize_segment(raw, |ch| ch.is_ascii_alphanumeric(), &['-'], 48, "image")
 }
 
+/// Sanitize an attachment stem: ASCII letters/digits with collapsed hyphens, trimmed,
+/// capped at 48 characters, falling back to `attachment` when empty.
+pub(crate) fn attachment_stem(raw: &str) -> String {
+    sanitize_segment(
+        raw,
+        |ch| ch.is_ascii_alphanumeric(),
+        &['-'],
+        48,
+        "attachment",
+    )
+}
+
 /// Asset filename stem derived from a resolved source URI (`data:` uses `image`).
 pub(crate) fn asset_stem(source_uri: &str, is_data: bool) -> String {
     if is_data {

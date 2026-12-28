@@ -4,15 +4,33 @@
 //! builds, captured in a real headless browser only when the page looks like a JavaScript
 //! shell or rendering is forced. Every captured page becomes a deterministic bundle
 //! directory containing `index.md` (the model input), the raw page (`raw.html`, or `raw.md`
-//! when the site serves Markdown), `metadata.json`, and an `assets/` directory when
-//! content images were saved. A run returns a transient capture
-//! report with every URL's outcome; each bundle's `metadata.json` is the persistent
-//! per-URL record. A failed rerun retains the last good bundle.
+//! when the site serves Markdown), `metadata.json` (schema 4), an `assets/` directory when
+//! content images were saved, and an `attachments/` directory when linked files were
+//! downloaded. Explicit Seed URLs that serve non-HTML responses (for example PDFs or ZIP
+//! archives) become file-only bundles containing `index.md`, `metadata.json`, and a
+//! streamed `raw.<ext>` artifact. A run returns a transient capture report with every
+//! URL's outcome; each bundle's `metadata.json` is the persistent per-URL record. A failed
+//! rerun retains the last good bundle.
+//!
+//! Linked documents are downloaded by default from every committed page's final Markdown:
+//! [`CaptureConfig::with_documents`] (`--documents` / `--no-documents`) covers PDF, CSV,
+//! EPUB, and TXT; [`CaptureConfig::with_risky_documents`] (`--risky-documents`) adds Office,
+//! ODF, and RTF formats; [`CaptureConfig::with_attachments`] (`--attachments`) adds
+//! archives, linked image files, audio/video, and fonts. Successful links are rewritten to
+//! same-bundle `attachments/...` paths. Saved bytes are validated against their extension
+//! by magic, bounded container inspection, text, or SVG root checks; every download,
+//! including content images, also applies HTML and executable guards. Excluded executable,
+//! installer, and script extensions are never downloaded, and explicit Seed URLs with
+//! those extensions fail preflight with `unsupported_media_type`.
 //!
 //! Link Following is opt-in: [`CaptureConfig::with_depth`] also captures pages linked
 //! from the captured Markdown, breadth-first within a [`LinkScope`] and a page budget
 //! ([`CaptureConfig::with_max_pages`]), respecting robots.txt for those followed pages.
-//! Every bundle such a run commits lists the captured pages it links to.
+//! Link Following never selects downloadable attachment-bucket or excluded executable
+//! extensions as pages, independent of the file flags. Downloaded linked files are not
+//! Discovered URLs: they ignore robots.txt, [`LinkScope`], the Page Budget, and page
+//! spacing, and never appear in Capture Entries or Discovered Lists. Every bundle such a
+//! run commits lists the captured pages it links to.
 //!
 //! # Library usage
 //!
@@ -57,13 +75,18 @@
 //!
 //! # Security boundary
 //!
-//! Page content is untrusted network input. Redirect targets, content images, browser
-//! navigation destinations, and browser subresources are controlled by fetched pages.
-//! v1 does not block private, loopback, link-local, or metadata addresses and browser
-//! mode executes page scripts and loads subresources without request filtering. Use
-//! this crate only for explicit public/user-chosen pages; deployments handling untrusted
-//! URLs or pages must enforce egress restrictions outside the tool (network policy,
-//! firewall, or proxy). The tool is not SSRF-safe.
+//! Page content is untrusted network input. Redirect targets, content images, linked
+//! file downloads (on by default for document extensions), non-HTML Seed fetches and
+//! browser-Seed HTTP refetches, browser navigation destinations, and browser subresources
+//! are controlled by fetched pages. Linked file downloads and HTTP refetches ignore
+//! robots.txt, scope, Page Budget, and page spacing, so a captured page can cause
+//! unpaced cross-origin or internal-host requests without waiting for `--delay`. The
+//! tool does not block private, loopback, link-local, or metadata addresses and browser
+//! mode executes page scripts and loads subresources without request filtering.
+//! Downloaded bytes are never executed or interpreted beyond bounded type validation.
+//! Use this crate only for explicit public/user-chosen pages; deployments handling
+//! untrusted URLs or pages must enforce egress restrictions outside the tool (network
+//! policy, firewall, or proxy). The tool is not SSRF-safe.
 
 #![forbid(unsafe_code)]
 // The public `CaptureError::Run` variant carries the run's report inline as required by
@@ -71,6 +94,7 @@
 #![allow(clippy::result_large_err)]
 
 mod assets;
+mod attachments;
 #[cfg(feature = "browser")]
 mod browser;
 mod bundle;
@@ -78,6 +102,7 @@ mod config;
 mod dom;
 mod error;
 mod extract;
+mod filetypes;
 mod follow;
 mod http;
 mod markdown;

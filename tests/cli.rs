@@ -125,7 +125,7 @@ fn complete_http_capture_produces_bundle_and_json_report() {
         "raw.html must be byte-exact decompressed HTTP body"
     );
     let (_, metadata, parsed) = read_bundle(&bundle);
-    assert_eq!(metadata["schema_version"], 3);
+    assert_eq!(metadata["schema_version"], 4);
     assert_eq!(metadata["tool_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(metadata["status"], "complete");
     assert_eq!(metadata["source_url"], url);

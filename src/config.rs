@@ -76,6 +76,9 @@ pub struct CaptureConfig {
     pub(crate) depth: u32,
     pub(crate) max_pages: u32,
     pub(crate) scope: LinkScope,
+    pub(crate) documents: bool,
+    pub(crate) risky_documents: bool,
+    pub(crate) attachments: bool,
 }
 
 impl CaptureConfig {
@@ -97,6 +100,12 @@ impl CaptureConfig {
     pub const DEFAULT_MAX_PAGES: u32 = 15;
     /// Default Link Scope (`--scope`).
     pub const DEFAULT_SCOPE: LinkScope = LinkScope::Host;
+    /// Default linked document downloads (`--documents` / `--no-documents`): on.
+    pub const DEFAULT_DOCUMENTS: bool = true;
+    /// Default risky document downloads (`--risky-documents`): off.
+    pub const DEFAULT_RISKY_DOCUMENTS: bool = false;
+    /// Default archive/media attachment downloads (`--attachments`): off.
+    pub const DEFAULT_ATTACHMENTS: bool = false;
 
     /// Creates a configuration with an explicit destination directory.
     ///
@@ -115,6 +124,9 @@ impl CaptureConfig {
             depth: Self::DEFAULT_DEPTH,
             max_pages: Self::DEFAULT_MAX_PAGES,
             scope: Self::DEFAULT_SCOPE,
+            documents: Self::DEFAULT_DOCUMENTS,
+            risky_documents: Self::DEFAULT_RISKY_DOCUMENTS,
+            attachments: Self::DEFAULT_ATTACHMENTS,
         }
     }
 
@@ -182,6 +194,24 @@ impl CaptureConfig {
     /// Set the Link Scope; inert at depth 0.
     pub fn with_scope(mut self, scope: LinkScope) -> Self {
         self.scope = scope;
+        self
+    }
+
+    /// Download linked documents (`pdf`, `csv`, `epub`, `txt`) on pages (`--documents`).
+    pub fn with_documents(mut self, documents: bool) -> Self {
+        self.documents = documents;
+        self
+    }
+
+    /// Download linked risky office documents (`--risky-documents`).
+    pub fn with_risky_documents(mut self, risky_documents: bool) -> Self {
+        self.risky_documents = risky_documents;
+        self
+    }
+
+    /// Download linked archive, image, media, and font files (`--attachments`).
+    pub fn with_attachments(mut self, attachments: bool) -> Self {
+        self.attachments = attachments;
         self
     }
 }
@@ -283,6 +313,32 @@ mod tests {
             cfg.user_agent,
             format!("grubby-hands/{}", env!("CARGO_PKG_VERSION"))
         );
+        assert!(cfg.documents);
+        assert!(!cfg.risky_documents);
+        assert!(!cfg.attachments);
+        let (d, r, a) = (
+            CaptureConfig::DEFAULT_DOCUMENTS,
+            CaptureConfig::DEFAULT_RISKY_DOCUMENTS,
+            CaptureConfig::DEFAULT_ATTACHMENTS,
+        );
+        assert!(d);
+        assert!(!r);
+        assert!(!a);
+
+        let docs_off = CaptureConfig::new("dest").with_documents(false);
+        assert!(!docs_off.documents);
+        assert!(!docs_off.risky_documents);
+        assert!(!docs_off.attachments);
+        let risky_only = CaptureConfig::new("dest")
+            .with_documents(false)
+            .with_risky_documents(true);
+        assert!(!risky_only.documents);
+        assert!(risky_only.risky_documents);
+        assert!(!risky_only.attachments);
+        let attach_only = CaptureConfig::new("dest").with_attachments(true);
+        assert!(attach_only.documents);
+        assert!(!attach_only.risky_documents);
+        assert!(attach_only.attachments);
     }
 
     #[test]

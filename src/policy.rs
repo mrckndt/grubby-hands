@@ -43,14 +43,24 @@ pub(crate) struct ValidatedBrowser {
     pub diagnostics: ErrorDiagnostics,
 }
 
+/// Validated browser capture outcome: a page DOM to extract, or a Seed non-HTML
+/// main-document response whose HTTP refetch should produce a file-only bundle.
+#[cfg(feature = "browser")]
+#[derive(Debug)]
+pub(crate) enum BrowserValidation {
+    Page(ValidatedBrowser),
+    NonHtmlSeed { final_url: Url },
+}
+
 /// Apply the HTTP final-response policy to a browser capture: an HTTP(S) final URL
-/// without credentials, a bot challenge, a 2xx status when known, an HTML media type
-/// when known, and the DOM size bound. Failures reuse the HTTP fetch errors and carry
-/// the same response diagnostics.
+/// without credentials, a bot challenge, a 2xx status when known, then for Seeds a
+/// non-HTML media type outcome (refetch target) or for non-Seeds `unsupported_media_type`,
+/// and the DOM size bound. Failures reuse the HTTP fetch errors and carry diagnostics.
 #[cfg(feature = "browser")]
 pub(crate) fn validate_browser_data(
     data: BrowserCaptureData,
-) -> Result<ValidatedBrowser, PageFetchFailure> {
+    is_seed: bool,
+) -> Result<BrowserValidation, PageFetchFailure> {
     let mut final_url =
         naming::parse_http_url(&data.final_url).map_err(|reject| PageFetchFailure {
             error: reject.into(),
@@ -102,6 +112,9 @@ pub(crate) fn validate_browser_data(
         ));
     }
     if !essence.is_empty() && !is_html_media_type(&essence) {
+        if is_seed {
+            return Ok(BrowserValidation::NonHtmlSeed { final_url });
+        }
         return Err(fail(
             PageFetchError::UnsupportedMediaType(essence),
             diagnostics,
@@ -110,12 +123,12 @@ pub(crate) fn validate_browser_data(
     if data.dom.len() > MAX_DOM_BYTES {
         return Err(fail(PageFetchError::BodyTooLarge, diagnostics));
     }
-    Ok(ValidatedBrowser {
+    Ok(BrowserValidation::Page(ValidatedBrowser {
         final_url,
         http_status: data.http_status,
         dom: data.dom,
         diagnostics,
-    })
+    }))
 }
 
 fn non_ws_chars(text: &str) -> usize {
@@ -756,7 +769,7 @@ mod tests {
     /// Validation failure as the final URL and entry error it reports.
     #[cfg(feature = "browser")]
     fn rejected(data: BrowserCaptureData) -> (Option<String>, crate::error::EntryError) {
-        let failure = validate_browser_data(data).unwrap_err();
+        let failure = validate_browser_data(data, false).unwrap_err();
         let entry = failure.to_entry_error();
         (failure.final_url, entry)
     }
@@ -767,38 +780,47 @@ mod tests {
         use crate::error::EntryErrorCode;
 
         // Valid HTTP(S) HTML capture.
-        let valid = validate_browser_data(data(
-            "https://example.com/page#frag",
-            Some(200),
-            Some("text/html; charset=utf-8"),
-            "<html></html>",
-        ))
-        .unwrap();
+        let BrowserValidation::Page(valid) = validate_browser_data(
+            data(
+                "https://example.com/page#frag",
+                Some(200),
+                Some("text/html; charset=utf-8"),
+                "<html></html>",
+            ),
+            false,
+        )
+        .unwrap() else {
+            panic!("expected page browser validation");
+        };
         assert_eq!(valid.final_url.as_str(), "https://example.com/page");
         assert_eq!(valid.http_status, Some(200));
 
         // Missing media type and XHTML are allowed.
         assert!(
-            validate_browser_data(data("https://example.com/", Some(200), None, "<p>x</p>"))
-                .is_ok()
+            validate_browser_data(
+                data("https://example.com/", Some(200), None, "<p>x</p>"),
+                false
+            )
+            .is_ok()
         );
         assert!(
-            validate_browser_data(data(
-                "https://example.com/",
-                Some(200),
-                Some("application/xhtml+xml"),
-                "<p>x</p>"
-            ))
+            validate_browser_data(
+                data(
+                    "https://example.com/",
+                    Some(200),
+                    Some("application/xhtml+xml"),
+                    "<p>x</p>"
+                ),
+                false
+            )
             .is_ok()
         );
         // Unavailable status is allowed (null http_status).
         assert!(
-            validate_browser_data(data(
-                "https://example.com/",
-                None,
-                Some("text/html"),
-                "<p>x</p>"
-            ))
+            validate_browser_data(
+                data("https://example.com/", None, Some("text/html"), "<p>x</p>"),
+                false
+            )
             .is_ok()
         );
 
@@ -960,7 +982,7 @@ mod tests {
                 Some(200),
                 Some("text/html"),
                 "<html><head><title>Just a moment...</title></head><body>real content</body></html>"
-            ))
+            ), false)
             .is_ok()
         );
 
@@ -1073,5 +1095,104 @@ mod tests {
         let diagnostics = err.diagnostics.as_ref().unwrap();
         assert_eq!(diagnostics.title.as_deref(), Some("Just a moment..."));
         assert_eq!(diagnostics.challenge_signal, None);
+    }
+
+    #[cfg(feature = "browser")]
+    #[test]
+    fn browser_non_html_seed_validation_returns_refetch_after_status_and_challenge() {
+        use crate::error::EntryErrorCode;
+        // Seed non-HTML -> NonHtmlSeed with fragment-cleared HTTP final URL.
+        let outcome = validate_browser_data(
+            data(
+                "https://example.com/doc.pdf#page=2",
+                Some(200),
+                Some("application/pdf"),
+                "",
+            ),
+            true,
+        )
+        .unwrap();
+        let BrowserValidation::NonHtmlSeed { final_url } = outcome else {
+            panic!("expected NonHtmlSeed, got {outcome:?}");
+        };
+        assert_eq!(final_url.as_str(), "https://example.com/doc.pdf");
+
+        // Discovered non-HTML -> unsupported_media_type.
+        let failure = validate_browser_data(
+            data(
+                "https://example.com/doc.pdf",
+                Some(200),
+                Some("application/pdf"),
+                "",
+            ),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            failure.to_entry_error().code,
+            EntryErrorCode::UnsupportedMediaType
+        );
+
+        // Status and challenge fail before NonHtmlSeed even for Seeds.
+        let status_failure = validate_browser_data(
+            data(
+                "https://example.com/doc.pdf",
+                Some(404),
+                Some("application/pdf"),
+                "",
+            ),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            status_failure.to_entry_error().code,
+            EntryErrorCode::HttpStatus
+        );
+        assert_eq!(status_failure.to_entry_error().http_status, Some(404));
+
+        let mut challenge_data = data(
+            "https://example.com/doc.pdf",
+            Some(200),
+            Some("application/pdf"),
+            "",
+        );
+        challenge_data.challenge_header = Some(ChallengeHeader {
+            name: "cf-mitigated",
+            value: "challenge",
+        });
+        let challenge_failure = validate_browser_data(challenge_data, true).unwrap_err();
+        assert_eq!(
+            challenge_failure.to_entry_error().code,
+            EntryErrorCode::BotChallenge
+        );
+
+        // Non-HTTP URL still fails non_http_url before non-HTML branch.
+        let url_failure = validate_browser_data(
+            data(
+                "chrome-extension://abc/index.html",
+                Some(200),
+                Some("application/pdf"),
+                "",
+            ),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            url_failure.to_entry_error().code,
+            EntryErrorCode::NonHttpUrl
+        );
+
+        // Missing content type keeps page policy behavior (DOM extraction policy path).
+        let missing_ct = validate_browser_data(
+            data(
+                "https://example.com/page",
+                Some(200),
+                None,
+                "<html><body><p>page</p></body></html>",
+            ),
+            true,
+        )
+        .unwrap();
+        assert!(matches!(missing_ct, BrowserValidation::Page(_)));
     }
 }

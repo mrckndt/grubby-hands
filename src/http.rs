@@ -2,12 +2,17 @@
 //! charset decoding, and the shared request scheduler.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use encoding_rs::Encoding;
 use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_ENCODING, HeaderMap, HeaderValue};
 use reqwest::redirect::Policy;
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt as _;
 use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
@@ -21,6 +26,8 @@ use crate::util::{is_html_media_type, is_markdown_media_type, media_type_essence
 pub(crate) const MAX_HTML_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum image bytes (HTTP or decoded `data:`) accepted for an asset.
 pub(crate) const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum decoded bytes streamed to disk for one linked file or file-only Seed: 64 MiB.
+pub(crate) const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum robots.txt bytes; RFC 9309 asks parsers to read at least 500 KiB.
 pub(crate) const MAX_ROBOTS_BYTES: usize = 512 * 1024;
 /// Maximum redirect hops followed per attempt.
@@ -250,17 +257,17 @@ impl PageFormat {
     }
 }
 
-/// A fully fetched HTTP response.
-#[derive(Debug, Clone)]
-pub(crate) struct PageResponse {
+/// A fully fetched HTTP response (`B` is buffered bytes or a streamed file handle).
+#[derive(Debug)]
+pub(crate) struct PageResponse<B = Vec<u8>> {
     /// Final URL after manual redirects (fragment removed).
     pub final_url: Url,
     /// Final HTTP status.
     pub status: u16,
     /// Raw `Content-Type` header value.
     pub content_type: Option<String>,
-    /// Exact decompressed response body bytes.
-    pub body: Vec<u8>,
+    /// Exact decompressed response body (or its streamed file summary).
+    pub body: B,
 }
 
 /// Failure of a plain HTTP fetch, with the final URL when one was reached.
@@ -292,15 +299,24 @@ impl PageFetchFailure {
 /// Failure of a plain HTTP fetch.
 #[derive(Debug, Clone)]
 pub(crate) enum PageFetchError {
-    HttpStatus { status: u16, reason: String },
+    HttpStatus {
+        status: u16,
+        reason: String,
+    },
     RequestFailed(String),
-    RetryAfterTooLong { status: u16 },
-    BotChallenge { status: u16 },
+    RetryAfterTooLong {
+        status: u16,
+    },
+    BotChallenge {
+        status: u16,
+    },
     TooManyRedirects,
     NonHttpUrl,
     CredentialsInUrl,
     UnsupportedMediaType(String),
     BodyTooLarge,
+    /// A streamed file body exceeded the 64 MiB file bound (`attachment_too_large`).
+    FileTooLarge,
 }
 
 impl From<UrlReject> for PageFetchError {
@@ -360,6 +376,10 @@ impl PageFetchError {
                 EntryErrorCode::BodyTooLarge,
                 "response body or rendered DOM exceeds the HTML size bound",
             ),
+            Self::FileTooLarge => EntryError::new(
+                EntryErrorCode::AttachmentTooLarge,
+                "downloaded file exceeds the 64 MiB download size bound",
+            ),
         }
     }
 }
@@ -382,7 +402,7 @@ pub(crate) enum ImageFetchError {
 impl From<PageFetchError> for ImageFetchError {
     fn from(error: PageFetchError) -> Self {
         match error {
-            PageFetchError::BodyTooLarge => Self::TooLarge,
+            PageFetchError::BodyTooLarge | PageFetchError::FileTooLarge => Self::TooLarge,
             PageFetchError::UnsupportedMediaType(detail) => Self::DownloadFailed(format!(
                 "image response has non-image media type ({detail})"
             )),
@@ -391,16 +411,16 @@ impl From<PageFetchError> for ImageFetchError {
     }
 }
 
-/// What one fetch accepts: its scheduler kind, its `Accept` header, its body bound, and
-/// a media type rule that maps the final URL and media type essence to accepted metadata.
-struct FetchRule<A> {
+/// What one fetch accepts: its scheduler kind, its `Accept` header, a media type rule
+/// that maps the final URL and media type essence to accepted metadata, and a body sink.
+struct FetchRule<A, S: BodySink<A>> {
     kind: RequestKind,
     accept: &'static str,
-    limit: usize,
     media: fn(&Url, &str) -> Option<A>,
+    sink: S,
 }
 
-type Fetched<A> = Result<(PageResponse, A), PageFetchFailure>;
+type Fetched<A, B> = Result<(PageResponse<B>, A), PageFetchFailure>;
 
 #[derive(Debug, Clone)]
 enum RetryableFailure {
@@ -425,14 +445,14 @@ impl RetryableFailure {
     }
 }
 
-enum Hop<A> {
+enum Hop<A, B> {
     Redirect(String),
-    Done(Fetched<A>),
+    Done(Fetched<A, B>),
     Retryable(RetryableFailure),
 }
 
-enum AttemptOutcome<A> {
-    Done(Fetched<A>),
+enum AttemptOutcome<A, B> {
+    Done(Fetched<A, B>),
     Retryable {
         failure: RetryableFailure,
         permit: RequestPermit,
@@ -477,8 +497,10 @@ impl HttpClient {
         let rule = FetchRule {
             kind: RequestKind::Page,
             accept: PAGE_ACCEPT,
-            limit: MAX_HTML_BYTES,
             media: |_, essence| PageFormat::of(essence),
+            sink: MemorySink {
+                limit: MAX_HTML_BYTES,
+            },
         };
         self.fetch(scheduler, source_url, &rule).await
     }
@@ -493,8 +515,10 @@ impl HttpClient {
         let rule = FetchRule {
             kind: RequestKind::Page,
             accept: ROBOTS_ACCEPT,
-            limit: MAX_ROBOTS_BYTES,
             media: |_, _| Some(()),
+            sink: MemorySink {
+                limit: MAX_ROBOTS_BYTES,
+            },
         };
         self.fetch(scheduler, robots_url, &rule)
             .await
@@ -511,8 +535,10 @@ impl HttpClient {
         let rule = FetchRule {
             kind: RequestKind::Asset,
             accept: IMAGE_ACCEPT,
-            limit: MAX_IMAGE_BYTES,
             media: image_type,
+            sink: MemorySink {
+                limit: MAX_IMAGE_BYTES,
+            },
         };
         let (response, (media_type, extension)) = self
             .fetch(scheduler, source_url, &rule)
@@ -525,13 +551,120 @@ impl HttpClient {
         })
     }
 
-    /// Retry loop: restart from the original URL after each retryable attempt.
-    async fn fetch<A>(
+    /// Stream a linked file (non-HTML media type accepted, `Asset` scheduler kind,
+    /// `Accept: */*`) to `temp_path` under the 64 MiB decoded bound. Oversize and
+    /// Content-Length overruns are terminal; partial temp files are removed on any
+    /// failure, cancellation, or retry, and each retry starts from an empty file with
+    /// a fresh byte count and SHA-256 state.
+    pub(crate) async fn fetch_file(
         &self,
         scheduler: &Arc<Scheduler>,
         source_url: &Url,
-        rule: &FetchRule<A>,
-    ) -> Fetched<A> {
+        temp_path: PathBuf,
+    ) -> Result<PageResponse<StreamedFile>, PageFetchFailure> {
+        let rule = FetchRule {
+            kind: RequestKind::Asset,
+            accept: "*/*",
+            media: |_, essence| {
+                if is_html_media_type(essence) {
+                    None
+                } else {
+                    Some(())
+                }
+            },
+            sink: FileSink { path: temp_path },
+        };
+        self.fetch(scheduler, source_url, &rule)
+            .await
+            .map(|(response, ())| response)
+    }
+
+    /// Fetch an explicit Seed over plain HTTP with `RequestKind::Page` and `PAGE_ACCEPT`:
+    /// HTML/XHTML and Markdown responses are buffered under the 8 MiB page bound; any
+    /// other 2xx media type (including missing) streams to a file under 64 MiB.
+    pub(crate) async fn fetch_seed(
+        &self,
+        scheduler: &Arc<Scheduler>,
+        source_url: &Url,
+        path_for_file: Arc<dyn Fn() -> Result<PathBuf, String> + Send + Sync>,
+    ) -> Result<SeedResponse, PageFetchFailure> {
+        let rule = FetchRule {
+            kind: RequestKind::Page,
+            accept: PAGE_ACCEPT,
+            media: |_, essence| {
+                Some(if is_html_media_type(essence) {
+                    SeedPlan::Html
+                } else if is_markdown_media_type(essence) {
+                    SeedPlan::Markdown
+                } else {
+                    SeedPlan::File
+                })
+            },
+            sink: SeedSink { path_for_file },
+        };
+        self.fetch(scheduler, source_url, &rule)
+            .await
+            .map(|(response, _)| {
+                let PageResponse {
+                    final_url,
+                    status,
+                    content_type,
+                    body,
+                } = response;
+                match body {
+                    SeedBody::Page(bytes, format) => SeedResponse::Page(
+                        PageResponse {
+                            final_url,
+                            status,
+                            content_type,
+                            body: bytes,
+                        },
+                        format,
+                    ),
+                    SeedBody::File(file) => SeedResponse::File(PageResponse {
+                        final_url,
+                        status,
+                        content_type,
+                        body: file,
+                    }),
+                }
+            })
+    }
+
+    /// Refetch a browser-observed non-HTML Seed main-document response URL over plain
+    /// HTTP under download rules (`Asset` kind, `Accept: */*`, 64 MiB bound), rejecting
+    /// HTML/XHTML and Markdown media types before reading the body.
+    #[cfg(feature = "browser")]
+    pub(crate) async fn fetch_seed_refetch(
+        &self,
+        scheduler: &Arc<Scheduler>,
+        source_url: &Url,
+        temp_path: PathBuf,
+    ) -> Result<PageResponse<StreamedFile>, PageFetchFailure> {
+        let rule = FetchRule {
+            kind: RequestKind::Asset,
+            accept: "*/*",
+            media: |_, essence| {
+                if is_html_media_type(essence) || is_markdown_media_type(essence) {
+                    None
+                } else {
+                    Some(())
+                }
+            },
+            sink: FileSink { path: temp_path },
+        };
+        self.fetch(scheduler, source_url, &rule)
+            .await
+            .map(|(response, ())| response)
+    }
+
+    /// Retry loop: restart from the original URL after each retryable attempt.
+    async fn fetch<A, S: BodySink<A>>(
+        &self,
+        scheduler: &Arc<Scheduler>,
+        source_url: &Url,
+        rule: &FetchRule<A, S>,
+    ) -> Fetched<A, S::Body> {
         let mut attempt: u32 = 0;
         loop {
             let (failure, mut permit) = match self.attempt(scheduler, source_url, rule).await {
@@ -598,12 +731,12 @@ impl HttpClient {
     }
 
     /// One attempt: follow manual redirects hop by hop, each under its own permit.
-    async fn attempt<A>(
+    async fn attempt<A, S: BodySink<A>>(
         &self,
         scheduler: &Arc<Scheduler>,
         source_url: &Url,
-        rule: &FetchRule<A>,
-    ) -> AttemptOutcome<A> {
+        rule: &FetchRule<A, S>,
+    ) -> AttemptOutcome<A, S::Body> {
         let terminal = |error| {
             AttemptOutcome::Done(Err(PageFetchFailure {
                 error,
@@ -637,7 +770,7 @@ impl HttpClient {
     }
 
     /// One bounded request to `url`.
-    async fn hop<A>(&self, url: &Url, rule: &FetchRule<A>) -> Hop<A> {
+    async fn hop<A, S: BodySink<A>>(&self, url: &Url, rule: &FetchRule<A, S>) -> Hop<A, S::Body> {
         let current_final = naming::normalized_url_string(url);
         let terminal = |error, diagnostics| {
             Ok(Hop::Done(Err(PageFetchFailure {
@@ -715,17 +848,18 @@ impl HttpClient {
                 };
                 return terminal(PageFetchError::UnsupportedMediaType(detail), diagnostics);
             };
+            let limit = rule.sink.limit(&accepted);
             if !headers.contains_key(CONTENT_ENCODING)
                 && let Some(len) = header_str(&headers, "content-length")
                     .and_then(|v| v.trim().parse::<u64>().ok())
-                && len > rule.limit as u64
+                && len > limit as u64
             {
-                return terminal(PageFetchError::BodyTooLarge, diagnostics);
+                return terminal(rule.sink.too_large_error(&accepted), diagnostics);
             }
-            let body = match read_body_limited(resp, rule.limit).await {
+            let body = match rule.sink.read(&accepted, resp, limit).await {
                 Ok(body) => body,
                 Err(BodyReadError::TooLarge) => {
-                    return terminal(PageFetchError::BodyTooLarge, diagnostics);
+                    return terminal(rule.sink.too_large_error(&accepted), diagnostics);
                 }
                 Err(BodyReadError::Failed(message)) => return Err(message),
             };
@@ -745,6 +879,240 @@ impl HttpClient {
                 self.timeout
             ))),
         }
+    }
+}
+
+/// A response body streamed to a file with its byte count and SHA-256 hex digest.
+/// Unless converted with `into_kept_path`, dropping it removes `path`.
+#[derive(Debug)]
+pub(crate) struct StreamedFile {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub sha256: String,
+    remove_on_drop: bool,
+}
+
+impl StreamedFile {
+    pub(crate) fn into_kept_path(mut self) -> PathBuf {
+        self.remove_on_drop = false;
+        std::mem::replace(&mut self.path, PathBuf::new())
+    }
+}
+
+impl Drop for StreamedFile {
+    fn drop(&mut self) {
+        if self.remove_on_drop {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Removes an in-progress partial file on drop unless disarmed after completion.
+struct PartialFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl PartialFileGuard {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for PartialFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+async fn stream_body_to_file(
+    response: reqwest::Response,
+    limit: usize,
+    path: PathBuf,
+) -> Result<StreamedFile, BodyReadError> {
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .await
+        .map_err(|err| BodyReadError::Failed(format!("failed to open staging file: {err}")))?;
+    let mut guard = PartialFileGuard {
+        path: path.clone(),
+        active: true,
+    };
+    let mut hasher = Sha256::new();
+    let mut count: u64 = 0;
+    let mut response = response;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| BodyReadError::Failed(format!("HTTP body read failed: {err}")))?
+    {
+        let next_count = count
+            .checked_add(chunk.len() as u64)
+            .ok_or(BodyReadError::TooLarge)?;
+        if next_count > limit as u64 {
+            return Err(BodyReadError::TooLarge);
+        }
+        file.write_all(&chunk)
+            .await
+            .map_err(|err| BodyReadError::Failed(format!("failed to write staging file: {err}")))?;
+        hasher.update(&chunk);
+        count = next_count;
+    }
+    file.sync_all()
+        .await
+        .map_err(|err| BodyReadError::Failed(format!("failed to sync staging file: {err}")))?;
+    drop(file);
+    let digest = hasher.finalize();
+    let mut sha256 = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(sha256, "{byte:02x}");
+    }
+    guard.disarm();
+    Ok(StreamedFile {
+        path,
+        bytes: count,
+        sha256,
+        remove_on_drop: true,
+    })
+}
+
+trait BodySink<A>: Clone + Send + Sync {
+    type Body: Send + 'static;
+    fn limit(&self, accepted: &A) -> usize;
+    fn too_large_error(&self, _accepted: &A) -> PageFetchError {
+        PageFetchError::BodyTooLarge
+    }
+    fn read<'a>(
+        &'a self,
+        accepted: &'a A,
+        response: reqwest::Response,
+        limit: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<Self::Body, BodyReadError>> + Send + 'a>>;
+}
+
+#[derive(Clone, Copy)]
+struct MemorySink {
+    limit: usize,
+}
+
+impl<A> BodySink<A> for MemorySink {
+    type Body = Vec<u8>;
+
+    fn limit(&self, _accepted: &A) -> usize {
+        self.limit
+    }
+
+    fn read<'a>(
+        &'a self,
+        _accepted: &'a A,
+        response: reqwest::Response,
+        limit: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<Self::Body, BodyReadError>> + Send + 'a>> {
+        Box::pin(read_body_limited(response, limit))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeedPlan {
+    Html,
+    Markdown,
+    File,
+}
+
+enum SeedBody {
+    Page(Vec<u8>, PageFormat),
+    File(StreamedFile),
+}
+
+/// One explicit Seed HTTP response: either an HTML/Markdown page or a streamed file.
+pub(crate) enum SeedResponse {
+    Page(PageResponse, PageFormat),
+    File(PageResponse<StreamedFile>),
+}
+
+#[derive(Clone)]
+struct SeedSink {
+    path_for_file: Arc<dyn Fn() -> Result<PathBuf, String> + Send + Sync>,
+}
+
+impl BodySink<SeedPlan> for SeedSink {
+    type Body = SeedBody;
+
+    fn limit(&self, plan: &SeedPlan) -> usize {
+        match plan {
+            SeedPlan::Html | SeedPlan::Markdown => MAX_HTML_BYTES,
+            SeedPlan::File => MAX_FILE_BYTES,
+        }
+    }
+
+    fn too_large_error(&self, plan: &SeedPlan) -> PageFetchError {
+        match plan {
+            SeedPlan::Html | SeedPlan::Markdown => PageFetchError::BodyTooLarge,
+            SeedPlan::File => PageFetchError::FileTooLarge,
+        }
+    }
+
+    fn read<'a>(
+        &'a self,
+        plan: &'a SeedPlan,
+        response: reqwest::Response,
+        limit: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<Self::Body, BodyReadError>> + Send + 'a>> {
+        match plan {
+            SeedPlan::Html => Box::pin(async move {
+                read_body_limited(response, limit)
+                    .await
+                    .map(|bytes| SeedBody::Page(bytes, PageFormat::Html))
+            }),
+            SeedPlan::Markdown => Box::pin(async move {
+                read_body_limited(response, limit)
+                    .await
+                    .map(|bytes| SeedBody::Page(bytes, PageFormat::Markdown))
+            }),
+            SeedPlan::File => {
+                let factory = Arc::clone(&self.path_for_file);
+                Box::pin(async move {
+                    let path = factory().map_err(BodyReadError::Failed)?;
+                    stream_body_to_file(response, limit, path)
+                        .await
+                        .map(SeedBody::File)
+                })
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct FileSink {
+    path: PathBuf,
+}
+
+impl<A> BodySink<A> for FileSink {
+    type Body = StreamedFile;
+
+    fn limit(&self, _accepted: &A) -> usize {
+        MAX_FILE_BYTES
+    }
+
+    fn too_large_error(&self, _accepted: &A) -> PageFetchError {
+        PageFetchError::FileTooLarge
+    }
+
+    fn read<'a>(
+        &'a self,
+        _accepted: &'a A,
+        response: reqwest::Response,
+        limit: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<Self::Body, BodyReadError>> + Send + 'a>> {
+        let path: &Path = &self.path;
+        let path_buf = path.to_path_buf();
+        Box::pin(stream_body_to_file(response, limit, path_buf))
     }
 }
 
@@ -1118,6 +1486,218 @@ mod tests {
         let c = Url::parse("http://example.com:8080/z").unwrap();
         assert_eq!(host_key(&a), host_key(&b));
         assert_ne!(host_key(&a), host_key(&c));
+    }
+
+    fn http_fixture<F>(
+        requests: usize,
+        handler: F,
+    ) -> (String, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>)
+    where
+        F: Fn(usize) -> Vec<u8> + Send + 'static,
+    {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fixture");
+        let port = listener.local_addr().expect("addr").port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        let handle = std::thread::spawn(move || {
+            for idx in 0..requests {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&req).into_owned();
+                let headers = text
+                    .split("\r\n")
+                    .skip(1)
+                    .take_while(|l| !l.is_empty())
+                    .map(|l| l.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                seen_clone.lock().unwrap().push(headers);
+                let response = handler(idx);
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), seen, handle)
+    }
+
+    fn http_response_head(status: &str, headers: &str) -> Vec<u8> {
+        format!("HTTP/1.1 {status}\r\n{headers}Connection: close\r\n\r\n").into_bytes()
+    }
+
+    fn chunked_body(bytes: &[u8], chunk: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for piece in bytes.chunks(chunk) {
+            out.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
+            out.extend_from_slice(piece);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"0\r\n\r\n");
+        out
+    }
+
+    #[tokio::test]
+    async fn fetch_file_streams_to_disk_with_hash_and_accepts_headers() {
+        let body = {
+            let mut b = b"%PDF-1.7\n".to_vec();
+            b.resize(2 * 1024 * 1024 + 123, b'x');
+            b
+        };
+        let expected_hash = naming::sha256_hex(&body);
+        let serve = body.clone();
+        let len = body.len();
+        let (base, headers, server) = http_fixture(1, move |_| {
+            let mut out = http_response_head(
+                "200 OK",
+                &format!(
+                    "Content-Type: application/pdf; charset=binary\r\nContent-Length: {len}\r\n"
+                ),
+            );
+            out.extend_from_slice(&serve);
+            out
+        });
+        let config = CaptureConfig::new("unused")
+            .with_delay(Duration::from_secs(5))
+            .with_retries(0);
+        let http = HttpClient::new(&config).unwrap();
+        let scheduler = Arc::new(Scheduler::new(1, Duration::from_secs(5)));
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/unit-test-tmp")
+            .join(format!("http-stream-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("stream.pdf.part");
+        let url = Url::parse(&format!("{base}/doc.pdf")).unwrap();
+        let result = http.fetch_file(&scheduler, &url, dest.clone()).await;
+        server.join().unwrap();
+        let response = result.expect("stream fetch succeeds");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body.bytes, 2 * 1024 * 1024 + 123);
+        assert_eq!(response.body.sha256, expected_hash);
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        let sent = headers.lock().unwrap();
+        assert!(sent[0].contains("accept: */*"), "{}", sent[0]);
+        assert!(
+            sent[0].contains("accept-language: en, *;q=0.5"),
+            "{}",
+            sent[0]
+        );
+        drop(sent);
+        // Dropping response cleans up if not persisted; caller renames first in pipeline.
+        let renamed = dir.join("stream.pdf");
+        std::fs::rename(&response.body.path, &renamed).unwrap();
+        drop(response);
+        assert!(renamed.is_file());
+        assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fetch_file_oversize_is_terminal_and_removes_partial_file() {
+        let body = vec![b'A'; 64 * 1024 * 1024 + 1];
+        let serve = body.clone();
+        let (base, _headers, server) = http_fixture(1, move |_| {
+            let mut out = http_response_head(
+                "200 OK",
+                "Content-Type: application/pdf\r\nTransfer-Encoding: chunked\r\n",
+            );
+            out.extend_from_slice(&chunked_body(&serve, 256 * 1024));
+            out
+        });
+        let config = CaptureConfig::new("unused").with_retries(3);
+        let http = HttpClient::new(&config).unwrap();
+        let scheduler = Arc::new(Scheduler::new(1, Duration::ZERO));
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/unit-test-tmp")
+            .join(format!("http-oversize-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("big.bin.part");
+        let url = Url::parse(&format!("{base}/big.pdf")).unwrap();
+        let result = http.fetch_file(&scheduler, &url, dest.clone()).await;
+        server.join().unwrap();
+        let failure = result.expect_err("oversize fails");
+        assert!(
+            matches!(failure.error, PageFetchError::FileTooLarge),
+            "{:?}",
+            failure.error
+        );
+        assert!(!dest.exists(), "partial temp file removed");
+
+        // Exactly 64 MiB succeeds.
+        let exact = vec![b'B'; 64 * 1024 * 1024];
+        let serve_exact = exact.clone();
+        let len_exact = exact.len();
+        let (base2, _h2, server2) = http_fixture(1, move |_| {
+            let mut out = http_response_head(
+                "200 OK",
+                &format!(
+                    "Content-Type: application/octet-stream\r\nContent-Length: {len_exact}\r\n"
+                ),
+            );
+            out.extend_from_slice(&serve_exact);
+            out
+        });
+        let url2 = Url::parse(&format!("{base2}/exact.pdf")).unwrap();
+        let dest2 = dir.join("exact.part");
+        let ok = http.fetch_file(&scheduler, &url2, dest2.clone()).await;
+        server2.join().unwrap();
+        let ok = ok.expect("exact 64 MiB accepted");
+        assert_eq!(ok.body.bytes, 64 * 1024 * 1024);
+        drop(ok);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fetch_file_retry_truncates_and_resets_hash_and_count() {
+        let good = b"%PDF-1.7\ncomplete attempt two PDF bytes".to_vec();
+        let expected_hash = naming::sha256_hex(&good);
+        let serve_good = good.clone();
+        // Attempt 0 declares a large Content-Length and drops mid-body; attempt 1 sends full PDF.
+        let (base, _headers, server) = http_fixture(2, move |idx| {
+            if idx == 0 {
+                let mut out = http_response_head(
+                    "200 OK",
+                    "Content-Type: application/pdf\r\nContent-Length: 500000\r\n",
+                );
+                out.extend_from_slice(b"%PDF-1.7\npartial first attempt bytes");
+                out
+            } else {
+                let mut head = http_response_head(
+                    "200 OK",
+                    &format!(
+                        "Content-Type: application/pdf\r\nContent-Length: {}\r\n",
+                        serve_good.len()
+                    ),
+                );
+                head.extend_from_slice(&serve_good);
+                head
+            }
+        });
+        let config = CaptureConfig::new("unused").with_retries(2);
+        let http = HttpClient::new(&config).unwrap();
+        let scheduler = Arc::new(Scheduler::new(1, Duration::ZERO));
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/unit-test-tmp")
+            .join(format!("http-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("retry.pdf.part");
+        let url = Url::parse(&format!("{base}/retry.pdf")).unwrap();
+        let result = http.fetch_file(&scheduler, &url, dest.clone()).await;
+        server.join().unwrap();
+        let response = result.expect("retry succeeds");
+        assert_eq!(response.body.bytes, good.len() as u64);
+        assert_eq!(response.body.sha256, expected_hash);
+        assert_eq!(std::fs::read(&dest).unwrap(), good);
+        drop(response);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

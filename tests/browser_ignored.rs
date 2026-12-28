@@ -157,9 +157,9 @@ fn browser_outcome_hard_failures_have_no_http_fallback() {
         "/notfound" => Response::new(404)
             .with_header("Content-Type", "text/html")
             .with_body(b"<html><body><h1>Not found</h1></body></html>".to_vec()),
-        "/plain" => Response::new(200)
-            .with_header("Content-Type", "text/plain")
-            .with_body(b"plain text document".to_vec()),
+        "/markdown" => Response::new(200)
+            .with_header("Content-Type", "text/markdown")
+            .with_body(b"# plain markdown document body".to_vec()),
         "/empty" => Response::html(
             "<!DOCTYPE html><html><head><title>Empty</title></head><body></body></html>",
         ),
@@ -168,7 +168,7 @@ fn browser_outcome_hard_failures_have_no_http_fallback() {
     let dir = TestDir::new("real-browser-hard-failures");
     let cases = [
         ("/notfound", "http_status"),
-        ("/plain", "unsupported_media_type"),
+        ("/markdown", "unsupported_media_type"),
         ("/empty", "no_usable_content"),
     ];
     for (index, (path, expected_code)) in cases.iter().enumerate() {
@@ -219,9 +219,9 @@ fn browser_outcome_hard_failures_have_no_http_fallback() {
                     "{entry}"
                 );
             }
-            "/plain" => {
+            "/markdown" => {
                 assert_eq!(
-                    entry["error"]["diagnostics"]["content_type"], "text/plain",
+                    entry["error"]["diagnostics"]["content_type"], "text/markdown",
                     "{entry}"
                 );
                 assert!(
@@ -480,15 +480,15 @@ fn post_load_navigation_validates_latest_response_status_and_media_type() {
     }
     let final_404 = "<!DOCTYPE html><html><head><title>Missing Final</title></head><body>\
         <main><article><h1>Missing Final</h1><p>This readable error document has enough prose to pass extraction if stale status metadata were trusted instead of the final navigation response.</p></article></main></body></html>";
-    let final_plain =
-        "plain text final document with readable prose that should never be captured as HTML";
+    let final_markdown =
+        "# Markdown final document with prose that Seed refetch rejects as markdown media";
     let server = Server::new(move |req| match req.path.as_str() {
         "/nav-404/initial" => Response::html(initial_page("/nav-404/final")),
         "/nav-404/final" => Response::html(final_404).with_status(404),
-        "/nav-plain/initial" => Response::html(initial_page("/nav-plain/final")),
-        "/nav-plain/final" => Response::new(200)
-            .with_header("Content-Type", "text/plain; charset=utf-8")
-            .with_body(final_plain.as_bytes().to_vec()),
+        "/nav-markdown/initial" => Response::html(initial_page("/nav-markdown/final")),
+        "/nav-markdown/final" => Response::new(200)
+            .with_header("Content-Type", "text/markdown; charset=utf-8")
+            .with_body(final_markdown.as_bytes().to_vec()),
         _ => Response::new(404).without_content_type(),
     });
     let dir = TestDir::new("real-browser-post-load-navigation");
@@ -501,8 +501,8 @@ fn post_load_navigation_validates_latest_response_status_and_media_type() {
             Some(404u16),
         ),
         (
-            "/nav-plain/initial",
-            "/nav-plain/final",
+            "/nav-markdown/initial",
+            "/nav-markdown/final",
             "unsupported_media_type",
             None,
         ),
@@ -1439,4 +1439,202 @@ fn browser_rendered_seed_links_are_followed_with_discovered_list() {
         format!("../{next_bundle}/index.md")
     );
     assert!(seed_bundle.join(&parsed.discovered[0]["path"]).is_file());
+}
+
+fn stored_zip_fixture() -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cd = Vec::new();
+    let name = b"hello.txt";
+    let data = b"inside zip";
+    out.extend_from_slice(&0x04034b50u32.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(name);
+    out.extend_from_slice(data);
+
+    cd.extend_from_slice(&0x02014b50u32.to_le_bytes());
+    cd.extend_from_slice(&20u16.to_le_bytes());
+    cd.extend_from_slice(&20u16.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u32.to_le_bytes());
+    cd.extend_from_slice(&0u32.to_le_bytes());
+    cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u32.to_le_bytes());
+    cd.extend_from_slice(&0u32.to_le_bytes());
+    cd.extend_from_slice(name);
+
+    let cd_offset = out.len() as u32;
+    let cd_size = cd.len() as u32;
+    out.extend_from_slice(&cd);
+    out.extend_from_slice(&0x06054b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+#[ignore = "requires installed Playwright chromium; run `grubby-hands install-browser chromium` first"]
+fn forced_render_pdf_and_zip_seeds_refetch_over_http_to_file_only_bundles() {
+    use std::sync::Mutex;
+    let pdf =
+        b"%PDF-1.7\n%real chromium seed pdf payload\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"
+            .to_vec();
+    let zip = stored_zip_fixture();
+    let pdf_c = pdf.clone();
+    let zip_c = zip.clone();
+    let seen = Arc::new(Mutex::new(Vec::<(String, String, Option<String>)>::new()));
+    let seen_c = Arc::clone(&seen);
+    let server = Server::new(move |req| {
+        seen_c.lock().unwrap().push((
+            req.path.clone(),
+            req.header("user-agent").unwrap_or("").to_string(),
+            req.header("accept").map(str::to_string),
+        ));
+        match req.path.as_str() {
+            "/files/sample.pdf" => Response::new(200)
+                .with_header("Content-Type", "application/pdf")
+                .with_body(pdf_c.clone()),
+            "/archives/pack.zip" => Response::new(200)
+                .with_header("Content-Type", "application/zip")
+                .with_body(zip_c.clone()),
+            _ => Response::new(404).without_content_type(),
+        }
+    });
+    let dir = TestDir::new("real-browser-file-only-seeds");
+    for (path, raw_name, expected_bytes) in [
+        ("/files/sample.pdf", "raw.pdf", &pdf),
+        ("/archives/pack.zip", "raw.zip", &zip),
+    ] {
+        let dest = dir.join(raw_name);
+        let url = server.url(path);
+        let run = run_cli(
+            &[
+                "--dir",
+                dest.to_str().unwrap(),
+                "--json",
+                "--delay",
+                "0",
+                "--retries",
+                "1",
+                "--timeout",
+                "20s",
+                "--render",
+                &url,
+            ],
+            dir.path(),
+        );
+        assert_eq!(
+            run.code(),
+            0,
+            "{path} --render stdout:\n{}\nstderr:\n{}",
+            run.stdout,
+            run.stderr
+        );
+        let report = run.json();
+        assert_eq!(report["schema_version"], 3);
+        let entry = &report["entries"][0];
+        assert_eq!(entry["status"], "complete", "{entry}");
+        assert_eq!(entry["final_url"], server.url(path));
+        let bundle = dest.join(entry["bundle"].as_str().unwrap());
+        assert_eq!(
+            fs::read(bundle.join(raw_name)).unwrap(),
+            *expected_bytes,
+            "{path} exact bytes"
+        );
+        let (index_text, metadata, parsed) = read_bundle(&bundle);
+        assert_eq!(metadata["schema_version"], 4);
+        assert_eq!(metadata["extraction"]["mode"], "source_document");
+        assert_eq!(metadata["fetch"]["mode"], "http");
+        assert!(metadata["fetch"]["browser"].is_null());
+        assert!(metadata["fetch"]["render_reason"].is_null());
+        assert_eq!(metadata["http_status"], 200);
+        assert_eq!(metadata["assets"], serde_json::json!([]));
+        assert_eq!(metadata["attachments"], serde_json::json!([]));
+        assert_eq!(metadata["discovered"], serde_json::json!([]));
+        assert_eq!(metadata["warnings"], serde_json::json!([]));
+        assert_eq!(parsed.frontmatter["fetch_mode"], "http");
+        assert!(index_text.contains(&format!("[{raw_name}]({raw_name})")));
+
+        // Fixture logs show both browser navigation and an HTTP refetch with `Accept: */*`.
+        let logs = seen.lock().unwrap();
+        let path_logs: Vec<_> = logs.iter().filter(|(p, _, _)| p == path).collect();
+        assert!(
+            path_logs.len() >= 2,
+            "{path} loaded by browser and refetched over HTTP: {path_logs:?}"
+        );
+        assert!(
+            path_logs
+                .iter()
+                .any(|(_, ua, _)| !ua.starts_with("grubby-hands")),
+            "browser UA request present"
+        );
+        assert!(
+            path_logs
+                .iter()
+                .any(|(_, ua, accept)| ua.starts_with("grubby-hands")
+                    && accept.as_deref() == Some("*/*")),
+            "HTTP refetch with Accept */* present: {path_logs:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires installed Playwright chromium; run `grubby-hands install-browser chromium` first"]
+fn forced_render_text_plain_seed_refetches_to_raw_txt_file_only_bundle() {
+    let text_body = b"Plain text served to browser DOM and then refetched as raw.txt\n".to_vec();
+    let text_c = text_body.clone();
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/notes" => Response::new(200)
+            .with_header("Content-Type", "text/plain; charset=utf-8")
+            .with_body(text_c.clone()),
+        _ => Response::new(404),
+    });
+    let dir = TestDir::new("real-browser-text-plain-seed");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--render",
+            &server.url("/notes"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let bundle = bundle_path(&dest, &run.json());
+    assert_eq!(fs::read(bundle.join("raw.txt")).unwrap(), text_body);
+    let (_, metadata, parsed) = read_bundle(&bundle);
+    assert_eq!(metadata["extraction"]["mode"], "source_document");
+    assert_eq!(metadata["fetch"]["mode"], "http");
+    assert_eq!(parsed.frontmatter["fetch_mode"], "http");
 }

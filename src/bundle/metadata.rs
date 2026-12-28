@@ -1,6 +1,6 @@
 //! Bundle `metadata.json` shape and schema version.
 
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::assets::AssetMetadata;
 use crate::config::BrowserEngine;
@@ -9,7 +9,7 @@ use crate::extract::ExtractionMode;
 use crate::naming::INDEX_FILE;
 
 /// Current `metadata.json` schema version.
-pub(crate) const METADATA_SCHEMA_VERSION: u32 = 3;
+pub(crate) const METADATA_SCHEMA_VERSION: u32 = 4;
 
 /// Tool version recorded in metadata and capture reports.
 pub(crate) fn tool_version() -> String {
@@ -99,8 +99,21 @@ pub(crate) struct ExtractionInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Artifacts {
     pub markdown: String,
-    /// The raw page as fetched or rendered: `raw.html` or `raw.md`.
+    /// The raw page (`raw.html`, `raw.md`) or file-only `raw.<ext>` artifact name.
     pub raw: String,
+}
+
+/// One saved linked attachment in `attachments/` (`media_type` essence or `null`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AttachmentMetadata {
+    /// Fragment-cleared normalized link URL identity.
+    pub url: String,
+    /// Bundle-relative path `attachments/<filename>`.
+    pub path: String,
+    pub bytes: u64,
+    pub sha256: String,
+    /// Lowercase media-type essence of the response, or `None` when missing/empty.
+    pub media_type: Option<String>,
 }
 
 /// One Discovered List item: a page this bundle links to that the same run captured.
@@ -128,6 +141,8 @@ pub(crate) struct BundleMetadata {
     pub extraction: ExtractionInfo,
     pub artifacts: Artifacts,
     pub assets: Vec<AssetMetadata>,
+    /// Downloaded linked files (schema 4+); empty when none.
+    pub attachments: Vec<AttachmentMetadata>,
     /// The Discovered List; empty when the run did not follow links.
     pub discovered: Vec<DiscoveredPage>,
     pub warnings: Vec<Warning>,
@@ -146,6 +161,7 @@ impl BundleMetadata {
         extraction: ExtractionInfo,
         raw_file: &str,
         assets: Vec<AssetMetadata>,
+        attachments: Vec<AttachmentMetadata>,
         warnings: Vec<Warning>,
     ) -> Self {
         Self {
@@ -163,6 +179,7 @@ impl BundleMetadata {
                 raw: raw_file.to_string(),
             },
             assets,
+            attachments,
             discovered: Vec::new(),
             warnings,
         }
@@ -207,6 +224,22 @@ mod tests {
                 sha256: "ab".into(),
                 media_type: "image/png".into(),
             }],
+            attachments: vec![
+                AttachmentMetadata {
+                    url: "https://example.com/doc.pdf".into(),
+                    path: "attachments/doc-12345678.pdf".into(),
+                    bytes: 12,
+                    sha256: "cd".into(),
+                    media_type: Some("application/pdf".into()),
+                },
+                AttachmentMetadata {
+                    url: "https://example.com/data.csv".into(),
+                    path: "attachments/data-87654321.csv".into(),
+                    bytes: 4,
+                    sha256: "ef".into(),
+                    media_type: None,
+                },
+            ],
             discovered: vec![
                 DiscoveredPage {
                     url: "https://example.com/b".into(),
@@ -224,7 +257,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&metadata).unwrap(),
             serde_json::json!({
-                "schema_version": 3,
+                "schema_version": 4,
                 "tool_version": "0.1.0",
                 "status": "partial",
                 "source_url": "https://example.com/a#x",
@@ -247,6 +280,22 @@ mod tests {
                     "sha256": "ab",
                     "media_type": "image/png"
                 }],
+                "attachments": [
+                    {
+                        "url": "https://example.com/doc.pdf",
+                        "path": "attachments/doc-12345678.pdf",
+                        "bytes": 12,
+                        "sha256": "cd",
+                        "media_type": "application/pdf"
+                    },
+                    {
+                        "url": "https://example.com/data.csv",
+                        "path": "attachments/data-87654321.csv",
+                        "bytes": 4,
+                        "sha256": "ef",
+                        "media_type": null
+                    }
+                ],
                 "discovered": [
                     {"url": "https://example.com/b", "title": "B", "bundle": "example.com-b-00000000"},
                     {"url": "https://example.com/c", "title": null, "bundle": "example.com-c-00000000"}

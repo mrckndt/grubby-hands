@@ -5,7 +5,9 @@ mod assemble;
 pub(crate) mod metadata;
 pub(crate) mod report;
 
-pub(crate) use assemble::{CapturedPage, StagedBundle, stage_bundle};
+pub(crate) use assemble::{CapturedPage, StagedBundle, stage_bundle, stage_file_only_bundle};
+
+pub(crate) use metadata::AttachmentMetadata;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -192,18 +194,49 @@ pub(crate) enum TargetState {
     Foreign,
 }
 
-fn is_normal_relative(path: &Path) -> bool {
-    if path.as_os_str().is_empty() || path.is_absolute() {
+/// Whether `relative` is a non-empty relative path of normal components with no
+/// backslash, `..`, `.`, or empty segments, and every component (including the
+/// parent chain from `target_root`) is non-symlink with a regular file at the leaf.
+fn is_safe_bundle_file(target_root: &Path, relative: &str) -> bool {
+    if relative.is_empty() || relative.contains('\\') || relative.starts_with('/') {
         return false;
     }
-    let mut any = false;
-    for component in path.components() {
-        match component {
-            Component::Normal(_) => any = true,
-            _ => return false,
+    if !Path::new(relative).is_relative() {
+        return false;
+    }
+    if !relative.split('/').all(|seg| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && Path::new(seg)
+                .components()
+                .all(|component| matches!(component, Component::Normal(_)))
+    }) {
+        return false;
+    }
+    let mut current = target_root.to_path_buf();
+    let mut segments = relative.split('/').peekable();
+    while let Some(segment) = segments.next() {
+        current.push(segment);
+        let Ok(meta) = fs::symlink_metadata(&current) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        if segments.peek().is_none() {
+            return meta.is_file();
         }
     }
-    any
+    false
+}
+
+fn is_direct_attachment_path(relative: &str) -> bool {
+    let mut parts = relative.split('/');
+    if parts.next() != Some("attachments") {
+        return false;
+    }
+    matches!((parts.next(), parts.next()), (Some(name), None) if !name.is_empty())
 }
 
 /// Inspect a target bundle directory for ownership by the tool for this normalized URL.
@@ -233,7 +266,13 @@ struct OwnershipProbe {
     source_url: String,
     #[serde(default)]
     artifacts: Option<ArtifactsProbe>,
+    #[serde(default)]
+    extraction: Option<ExtractionProbe>,
     assets: Vec<AssetProbe>,
+    #[serde(default)]
+    attachments: Option<Vec<AssetProbe>>,
+    #[serde(default)]
+    discovered: Option<Vec<IgnoredAny>>,
     #[serde(default)]
     warnings: Vec<IgnoredAny>,
 }
@@ -243,11 +282,15 @@ struct ArtifactsProbe {
     raw: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct ExtractionProbe {
+    mode: Option<String>,
+}
+
 impl OwnershipProbe {
-    /// The raw artifact file the bundle must hold: always `raw.html` in schema 1; in
-    /// schemas 2 and 3 the `raw.html` or `raw.md` named in `artifacts.raw`. `None` for any
-    /// other schema or raw name.
-    fn raw_file(&self) -> Option<&'static str> {
+    /// The raw artifact file the bundle must hold after checking the schema branch
+    /// rules (page vs file-only on schema 4, legacy rules on schemas 1-3).
+    fn raw_file(&self) -> Option<&str> {
         match self.schema_version {
             1 => Some(RAW_HTML_FILE),
             2 | 3 => match self.artifacts.as_ref()?.raw.as_deref()? {
@@ -255,6 +298,32 @@ impl OwnershipProbe {
                 RAW_MARKDOWN_FILE => Some(RAW_MARKDOWN_FILE),
                 _ => None,
             },
+            4 => {
+                let mode = self.extraction.as_ref()?.mode.as_deref()?;
+                let raw = self.artifacts.as_ref()?.raw.as_deref()?;
+                let attachments = self.attachments.as_deref()?;
+                match mode {
+                    "main" | "full" | "fallback_full" | "source_markdown"
+                        if raw == RAW_HTML_FILE || raw == RAW_MARKDOWN_FILE =>
+                    {
+                        Some(raw)
+                    }
+                    "source_document"
+                        if raw
+                            .strip_prefix("raw.")
+                            .is_some_and(crate::filetypes::is_safe_raw_extension)
+                            && self.assets.is_empty()
+                            && attachments.is_empty()
+                            && self
+                                .discovered
+                                .as_ref()
+                                .is_some_and(|discovered| discovered.is_empty()) =>
+                    {
+                        Some(raw)
+                    }
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
@@ -266,19 +335,18 @@ struct AssetProbe {
 }
 
 /// Warning count of an owned bundle at `target`, or `None` when it is not a tool-owned
-/// complete or partial bundle for `normalized_source`.
+/// complete or partial bundle for `normalized_source`. Every referenced artifact path
+/// is checked component-by-component for non-symlink regular files (schemas 1-4).
 fn owned_warning_count(target: &Path, normalized_source: &str) -> Option<u32> {
-    let root = fs::canonicalize(target).ok()?;
-    if !is_file_within(&root, &target.join(METADATA_FILE)) {
+    if !is_safe_bundle_file(target, METADATA_FILE) {
         return None;
     }
     let text = fs::read_to_string(target.join(METADATA_FILE)).ok()?;
     let probe: OwnershipProbe = serde_json::from_str(&text).ok()?;
     let raw_file = probe.raw_file()?;
     if probe.status == EntryStatus::Failed
-        || ![INDEX_FILE, raw_file]
-            .iter()
-            .all(|name| is_file_within(&root, &target.join(name)))
+        || !is_safe_bundle_file(target, INDEX_FILE)
+        || !is_safe_bundle_file(target, raw_file)
     {
         return None;
     }
@@ -286,16 +354,20 @@ fn owned_warning_count(target: &Path, normalized_source: &str) -> Option<u32> {
     if naming::normalized_url_string(&source) != normalized_source {
         return None;
     }
-    let assets_inside = probe.assets.iter().all(|asset| {
-        let relative = Path::new(&asset.path);
-        is_normal_relative(relative) && is_file_within(&root, &target.join(relative))
+    let assets_ok = probe
+        .assets
+        .iter()
+        .all(|asset| is_safe_bundle_file(target, &asset.path));
+    let attachments_ok = probe.attachments.as_ref().is_none_or(|list| {
+        list.iter().all(|item| {
+            is_safe_bundle_file(target, &item.path) && is_direct_attachment_path(&item.path)
+        })
     });
-    assets_inside.then_some(probe.warnings.len() as u32)
-}
-
-/// Whether `path` resolves to a regular file inside the canonical directory `root`.
-fn is_file_within(root: &Path, path: &Path) -> bool {
-    fs::canonicalize(path).is_ok_and(|canon| canon.starts_with(root) && canon.is_file())
+    if assets_ok && attachments_ok {
+        Some(probe.warnings.len() as u32)
+    } else {
+        None
+    }
 }
 
 fn remove_dir_best_effort(path: &Path) {
@@ -354,29 +426,107 @@ fn write_synced_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// The raw page saved next to `index.md`: its bundle file name and exact bytes.
+/// RAII owner of a staging directory: removes it on drop unless ownership of the
+/// directory was transferred to a `StagedBundle` via `into_path`.
+pub(crate) struct StagingWorkspace {
+    path: PathBuf,
+    active: bool,
+}
+
+impl StagingWorkspace {
+    pub(crate) fn create(destination: &Path, bundle_name: &str) -> Result<Self, String> {
+        let path = create_staging(destination, bundle_name)?;
+        Ok(Self { path, active: true })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Transfer directory cleanup responsibility to the caller (the `StagedBundle`).
+    pub(crate) fn into_path(mut self) -> PathBuf {
+        self.active = false;
+        self.path.clone()
+    }
+}
+
+impl Drop for StagingWorkspace {
+    fn drop(&mut self) {
+        if self.active {
+            remove_dir_best_effort(&self.path);
+        }
+    }
+}
+
+/// The raw artifact saved next to `index.md`: bundle file name and bytes, or `None`
+/// bytes when already streamed into staging at `file`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RawArtifact {
-    pub file: &'static str,
-    pub bytes: Vec<u8>,
+    pub file: String,
+    pub bytes: Option<Vec<u8>>,
 }
 
 impl RawArtifact {
     /// HTML as fetched or rendered, saved as `raw.html`.
     pub(crate) fn html(bytes: Vec<u8>) -> Self {
         Self {
-            file: RAW_HTML_FILE,
-            bytes,
+            file: RAW_HTML_FILE.to_string(),
+            bytes: Some(bytes),
         }
     }
 
     /// Markdown as served, saved as `raw.md`.
     pub(crate) fn markdown(bytes: Vec<u8>) -> Self {
         Self {
-            file: RAW_MARKDOWN_FILE,
-            bytes,
+            file: RAW_MARKDOWN_FILE.to_string(),
+            bytes: Some(bytes),
         }
     }
+
+    /// Raw file already streamed into staging under `file`.
+    pub(crate) fn staged(file: impl Into<String>) -> Self {
+        Self {
+            file: file.into(),
+            bytes: None,
+        }
+    }
+}
+
+/// Rename validated streamed attachment temp files into `staging/attachments/` and
+/// sync the directory; removes `attachments/` if present and empty. Only non-empty
+/// moves should be passed (lazy creation of `attachments/`).
+pub(crate) fn place_staged_attachments(
+    staging: &Path,
+    moves: &[(PathBuf, String)],
+) -> Result<(), String> {
+    let attachments_dir = staging.join("attachments");
+    if moves.is_empty() {
+        if attachments_dir.exists() {
+            let _ = fs::remove_dir(&attachments_dir);
+        }
+        return Ok(());
+    }
+    fs::create_dir(&attachments_dir)
+        .or_else(|err| {
+            if attachments_dir.is_dir() {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        })
+        .map_err(|err| format!("failed to create {}: {err}", attachments_dir.display()))?;
+    for (from, relative) in moves {
+        let target = staging.join(relative);
+        fs::rename(from, &target).map_err(|err| {
+            format!(
+                "failed to move {} to {}: {err}",
+                from.display(),
+                target.display()
+            )
+        })?;
+    }
+    sync_dir(&attachments_dir)
+        .map_err(|err| format!("failed to sync {}: {err}", attachments_dir.display()))
 }
 
 /// Write and flush the raw page and assets into staging. Assets are written only when
@@ -386,7 +536,9 @@ fn write_staging_payload(
     raw: &RawArtifact,
     files: &[AssetFile],
 ) -> Result<(), String> {
-    write_synced_file(&staging.join(raw.file), &raw.bytes)?;
+    if let Some(bytes) = &raw.bytes {
+        write_synced_file(&staging.join(&raw.file), bytes)?;
+    }
     if !files.is_empty() {
         let assets_dir = staging.join("assets");
         fs::create_dir(&assets_dir)
@@ -576,6 +728,7 @@ mod tests {
                 raw: "raw.html".into(),
             },
             assets: vec![],
+            attachments: vec![],
             discovered: vec![],
             warnings: vec![],
         }
@@ -781,7 +934,7 @@ mod tests {
         );
 
         // Unsupported schema is foreign.
-        metadata["schema_version"] = serde_json::json!(4);
+        metadata["schema_version"] = serde_json::json!(5);
         set_raw(&mut metadata, "raw.html");
         assert_eq!(
             inspect_target(dest, &bundle_name, normalized),
@@ -914,7 +1067,355 @@ mod tests {
             })
             .collect();
         assert!(leftover_trash.is_empty());
-        assert_eq!(super::metadata::METADATA_SCHEMA_VERSION, 3);
+        assert_eq!(super::metadata::METADATA_SCHEMA_VERSION, 4);
+    }
+
+    fn base_metadata_json(
+        normalized: &str,
+        schema: u32,
+        mode: &str,
+        raw: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": schema,
+            "tool_version": "0.2.3",
+            "status": "complete",
+            "source_url": normalized,
+            "final_url": normalized,
+            "http_status": 200,
+            "fetched_at": "2026-12-24T12:00:00Z",
+            "fetch": {"mode": "http", "browser": null, "render_reason": null},
+            "extraction": {
+                "mode": mode,
+                "title": null,
+                "byline": null,
+                "site_name": null,
+                "published_at": null
+            },
+            "artifacts": {"markdown": "index.md", "raw": raw},
+            "assets": [],
+            "attachments": [],
+            "discovered": [],
+            "warnings": []
+        })
+    }
+
+    fn write_json_bundle(
+        dest: &Path,
+        name: &str,
+        metadata: &serde_json::Value,
+        extra_files: &[(&str, &[u8])],
+    ) -> PathBuf {
+        let target = dest.join(name);
+        let _ = fs::remove_dir_all(&target);
+        fs::create_dir_all(&target).unwrap();
+        for (rel, bytes) in extra_files {
+            let p = target.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let _ = fs::write(p, bytes);
+        }
+        fs::write(target.join("index.md"), b"# Index\n").unwrap();
+        if !extra_files.iter().any(|(rel, _)| *rel == "raw.html") {
+            fs::write(target.join("raw.html"), b"<html>raw</html>").unwrap();
+        }
+        fs::write(
+            target.join("metadata.json"),
+            serde_json::to_vec_pretty(metadata).unwrap(),
+        )
+        .unwrap();
+        target
+    }
+
+    #[test]
+    fn ownership_schema4_mutually_exclusive_page_and_file_only_branches() {
+        let dir = TestDir::new("ownership-v4-branches");
+        let dest = &dir.0;
+        let normalized = "https://example.com/doc";
+        let bundle_name = naming::bundle_name_for_url(&naming::parse_http_url(normalized).unwrap());
+        let inspect = || inspect_target(dest, &bundle_name, normalized);
+
+        // Valid schema 4 page bundle with and without attachments.
+        let mut page = base_metadata_json(normalized, 4, "main", "raw.html");
+        write_json_bundle(dest, &bundle_name, &page, &[]);
+        assert_eq!(inspect(), TargetState::Owned { warnings: 0 });
+
+        page["attachments"] = serde_json::json!([{
+            "url": "https://example.com/a.pdf",
+            "path": "attachments/a-12345678.pdf",
+            "bytes": 3,
+            "sha256": "ab",
+            "media_type": null
+        }]);
+        write_json_bundle(
+            dest,
+            &bundle_name,
+            &page,
+            &[("attachments/a-12345678.pdf", b"pdf")],
+        );
+        assert_eq!(inspect(), TargetState::Owned { warnings: 0 });
+
+        for mode in ["main", "full", "fallback_full", "source_markdown"] {
+            let mut m = base_metadata_json(normalized, 4, mode, "raw.md");
+            write_json_bundle(dest, &bundle_name, &m, &[("raw.md", b"# raw")]);
+            // helper also writes raw.html but metadata names raw.md -> must be Owned.
+            assert_eq!(inspect(), TargetState::Owned { warnings: 0 }, "mode {mode}");
+            m["artifacts"]["raw"] = serde_json::json!("raw.pdf");
+            write_json_bundle(
+                dest,
+                &bundle_name,
+                &m,
+                &[("raw.md", b"# raw"), ("raw.pdf", b"%PDF-")],
+            );
+            assert_eq!(
+                inspect(),
+                TargetState::Foreign,
+                "page mode {mode} with raw.pdf"
+            );
+        }
+
+        // Missing attachments key on schema 4 is foreign.
+        let mut no_att = base_metadata_json(normalized, 4, "main", "raw.html");
+        no_att.as_object_mut().unwrap().remove("attachments");
+        write_json_bundle(dest, &bundle_name, &no_att, &[]);
+        assert_eq!(inspect(), TargetState::Foreign, "missing attachments key");
+
+        // Valid file-only bundles.
+        for raw in ["raw.pdf", "raw.tar.gz", "raw.json", "raw.bin", "raw.svg"] {
+            let m = base_metadata_json(normalized, 4, "source_document", raw);
+            write_json_bundle(dest, &bundle_name, &m, &[(raw, b"bytes")]);
+            assert_eq!(
+                inspect(),
+                TargetState::Owned { warnings: 0 },
+                "file-only {raw}"
+            );
+        }
+
+        // Unsafe or forbidden raw names on source_document (files exist on disk!).
+        for raw in [
+            "raw..pdf",
+            "raw.a/b",
+            "raw.html",
+            "raw.htm",
+            "raw.xhtml",
+            "raw.md",
+            "raw.PDF",
+            "raw.pdf.",
+            "raw.a-b",
+        ] {
+            let m = base_metadata_json(normalized, 4, "source_document", raw);
+            write_json_bundle(dest, &bundle_name, &m, &[(raw, b"bytes")]);
+            assert_eq!(inspect(), TargetState::Foreign, "unsafe raw {raw}");
+        }
+
+        // source_document with non-empty attachments/assets/discovered is foreign.
+        let mut m = base_metadata_json(normalized, 4, "source_document", "raw.pdf");
+        write_json_bundle(dest, &bundle_name, &m, &[("raw.pdf", b"%PDF")]);
+        m["attachments"] = serde_json::json!([{"path": "attachments/a-12345678.pdf"}]);
+        write_json_bundle(
+            dest,
+            &bundle_name,
+            &m,
+            &[("raw.pdf", b"%PDF"), ("attachments/a-12345678.pdf", b"x")],
+        );
+        assert_eq!(
+            inspect(),
+            TargetState::Foreign,
+            "source_document non-empty attachments"
+        );
+
+        m["attachments"] = serde_json::json!([]);
+        m["assets"] = serde_json::json!([{"path": "assets/a.png"}]);
+        write_json_bundle(
+            dest,
+            &bundle_name,
+            &m,
+            &[("raw.pdf", b"%PDF"), ("assets/a.png", b"x")],
+        );
+        assert_eq!(
+            inspect(),
+            TargetState::Foreign,
+            "source_document non-empty assets"
+        );
+
+        m["assets"] = serde_json::json!([]);
+        m["discovered"] = serde_json::json!([{"url": "https://example.com/x"}]);
+        write_json_bundle(dest, &bundle_name, &m, &[("raw.pdf", b"%PDF")]);
+        assert_eq!(
+            inspect(),
+            TargetState::Foreign,
+            "source_document non-empty discovered"
+        );
+
+        // Schemas 1, 2, 3 still owned; raw name rules per schema.
+        for (schema, raw) in [
+            (1, "raw.html"),
+            (2, "raw.html"),
+            (2, "raw.md"),
+            (3, "raw.html"),
+            (3, "raw.md"),
+        ] {
+            let m = base_metadata_json(normalized, schema, "main", raw);
+            write_json_bundle(dest, &bundle_name, &m, &[(raw, b"raw")]);
+            assert_eq!(
+                inspect(),
+                TargetState::Owned { warnings: 0 },
+                "schema {schema} {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn ownership_rejects_traversal_dot_segments_backslash_and_symlinks() {
+        let dir = TestDir::new("ownership-paths");
+        let dest = &dir.0;
+        let normalized = "https://example.com/path-test";
+        let bundle_name = naming::bundle_name_for_url(&naming::parse_http_url(normalized).unwrap());
+
+        fs::write(dest.join("outside.png"), b"outside").unwrap();
+        fs::create_dir_all(dest.join("outside-dir")).unwrap();
+        fs::write(dest.join("outside-dir/x.png"), b"outside").unwrap();
+
+        for schema in [1u32, 2, 3, 4] {
+            let m = base_metadata_json(normalized, schema, "main", "raw.html");
+            for bad in [
+                "../outside.png",
+                "/abs.png",
+                "assets\\a.png",
+                "./assets/a.png",
+                "assets/./a.png",
+                "assets//a.png",
+                "assets/",
+                "assets/missing.png",
+            ] {
+                let mut m = m.clone();
+                m["assets"] = serde_json::json!([{"path": bad}]);
+                write_json_bundle(dest, &bundle_name, &m, &[]);
+                assert_eq!(
+                    inspect_target(dest, &bundle_name, normalized),
+                    TargetState::Foreign,
+                    "schema {schema} bad asset path {bad}"
+                );
+            }
+        }
+
+        // Schema 4 attachment paths must be directly attachments/<filename> and safe.
+        let mut m4 = base_metadata_json(normalized, 4, "main", "raw.html");
+        for bad in [
+            "other/a.pdf",
+            "attachments/",
+            "attachments/../x.pdf",
+            "attachments/a/b.pdf",
+        ] {
+            m4["attachments"] = serde_json::json!([{"path": bad}]);
+            write_json_bundle(dest, &bundle_name, &m4, &[(bad, b"x")]);
+            assert_eq!(
+                inspect_target(dest, &bundle_name, normalized),
+                TargetState::Foreign,
+                "attachment path {bad}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            for schema in [1u32, 2, 3, 4] {
+                // Symlink raw.html pointing inside bundle.
+                let m = base_metadata_json(normalized, schema, "main", "raw.html");
+                let target = write_json_bundle(dest, &bundle_name, &m, &[("real.html", b"real")]);
+                fs::remove_file(target.join("raw.html")).unwrap();
+                symlink("real.html", target.join("raw.html")).unwrap();
+                assert_eq!(
+                    inspect_target(dest, &bundle_name, normalized),
+                    TargetState::Foreign,
+                    "schema {schema} raw symlink inside"
+                );
+
+                // Symlink raw.html pointing outside bundle.
+                fs::remove_file(target.join("raw.html")).unwrap();
+                symlink(dest.join("outside.png"), target.join("raw.html")).unwrap();
+                assert_eq!(
+                    inspect_target(dest, &bundle_name, normalized),
+                    TargetState::Foreign,
+                    "schema {schema} raw symlink outside"
+                );
+
+                // Symlink asset file pointing to real file inside bundle.
+                let mut m2 = m.clone();
+                m2["assets"] = serde_json::json!([{"path": "assets/a.png"}]);
+                write_json_bundle(dest, &bundle_name, &m2, &[("assets/real.png", b"real")]);
+                symlink("real.png", target.join("assets/a.png")).unwrap();
+                assert_eq!(
+                    inspect_target(dest, &bundle_name, normalized),
+                    TargetState::Foreign,
+                    "schema {schema} asset symlink inside"
+                );
+
+                // Symlink parent assets/ directory pointing to real dir inside bundle.
+                fs::remove_dir_all(target.join("assets")).unwrap();
+                fs::create_dir_all(target.join("real-assets")).unwrap();
+                fs::write(target.join("real-assets/a.png"), b"real").unwrap();
+                symlink("real-assets", target.join("assets")).unwrap();
+                assert_eq!(
+                    inspect_target(dest, &bundle_name, normalized),
+                    TargetState::Foreign,
+                    "schema {schema} parent assets symlink"
+                );
+
+                // Symlink index.md and metadata.json.
+                for fname in ["index.md", "metadata.json"] {
+                    write_json_bundle(dest, &bundle_name, &m, &[]);
+                    let backup = format!("real-{fname}");
+                    fs::rename(target.join(fname), target.join(&backup)).unwrap();
+                    symlink(&backup, target.join(fname)).unwrap();
+                    assert_eq!(
+                        inspect_target(dest, &bundle_name, normalized),
+                        TargetState::Foreign,
+                        "schema {schema} symlink {fname}"
+                    );
+                }
+            }
+            // Schema 4 symlinked attachments/ parent dir -> foreign.
+            let mut m4 = base_metadata_json(normalized, 4, "main", "raw.html");
+            m4["attachments"] = serde_json::json!([{"path": "attachments/a.pdf"}]);
+            let target = write_json_bundle(dest, &bundle_name, &m4, &[]);
+            fs::create_dir_all(dest.join("outside-att")).unwrap();
+            fs::write(dest.join("outside-att/a.pdf"), b"x").unwrap();
+            symlink("../outside-att", target.join("attachments")).unwrap();
+            assert_eq!(
+                inspect_target(dest, &bundle_name, normalized),
+                TargetState::Foreign,
+                "schema 4 attachments parent symlink"
+            );
+        }
+    }
+
+    #[test]
+    fn staging_workspace_drop_cleans_unless_transferred() {
+        let dir = TestDir::new("workspace-raii");
+        let dest = &dir.0;
+        let ws = StagingWorkspace::create(dest, "example.com-a-00000000").unwrap();
+        let path = ws.path().to_path_buf();
+        fs::write(path.join("partial.bin"), b"partial").unwrap();
+        drop(ws);
+        assert!(!path.exists(), "dropped workspace removes staging");
+
+        let ws2 = StagingWorkspace::create(dest, "example.com-a-00000000").unwrap();
+        let path2 = ws2.path().to_path_buf();
+        let transferred = ws2.into_path();
+        assert_eq!(transferred, path2);
+        assert!(path2.exists(), "into_path transfers cleanup to caller");
+        fs::remove_dir_all(&transferred).unwrap();
+
+        let leftovers: Vec<_> = fs::read_dir(dest)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".grubby-hands.staging.")
+            })
+            .collect();
+        assert!(leftovers.is_empty());
     }
 
     #[test]

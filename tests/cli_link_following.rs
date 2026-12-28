@@ -116,7 +116,7 @@ fn default_run_follows_no_links_and_leaves_discovery_fields_empty() {
     assert!(report["entries"][0]["discovered_from"].is_null());
 
     let (_, metadata, parsed) = read_bundle_index(&dest, &report);
-    assert_eq!(metadata["schema_version"], 3);
+    assert_eq!(metadata["schema_version"], 4);
     assert_eq!(metadata["discovered"], serde_json::json!([]));
     assert!(parsed.discovered.is_empty());
     assert!(!parsed.frontmatter_order.contains(&"discovered".to_string()));
@@ -263,7 +263,7 @@ fn unfollowable_links_are_never_requested_or_counted() {
             "/inline.png",
             Response::new(200)
                 .with_header("Content-Type", "image/png")
-                .with_body(b"png".to_vec()),
+                .with_body(b"\x89PNG\r\n\x1a\npng".to_vec()),
         ),
         (
             "/md",
@@ -277,7 +277,13 @@ fn unfollowable_links_are_never_requested_or_counted() {
     let run = capture(
         &dir,
         &dest,
-        &["--depth", "1", &server.url("/"), &server.url("/md")],
+        &[
+            "--depth",
+            "1",
+            "--no-documents",
+            &server.url("/"),
+            &server.url("/md"),
+        ],
     );
     assert_eq!(run.code(), 0, "{}", run.stderr);
     assert_eq!(

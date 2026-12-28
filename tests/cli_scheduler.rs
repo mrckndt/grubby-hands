@@ -66,7 +66,7 @@ fn per_host_gate_serializes_pages_and_assets() {
         .with_delay(Duration::from_millis(150)),
         "/img.png" => Response::new(200)
             .with_header("Content-Type", "image/png")
-            .with_body(b"png-bytes".to_vec())
+            .with_body(b"\x89PNG\r\n\x1a\npng-bytes".to_vec())
             .with_delay(Duration::from_millis(150)),
         _ => Response::new(404).without_content_type(),
     });
@@ -117,7 +117,7 @@ fn page_request_spacing_applies_to_pages_and_redirect_hops_but_not_assets() {
         )),
         "/img.png" => Response::new(200)
             .with_header("Content-Type", "image/png")
-            .with_body(b"png-bytes".to_vec()),
+            .with_body(b"\x89PNG\r\n\x1a\npng-bytes".to_vec()),
         _ => Response::new(404).without_content_type(),
     });
     let dir = TestDir::new("page-spacing");
@@ -322,9 +322,9 @@ fn host_cooldown_blocks_host_requests_and_releases_global_permits() {
 #[test]
 fn content_images_resolve_concurrently_with_preserved_first_appearance_order() {
     let targets: Vec<Server> = [
-        ("img1.png", 250u64, b"image-one".to_vec()),
-        ("img2.png", 50, b"image-two".to_vec()),
-        ("img3.png", 50, b"image-three".to_vec()),
+        ("img1.png", 250u64, b"\x89PNG\r\n\x1a\nimage-one".to_vec()),
+        ("img2.png", 50, b"\x89PNG\r\n\x1a\nimage-two".to_vec()),
+        ("img3.png", 50, b"\x89PNG\r\n\x1a\nimage-three".to_vec()),
     ]
     .into_iter()
     .map(|(_path, delay, body)| {

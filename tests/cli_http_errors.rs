@@ -20,7 +20,7 @@ fn custom_user_agent_is_sent_on_pages_redirects_and_images() {
         ),
         "/img.png" => Response::new(200)
             .with_header("Content-Type", "image/png")
-            .with_body(b"png".to_vec()),
+            .with_body(b"\x89PNG\r\n\x1a\npng".to_vec()),
         _ => Response::new(404).without_content_type(),
     });
     let dir = TestDir::new("user-agent");
@@ -1074,12 +1074,9 @@ fn redirects_media_types_and_final_status_failures_are_classified() {
     assert_eq!(report["entries"][0]["error"]["http_status"], 429);
     assert_eq!(server.count("/limited"), 1);
 
-    // Unsupported or missing media types.
-    for (path, code) in [
-        ("/plain", "unsupported_media_type"),
-        ("/notype", "unsupported_media_type"),
-    ] {
-        let dest = dir.join(path.trim_start_matches('/'));
+    // Seed HTML bytes on missing media type still fail unsupported_media_type (HTML byte guard).
+    {
+        let dest = dir.join("notype");
         let run = run_cli(
             &[
                 "--dir",
@@ -1090,14 +1087,86 @@ fn redirects_media_types_and_final_status_failures_are_classified() {
                 "--retries",
                 "0",
                 "--no-render",
-                &server.url(path),
+                &server.url("/notype"),
             ],
             dir.path(),
         );
-        assert_eq!(run.code(), 1, "path {path}");
+        assert_eq!(run.code(), 1);
         let report = run.json();
         let entry = &report["entries"][0];
-        assert_eq!(entry["error"]["code"], code, "path {path}: {entry}");
+        assert_eq!(entry["error"]["code"], "unsupported_media_type", "{entry}");
+        assert!(entry["error"].get("http_status").is_none());
+        assert_eq!(entry["bundle"], serde_json::Value::Null);
+    }
+    // Seed text/plain non-HTML body is now a file-only raw.txt bundle; Discovered non-HTML
+    // URLs still fail unsupported_media_type.
+    {
+        let dest = dir.join("plain-file-only");
+        let run = run_cli(
+            &[
+                "--dir",
+                dest.to_str().unwrap(),
+                "--json",
+                "--delay",
+                "0",
+                "--retries",
+                "0",
+                "--no-render",
+                &server.url("/plain"),
+            ],
+            dir.path(),
+        );
+        assert_eq!(run.code(), 0, "Seed text/plain file-only: {}", run.stdout);
+        let report = run.json();
+        let bundle = dest.join(report["entries"][0]["bundle"].as_str().unwrap());
+        assert_eq!(fs::read(bundle.join("raw.txt")).unwrap(), b"just text");
+        assert_eq!(
+            read_json(&bundle.join("metadata.json"))["extraction"]["mode"],
+            "source_document"
+        );
+    }
+    let disc_server = Server::new(|req| match req.path.as_str() {
+        "/links" => Response::html(
+            "<!DOCTYPE html><html><head><title>L</title></head><body><main><article><h1>L</h1><p>This page links non-page media types for discovery checks and has enough prose to extract.</p><p><a href=\"/plain\">plain</a> <a href=\"/notype\">notype</a></p><p>Trailing words for the article body.</p></article></main></body></html>",
+        ),
+        "/plain" => Response::new(200)
+            .with_header("Content-Type", "text/plain")
+            .with_body(b"just text".to_vec()),
+        "/notype" => Response::new(200)
+            .without_content_type()
+            .with_body(b"untyped body".to_vec()),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dest_disc = dir.join("disc-nonhtml-types");
+    let run_disc = run_cli(
+        &[
+            "--dir",
+            dest_disc.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--depth",
+            "1",
+            "--no-render",
+            &disc_server.url("/links"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(run_disc.code(), 0, "discovered failures leave exit 0");
+    let disc_report = run_disc.json();
+    for path in ["/plain", "/notype"] {
+        let entry = disc_report["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["source_url"] == disc_server.url(path))
+            .unwrap_or_else(|| panic!("missing discovered entry for {path}: {disc_report}"));
+        assert_eq!(
+            entry["error"]["code"], "unsupported_media_type",
+            "{path}: {entry}"
+        );
         assert!(entry["error"].get("http_status").is_none());
         assert_eq!(entry["bundle"], serde_json::Value::Null);
     }
@@ -1866,7 +1935,7 @@ fn page_and_image_requests_send_honest_accept_headers() {
             )),
             "/img.png" => Response::new(200)
                 .with_header("Content-Type", "image/png")
-                .with_body(b"png".to_vec()),
+                .with_body(b"\x89PNG\r\n\x1a\npng".to_vec()),
             _ => Response::new(404).without_content_type(),
         }
     });
@@ -2003,6 +2072,9 @@ fn failure_diagnostics_report_matched_response_facts() {
             .with_header("Content-Type", "text/html")
             .with_header("Retry-After", "120")
             .with_body(b"<html><head><title>Slow Down</title></head><body>wait</body></html>".to_vec()),
+        "/links" => Response::html(
+            "<!DOCTYPE html><html><head><title>Links</title></head><body><main><article><h1>Links</h1><p>This page links to a plain text target so plain text is captured as a discovered URL and fails media type policy.</p><p><a href=\"/plain\">plain target</a></p><p>More trailing prose words for main extraction.</p></article></main></body></html>",
+        ),
         "/plain" => Response::new(200)
             .with_header("Content-Type", "text/plain")
             .with_body(b"plain text".to_vec()),
@@ -2023,7 +2095,7 @@ fn failure_diagnostics_report_matched_response_facts() {
         ("moment", "/moment"),
         ("forbidden", "/forbidden"),
         ("missing", "/missing"),
-        ("plain", "/plain"),
+        ("links", "/links"),
         ("blank", "/blank"),
         ("long-title", "/long-title"),
     ];
@@ -2036,6 +2108,8 @@ fn failure_diagnostics_report_matched_response_facts() {
         "--retries".into(),
         "2".into(),
         "--no-render".into(),
+        "--depth".into(),
+        "1".into(),
     ];
     args.extend(paths.iter().map(|(_, path)| server.url(path)));
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -2116,7 +2190,8 @@ fn failure_diagnostics_report_matched_response_facts() {
         assert!(err["message"].as_str().unwrap().contains(title), "{err}");
     }
 
-    // Post-fetch failures keep response facts too.
+    // Discovered non-HTML media type failure keeps response facts too (`links` seed
+    // links to `/plain`, so the entry with source_url `/plain` is Discovered).
     let plain = &entry("plain")["error"];
     assert_eq!(plain["code"], "unsupported_media_type", "{plain}");
     assert_eq!(

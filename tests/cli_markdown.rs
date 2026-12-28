@@ -30,7 +30,7 @@ and a [reference link][ref].
 [ref]: /ref/target
 "#;
 
-const IMAGE_BYTES: &[u8] = b"png-bytes-for-diagram";
+const IMAGE_BYTES: &[u8] = b"\x89PNG\r\n\x1a\npng-bytes-for-diagram";
 
 /// Run the CLI in the default (auto) render mode with an empty browser cache, so any
 /// browser attempt would surface as `browser_missing`.
@@ -52,7 +52,7 @@ fn markdown_response_is_captured_as_source_markdown() {
             .with_body(IMAGE_BYTES.to_vec()),
         "/docs/images/b&w.png" => Response::new(200)
             .with_header("Content-Type", "image/png")
-            .with_body(b"escaped".to_vec()),
+            .with_body(b"\x89PNG\r\n\x1a\nescaped".to_vec()),
         _ => Response::new(404),
     });
     let dir = TestDir::new("markdown-source");
@@ -74,7 +74,7 @@ fn markdown_response_is_captured_as_source_markdown() {
     assert!(!bundle.join("raw.html").exists());
 
     let (_, metadata, parsed) = read_bundle(&bundle);
-    assert_eq!(metadata["schema_version"], 3);
+    assert_eq!(metadata["schema_version"], 4);
     assert_eq!(
         metadata["artifacts"],
         serde_json::json!({"markdown": "index.md", "raw": "raw.md"})
@@ -90,7 +90,10 @@ fn markdown_response_is_captured_as_source_markdown() {
     assert_eq!(assets.len(), 2, "{metadata}");
     let asset_path = assets[0]["path"].as_str().unwrap();
     let escaped_path = assets[1]["path"].as_str().unwrap();
-    assert_eq!(fs::read(bundle.join(escaped_path)).unwrap(), b"escaped");
+    assert_eq!(
+        fs::read(bundle.join(escaped_path)).unwrap(),
+        b"\x89PNG\r\n\x1a\nescaped"
+    );
     assert_eq!(assets[0]["url"], server.url("/docs/images/diagram.png"));
     assert_eq!(fs::read(bundle.join(asset_path)).unwrap(), IMAGE_BYTES);
     assert_eq!(server.count("/docs/images/diagram.png"), 1);
@@ -188,7 +191,7 @@ fn server_ignoring_accept_keeps_the_html_path() {
     assert!(bundle.join("raw.html").is_file());
     assert!(!bundle.join("raw.md").exists());
     let (_, metadata, _) = read_bundle(&bundle);
-    assert_eq!(metadata["schema_version"], 3);
+    assert_eq!(metadata["schema_version"], 4);
     assert_eq!(metadata["artifacts"]["raw"], "raw.html");
     assert_eq!(metadata["extraction"]["mode"], "main");
 }
@@ -232,7 +235,7 @@ fn schema_1_bundle_is_owned_and_replaced_on_rerun() {
     assert!(bundle.join("raw.md").is_file());
     assert!(!bundle.join("raw.html").exists());
     let (_, metadata, parsed) = read_bundle(&bundle);
-    assert_eq!(metadata["schema_version"], 3);
+    assert_eq!(metadata["schema_version"], 4);
     assert_eq!(metadata["artifacts"]["raw"], "raw.md");
     assert_eq!(parsed.frontmatter["title"], "Now Markdown");
 }
