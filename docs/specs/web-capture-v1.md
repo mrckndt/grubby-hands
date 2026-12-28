@@ -261,7 +261,7 @@ The browser backend sits behind an internal abstraction so HTTP-only builds/test
 - `raw.html`: exact decompressed HTTP body bytes or UTF-8 serialized rendered DOM; no initial HTTP artifact. `raw.md` instead when the site served Markdown: exact decompressed HTTP body bytes.
 - Bundle files: `index.md`, `metadata.json`, `raw.html` or `raw.md`, `assets/` only when images saved. `metadata.json` only for `complete`/`partial`.
 - `metadata.json`:
-  - `schema_version` (3; version 2 added `discovered` and version 1 named the raw file `artifacts.raw_html`), `tool_version`, `status` (`complete` or `partial`), `source_url`, `final_url`, `fetched_at` (UTC RFC 3339), `http_status` (final HTTP or browser navigation status when available, else null).
+  - `schema_version` (3; version 3 added `discovered`; version 2 lacked it; version 1 named the raw file `artifacts.raw_html`), `tool_version`, `status` (`complete` or `partial`), `source_url`, `final_url`, `fetched_at` (UTC RFC 3339), `http_status` (final HTTP or browser navigation status when available, else null).
   - `fetch`: `mode` (`http` or `browser`), `browser` (`chromium`, `firefox`, `webkit`, or null), `render_reason` (`js_shell`, `forced`, or null), with non-null browser/render reason exactly when mode is browser.
   - `extraction`: `mode` (`main`, `full`, `fallback_full`, `source_markdown`), `title`, `byline`, `site_name`, `published_at` (null when undiscovered).
   - `artifacts`: `markdown` (`index.md`), `raw` (`raw.html` or `raw.md`).
