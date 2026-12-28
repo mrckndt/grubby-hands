@@ -114,7 +114,7 @@ Without `--depth`, behavior is v1 behavior, apart from the versioned report and 
 ### Output contracts
 
 - `metadata.json` `schema_version` becomes 3, adding `discovered`. Ownership recognizes schemas 1, 2, and 3, so existing bundles are replaced on rerun.
-- Capture Report `schema_version` becomes 2:
+- Capture Report `schema_version` becomes 3 (link following added the fields below in schema 2; response diagnostics added optional `error.diagnostics` in schema 3, specified in `docs/specs/web-capture-v1.md`):
   - Entries gain `depth` (integer, 0 for seeds) and `discovered_from` (the `source_url` of the entry whose page first linked to this one, null for seeds). For a discovered entry, `source_url` is the normalized link target.
   - Entry order: seeds in first-occurrence request order, then discovered entries in breadth-first selection order.
   - The report gains `links_not_followed: { robots, budget }`, counts of distinct in-scope Discovered URLs not attempted for each reason. Both are 0 at depth 0. Links beyond `--depth` are not counted.
@@ -146,7 +146,7 @@ All acceptance tests use the local loopback fixture server and never contact ext
 - Exit codes: failed discovered page with complete seeds exits 0; failed seed exits 1.
 - Usage errors: `--max-pages` or `--scope` without `--depth`, `--max-pages 0`, bad `--scope` value exit 2 with zero requests and no JSON.
 - Deferred commit: a run-level failure mid-follow leaves prior bundles byte-for-byte untouched and no new bundle directories; seeded staging from an interrupted follow run is removed by the next run.
-- Schema: metadata schema 3 written; schema 1, 2, and 3 bundles are owned and replaced on rerun; report schema 2 fields present.
+- Schema: metadata schema 3 written; schema 1, 2, and 3 bundles are owned and replaced on rerun; report schema 3 fields present.
 
 ### Acceptance coverage through the library public API seam
 
