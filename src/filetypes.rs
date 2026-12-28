@@ -824,9 +824,7 @@ fn bmff_brands_match<R: Read + Seek>(reader: &mut R, len: u64, kind: BmffKind) -
         let major: &[u8] = &ext_header[16..20];
         let compat_end = large.min(4096);
         let compat = read_exact_at(reader, 24, (compat_end - 24) as usize).unwrap_or_default();
-        std::iter::once(major)
-            .chain(compat.as_chunks::<4>().0.iter().map(|c: &[u8; 4]| &c[..]))
-            .any(|brand| bmff_brand_accepted(kind, brand))
+        bmff_brands_accepted(kind, major, &compat)
     } else {
         if size32 < 16 || u64::from(size32) > len {
             return false;
@@ -834,10 +832,14 @@ fn bmff_brands_match<R: Read + Seek>(reader: &mut R, len: u64, kind: BmffKind) -
         let major: &[u8] = &header[8..12];
         let compat_end = u64::from(size32).min(4096);
         let compat = read_exact_at(reader, 16, (compat_end - 16) as usize).unwrap_or_default();
-        std::iter::once(major)
-            .chain(compat.as_chunks::<4>().0.iter().map(|c: &[u8; 4]| &c[..]))
-            .any(|brand| bmff_brand_accepted(kind, brand))
+        bmff_brands_accepted(kind, major, &compat)
     }
+}
+
+fn bmff_brands_accepted(kind: BmffKind, major: &[u8], compat: &[u8]) -> bool {
+    std::iter::once(major)
+        .chain(compat.as_chunks::<4>().0.iter().map(|c: &[u8; 4]| &c[..]))
+        .any(|brand| bmff_brand_accepted(kind, brand))
 }
 
 fn bmff_brand_accepted(kind: BmffKind, brand: &[u8]) -> bool {

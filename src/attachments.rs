@@ -86,6 +86,14 @@ pub(crate) enum SlotOutcome {
     Failure(Warning),
 }
 
+fn unchanged_resolution(markdown_body: &str) -> AttachmentResolution {
+    AttachmentResolution {
+        markdown: markdown_body.to_string(),
+        attachments: Vec::new(),
+        warnings: Vec::new(),
+    }
+}
+
 /// Resolve enabled linked files from the post-image Markdown into staging, place
 /// successful files into `attachments/`, and rewrite their links locally.
 /// Returns `bundle_assembly_failed` on local staging placement errors; download and
@@ -99,19 +107,11 @@ pub(crate) async fn process_attachments(
     scheduler: &Arc<Scheduler>,
 ) -> Result<AttachmentResolution, EntryError> {
     if !flags.documents && !flags.risky_documents && !flags.attachments {
-        return Ok(AttachmentResolution {
-            markdown: markdown_body.to_string(),
-            attachments: Vec::new(),
-            warnings: Vec::new(),
-        });
+        return Ok(unchanged_resolution(markdown_body));
     }
     let plan = plan_attachments(markdown_body, page_final_url, flags);
     if plan.candidates.is_empty() {
-        return Ok(AttachmentResolution {
-            markdown: markdown_body.to_string(),
-            attachments: Vec::new(),
-            warnings: Vec::new(),
-        });
+        return Ok(unchanged_resolution(markdown_body));
     }
     let outcomes = match resolve_candidates(&plan.candidates, staging, http, scheduler).await {
         Ok(outcomes) => outcomes,
@@ -122,7 +122,7 @@ pub(crate) async fn process_attachments(
             ));
         }
     };
-    let (_, resolution, moves) = build_result(markdown_body, &plan, outcomes);
+    let (resolution, moves) = build_result(markdown_body, &plan, outcomes);
     place_staged_attachments(staging, &moves)
         .map_err(|message| EntryError::new(EntryErrorCode::BundleAssemblyFailed, message))?;
     Ok(resolution)
@@ -426,17 +426,13 @@ fn local_target_with_fragment(rel_path: &str, fragment: Option<&str>) -> String 
     wrapped
 }
 
-/// Pure naming/assembly over slot outcomes: returns bundle-local relative paths per slot,
-/// the resolution metadata/warnings/body, and `(temp_path, relative_path)` rename moves.
+/// Pure naming/assembly over slot outcomes: returns the resolution
+/// metadata/warnings/body and `(temp_path, relative_path)` rename moves.
 fn build_result(
     markdown: &str,
     plan: &AttachmentPlan,
     outcomes: Vec<SlotOutcome>,
-) -> (
-    Vec<Option<String>>,
-    AttachmentResolution,
-    Vec<(PathBuf, String)>,
-) {
+) -> (AttachmentResolution, Vec<(PathBuf, String)>) {
     let name_items: Vec<(String, String, String)> = outcomes
         .iter()
         .enumerate()
@@ -505,7 +501,6 @@ fn build_result(
     }
     let rewritten = markdown::splice(markdown, edits.into_values());
     (
-        rel_paths,
         AttachmentResolution {
             markdown: rewritten,
             attachments,
@@ -555,7 +550,7 @@ mod tests {
         plan: &AttachmentPlan,
         outcomes: Vec<SlotOutcome>,
     ) -> (String, Vec<AttachmentMetadata>) {
-        let (_, res, _) = build_result(markdown, plan, outcomes);
+        let (res, _) = build_result(markdown, plan, outcomes);
         (res.markdown, res.attachments)
     }
 
