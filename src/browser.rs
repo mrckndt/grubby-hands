@@ -323,7 +323,8 @@ fn select_current_document_response<'a>(
 }
 
 /// Poll DOM serialization until it is stable, a navigation-induced transient error
-/// clears, or `deadline` expires.
+/// clears, or `deadline` expires. On expiry after an earlier attempt, make one final
+/// bounded serialization so DOM changes from the last polling interval are kept.
 async fn serialize_settled_dom<F, Fut>(
     deadline: Instant,
     mut serialize: F,
@@ -335,14 +336,19 @@ where
     let mut dom: Option<String> = None;
     let mut last_error: Option<BrowserError> = None;
     let mut first_attempt = true;
+    let mut final_capture = false;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
+        let expired_before_first = first_attempt && remaining.is_zero();
         if !first_attempt && remaining.is_zero() {
-            break;
+            // The deadline expired after an earlier poll: make one final bounded
+            // serialization so DOM mutations during the last interval are kept.
+            final_capture = true;
         }
         // Even if the network-idle wait consumed the whole settle bound, still make
-        // one bounded serialization attempt so an available DOM is captured at expiry.
-        let attempt_bound = if first_attempt {
+        // one bounded serialization attempt so an available DOM is captured at expiry;
+        // the final capture at expiry gets the same operation bound.
+        let attempt_bound = if first_attempt || final_capture {
             OPERATION_BOUND
         } else {
             remaining.min(OPERATION_BOUND)
@@ -350,7 +356,6 @@ where
         first_attempt = false;
         match within("serialize rendered DOM", attempt_bound, serialize()).await {
             Ok(Ok(next)) => {
-                last_error = None;
                 if dom.as_deref() == Some(next.as_str()) {
                     break;
                 }
@@ -361,9 +366,12 @@ where
             }
             Err(err) => last_error = Some(err),
         }
+        if final_capture || expired_before_first {
+            break;
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            break;
+            continue;
         }
         tokio::time::sleep(remaining.min(SETTLE_POLL_INTERVAL)).await;
     }
@@ -605,6 +613,91 @@ mod tests {
             }
             other => panic!("expected a capture failure, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn settle_expiry_after_snapshot_captures_late_dom_change() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_serialize = Arc::clone(&calls);
+        let deadline = Instant::now() + Duration::from_millis(80);
+        let dom = serialize_settled_dom(deadline, || {
+            let calls = Arc::clone(&calls_for_serialize);
+            async move {
+                let call = calls.fetch_add(1, Ordering::SeqCst);
+                let snapshot = if call == 0 {
+                    "<html><body>earlier</body></html>"
+                } else {
+                    "<html><body>late</body></html>"
+                };
+                Ok::<String, PlaywrightError>(snapshot.to_string())
+            }
+        })
+        .await
+        .expect("expiry must capture the newer DOM from the final serialization");
+        assert_eq!(dom, "<html><body>late</body></html>");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "one initial poll plus one final capture at expiry"
+        );
+    }
+
+    #[tokio::test]
+    async fn settle_expiry_final_capture_error_keeps_last_obtained_dom() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_serialize = Arc::clone(&calls);
+        let deadline = Instant::now() + Duration::from_millis(80);
+        let dom = serialize_settled_dom(deadline, || {
+            let calls = Arc::clone(&calls_for_serialize);
+            async move {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok("<html><body>earlier</body></html>".to_string())
+                } else {
+                    Err(PlaywrightError::LaunchFailed("renderer gone".to_string()))
+                }
+            }
+        })
+        .await
+        .expect("a failed final capture must keep the last obtained DOM");
+        assert_eq!(dom, "<html><body>earlier</body></html>");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "one initial poll plus one final capture at expiry"
+        );
+    }
+
+    #[tokio::test]
+    async fn settle_expiry_final_capture_recovers_from_transient_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_serialize = Arc::clone(&calls);
+        let deadline = Instant::now() + Duration::from_millis(80);
+        let dom = serialize_settled_dom(deadline, || {
+            let calls = Arc::clone(&calls_for_serialize);
+            async move {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(PlaywrightError::LaunchFailed(
+                        "page is navigating".to_string(),
+                    ))
+                } else {
+                    Ok("<html><body>late</body></html>".to_string())
+                }
+            }
+        })
+        .await
+        .expect("a transient error must clear at the final bounded capture");
+        assert_eq!(dom, "<html><body>late</body></html>");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "one initial poll plus one final capture at expiry"
+        );
     }
 
     #[tokio::test]
