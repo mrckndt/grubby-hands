@@ -681,9 +681,9 @@ impl HttpClient {
                     ErrorDiagnostics::from_response(content_type.as_deref(), None);
                 let mut challenge_title = false;
                 if is_html_media_type(&essence)
-                    && let Ok(body) = read_body_limited(resp, MAX_HTML_BYTES).await
+                    && let Ok(read) = read_body_prefix(resp, MAX_HTML_BYTES).await
                 {
-                    let decoded = decode_html(&body, content_type.as_deref());
+                    let decoded = decode_html(&read.bytes, content_type.as_deref());
                     let (title, matches_title) = policy::inspect_title(&decoded);
                     diagnostics =
                         ErrorDiagnostics::from_response(content_type.as_deref(), title.as_deref());
@@ -767,10 +767,17 @@ enum BodyReadError {
     Failed(String),
 }
 
-async fn read_body_limited(
+/// A response body read capped at a byte limit, retaining the bounded prefix when
+/// the stream continues past the limit.
+struct BoundedBody {
+    bytes: Vec<u8>,
+    exceeded: bool,
+}
+
+async fn read_body_prefix(
     mut response: reqwest::Response,
     limit: usize,
-) -> Result<Vec<u8>, BodyReadError> {
+) -> Result<BoundedBody, BodyReadError> {
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -778,11 +785,31 @@ async fn read_body_limited(
         .map_err(|err| BodyReadError::Failed(format!("HTTP body read failed: {err}")))?
     {
         if body.len().saturating_add(chunk.len()) > limit {
-            return Err(BodyReadError::TooLarge);
+            let keep = limit.saturating_sub(body.len());
+            body.extend_from_slice(&chunk[..keep]);
+            return Ok(BoundedBody {
+                bytes: body,
+                exceeded: true,
+            });
         }
         body.extend_from_slice(&chunk);
     }
-    Ok(body)
+    Ok(BoundedBody {
+        bytes: body,
+        exceeded: false,
+    })
+}
+
+async fn read_body_limited(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, BodyReadError> {
+    let read = read_body_prefix(response, limit).await?;
+    if read.exceeded {
+        Err(BodyReadError::TooLarge)
+    } else {
+        Ok(read.bytes)
+    }
 }
 
 fn is_redirect_status(status: u16) -> bool {

@@ -2224,3 +2224,202 @@ fn interstitial_titles_on_blocking_statuses_fail_as_bot_challenge() {
     }
     assert_eq!(server.count("/challenge.js"), 0);
 }
+
+#[test]
+fn foreign_namespace_titles_are_not_html_document_titles() {
+    let svg_challenge =
+        b"<!DOCTYPE html><html><head></head><body><svg><title>Just a moment...</title></svg><p>Forbidden</p></body></html>".to_vec();
+    let svg_diagram =
+        b"<!DOCTYPE html><html><head></head><body><svg><title>Diagram</title></svg><p>Not found</p></body></html>".to_vec();
+    let head_and_svg =
+        b"<!DOCTYPE html><html><head><title>Access denied</title></head><body><svg><title>Just a moment...</title></svg><p>Forbidden</p></body></html>".to_vec();
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/svg-403" => Response::new(403)
+            .with_header("Content-Type", "text/html; charset=utf-8")
+            .with_body(svg_challenge.clone()),
+        "/svg-404" => Response::new(404)
+            .with_header("Content-Type", "text/html; charset=utf-8")
+            .with_body(svg_diagram.clone()),
+        "/head-and-svg-403" => Response::new(403)
+            .with_header("Content-Type", "text/html; charset=utf-8")
+            .with_body(head_and_svg.clone()),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("foreign-title");
+    let run_case = |path: &str| -> serde_json::Value {
+        let dest = dir.join(path.trim_start_matches('/'));
+        let run = run_cli(
+            &[
+                "--dir",
+                dest.to_str().unwrap(),
+                "--json",
+                "--delay",
+                "0",
+                "--retries",
+                "0",
+                "--no-render",
+                &server.url(path),
+            ],
+            dir.path(),
+        );
+        assert_eq!(
+            run.code(),
+            1,
+            "path {path}\nstdout:\n{}\nstderr:\n{}",
+            run.stdout,
+            run.stderr
+        );
+        let report = run.json();
+        report["entries"][0]["error"].clone()
+    };
+
+    // An SVG <title> is not an HTML document title, so "Just a moment..." is not
+    // a challenge signal on a blocking status.
+    let err = run_case("/svg-403");
+    assert_eq!(err["code"], "http_status", "{err}");
+    assert_eq!(err["http_status"], 403, "{err}");
+    assert_eq!(
+        err["diagnostics"],
+        serde_json::json!({"content_type": "text/html; charset=utf-8"}),
+        "{err}"
+    );
+    assert!(
+        err["diagnostics"].get("challenge_signal").is_none(),
+        "{err}"
+    );
+
+    // Ordinary failure diagnostics do not report an SVG <title> as the page title.
+    let err = run_case("/svg-404");
+    assert_eq!(err["code"], "http_status", "{err}");
+    assert_eq!(err["http_status"], 404, "{err}");
+    assert_eq!(
+        err["diagnostics"],
+        serde_json::json!({"content_type": "text/html; charset=utf-8"}),
+        "{err}"
+    );
+
+    // An HTML <head> title still wins over a later SVG <title>.
+    let err = run_case("/head-and-svg-403");
+    assert_eq!(err["code"], "http_status", "{err}");
+    assert_eq!(err["http_status"], 403, "{err}");
+    assert_eq!(
+        err["diagnostics"],
+        serde_json::json!({
+            "content_type": "text/html; charset=utf-8",
+            "title": "Access denied"
+        }),
+        "{err}"
+    );
+}
+
+#[test]
+fn oversized_challenge_titles_are_detected_before_status_and_size_rejection() {
+    const MAX_HTML: usize = 8 * 1024 * 1024;
+    fn oversized_html(title: &str) -> Vec<u8> {
+        let mut body = Vec::with_capacity(MAX_HTML + 512);
+        body.extend_from_slice(
+            format!("<!DOCTYPE html><html><head><title>{title}</title></head><body><p>").as_bytes(),
+        );
+        body.resize(body.len() + MAX_HTML + 100, b'x');
+        body.extend_from_slice(b"</p></body></html>");
+        body
+    }
+    let server = Server::new(|req| match req.path.as_str() {
+        "/moment-403" => Response::new(403)
+            .with_header("Content-Type", "text/html; charset=utf-8")
+            .with_body(oversized_html("Just a moment...")),
+        "/forbidden-403" => Response::new(403)
+            .with_header("Content-Type", "text/html")
+            .with_body(oversized_html("Access denied")),
+        "/notfound-404" => Response::new(404)
+            .with_header("Content-Type", "text/html")
+            .with_body(oversized_html("Just a moment...")),
+        "/ok-big" => Response::html("").with_body(oversized_html("Big Page")),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("oversized-challenge-title");
+    let run_case = |path: &str| -> (CliRun, serde_json::Value) {
+        let dest = dir.join(path.trim_start_matches('/'));
+        let run = run_cli(
+            &[
+                "--dir",
+                dest.to_str().unwrap(),
+                "--json",
+                "--delay",
+                "0",
+                "--retries",
+                "0",
+                "--no-render",
+                &server.url(path),
+            ],
+            dir.path(),
+        );
+        assert_eq!(
+            run.code(),
+            1,
+            "path {path}\nstdout:\n{}\nstderr:\n{}",
+            run.stdout,
+            run.stderr
+        );
+        let report = run.json();
+        let bundle_dirs: Vec<_> = fs::read_dir(&dest)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("127.0.0.1-"))
+            .collect();
+        assert!(bundle_dirs.is_empty(), "path {path} must leave no bundle");
+        (run, report["entries"][0].clone())
+    };
+
+    // A blocking-status HTML response over the size bound is still a bot challenge.
+    let (run, entry) = run_case("/moment-403");
+    assert_bot_challenge(&entry, 403);
+    assert_eq!(
+        entry["error"]["diagnostics"],
+        serde_json::json!({
+            "content_type": "text/html; charset=utf-8",
+            "title": "Just a moment...",
+            "challenge_signal": {"kind": "title"}
+        }),
+        "{entry}"
+    );
+    assert!(
+        !run.stdout.contains(&"x".repeat(200)),
+        "raw response body leaked into the report"
+    );
+
+    // Ordinary blocking-status error pages over the size bound stay http_status.
+    let (_, entry) = run_case("/forbidden-403");
+    assert_eq!(entry["error"]["code"], "http_status", "{entry}");
+    assert_eq!(entry["error"]["http_status"], 403, "{entry}");
+    assert_eq!(
+        entry["error"]["diagnostics"]["title"], "Access denied",
+        "{entry}"
+    );
+    assert!(
+        entry["error"]["diagnostics"]
+            .get("challenge_signal")
+            .is_none(),
+        "{entry}"
+    );
+
+    // A challenge title on a non-blocking status is not a challenge signal.
+    let (_, entry) = run_case("/notfound-404");
+    assert_eq!(entry["error"]["code"], "http_status", "{entry}");
+    assert_eq!(entry["error"]["http_status"], 404, "{entry}");
+    assert_eq!(
+        entry["error"]["diagnostics"]["title"], "Just a moment...",
+        "{entry}"
+    );
+    assert!(
+        entry["error"]["diagnostics"]
+            .get("challenge_signal")
+            .is_none(),
+        "{entry}"
+    );
+
+    // Oversized 2xx HTML still fails body_too_large and is never captured.
+    let (_, entry) = run_case("/ok-big");
+    assert_eq!(entry["error"]["code"], "body_too_large", "{entry}");
+    assert!(entry["error"].get("http_status").is_none(), "{entry}");
+}
