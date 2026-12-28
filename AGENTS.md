@@ -43,6 +43,7 @@ Things agents get wrong here. Follow these strictly:
 - Use Conventional Commits: `feat:`, `fix:`, `chore:`, `docs:`, `refactor:`.
 - Keep commits and PRs focused; describe what changed and why.
 - Push branches and tags to both `origin` and `github`.
+- Bump all version carriers together whenever releasing: `Cargo.toml`, `Cargo.lock` (update through Cargo, never by hand), `.claude-plugin/plugin.json`, and `.cursor-plugin/plugin.json`. The release workflow rejects tags whose version disagrees with the manifests.
 - Release with annotated Semantic Versioning tags (`vMAJOR.MINOR.PATCH`) on `main`.
 - Give each tag a subject and body: a short `vX.Y.Z: <summary>` line, a blank line, then one concise paragraph on what changed and why.
 - Do not create or push version tags unless explicitly asked.
