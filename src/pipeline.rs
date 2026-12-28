@@ -682,9 +682,10 @@ impl Job {
         let raw_name = format!("raw.{ext}");
         let failure_final_url = Some(naming::normalized_url_string(&response.final_url));
 
+        let diagnostics = ErrorDiagnostics::from_response(response.content_type.as_deref(), None);
         let validation_result = std::fs::File::open(&streamed.path).map_err(|err| {
             EntryError::new(
-                EntryErrorCode::HttpRequestFailed,
+                EntryErrorCode::BundleAssemblyFailed,
                 format!("failed to open staged download for validation: {err}"),
             )
         });
@@ -699,7 +700,10 @@ impl Job {
                     streamed.bytes,
                 );
                 drop(file);
-                verdict.err().map(seed_validation_entry_error)
+                verdict
+                    .err()
+                    .map(seed_validation_entry_error)
+                    .map(|error| error.with_diagnostics(diagnostics))
             }
         };
         if let Some(error) = error {

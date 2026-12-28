@@ -712,6 +712,15 @@ async fn resolve_source_uri(
             }
             match http.fetch_image(scheduler, &url).await {
                 Ok(data) if filetypes::validate_image_magic(data.extension, &data.bytes) => {
+                    if let Some(ext) = filetypes::path_extension(data.final_url.path())
+                        && filetypes::is_excluded_extension(&ext)
+                    {
+                        return plain_failure_outcome(
+                            source_uri,
+                            WarningCode::ImageDownloadFailed,
+                            format!("image final URL has excluded executable extension .{ext}"),
+                        );
+                    }
                     SourceOutcome::Success(SourceSuccess {
                         source_uri: source_uri.to_string(),
                         asset_url: source_uri.to_string(),

@@ -323,8 +323,16 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 pub(crate) fn validate_image_magic(extension: &str, bytes: &[u8]) -> bool {
-    validate_extension_format(extension, &mut Cursor::new(bytes), bytes.len() as u64)
-        .unwrap_or(false)
+    let len = bytes.len() as u64;
+    let prefix = &bytes[..bytes.len().min(MAX_HTML_PREFIX as usize)];
+    if has_html_signature(prefix) {
+        return false;
+    }
+    let mut reader = Cursor::new(bytes);
+    if has_executable_magic(&mut reader, len, prefix) {
+        return false;
+    }
+    validate_extension_format(extension, &mut reader, len).unwrap_or(false)
 }
 
 pub(crate) fn validate_file_reader<R: Read + Seek>(
@@ -1412,6 +1420,30 @@ mod tests {
         // Linked file names keep `jpeg` and `tif` extensions.
         assert!(validate("jpeg", &[0xFF, 0xD8, 0xFF]).is_ok());
         assert!(validate("tif", b"II*\0").is_ok());
+    }
+
+    #[test]
+    fn image_magic_enforces_html_and_executable_guards() {
+        // PNG magic plus ISO9660 `CD001` at offset 32769 passes the extension
+        // format check but must be rejected by the executable magic guard.
+        let mut png_iso = vec![0u8; 32780];
+        png_iso[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png_iso[32769..32774].copy_from_slice(b"CD001");
+        assert!(
+            validate_extension_format("png", &mut Cursor::new(&png_iso), png_iso.len() as u64)
+                .unwrap_or(false),
+            "fixture passes PNG extension format alone"
+        );
+        assert!(!validate_image_magic("png", &png_iso));
+
+        // Leading HTML markup is rejected even where the extension rule alone accepts bytes.
+        assert!(!validate_image_magic(
+            "bin",
+            b"<!DOCTYPE html><html></html>"
+        ));
+        assert!(!validate_image_magic("bin", b"  <body>hi</body>"));
+        assert!(!validate_image_magic("bin", b"\xEF\xBB\xBF<html>"));
+        assert!(validate_image_magic("bin", b"not html"));
     }
 
     #[test]

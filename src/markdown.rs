@@ -434,10 +434,26 @@ fn inline_token_span(markdown: &str, search: Range<usize>) -> Option<Range<usize
     token_span_after(markdown, opener..search.end)
 }
 
+/// Offset just past the closing `]:` of a reference definition label, skipping
+/// backslash-escaped characters so an escaped `]` never ends the label.
+fn definition_colon(markdown: &str, span: Range<usize>) -> Option<usize> {
+    let text = markdown.get(span.clone())?;
+    let mut chars = text.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                chars.next();
+            }
+            ']' if text[idx..].starts_with("]:") => return Some(span.start + idx + 2),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Destination token span in a reference definition `[id]: dest "title"`.
 fn definition_token_span(markdown: &str, span: Range<usize>) -> Option<Range<usize>> {
-    let text = markdown.get(span.clone())?;
-    let after_colon = span.start + text.find("]:")? + 2;
+    let after_colon = definition_colon(markdown, span.clone())?;
     token_span_after(markdown, after_colon..span.end)
 }
 
@@ -658,7 +674,7 @@ fn definition_destination(
     url: String,
     kind: DestinationKind,
 ) -> Option<Destination> {
-    let colon = span.start + markdown.get(span.clone())?.find("]:")? + 2;
+    let colon = definition_colon(markdown, span.clone())?;
     destination_at(markdown, colon..span.end, url, kind)
 }
 
@@ -986,6 +1002,40 @@ mod tests {
                 ("img/wrapped.png", DestinationKind::Image, "img/wrapped.png"),
                 ("/x", DestinationKind::Link, "/x"),
             ]
+        );
+    }
+
+    #[test]
+    fn escaped_definition_label_closing_bracket_colon_is_not_split() {
+        let source = "[x][a\\]: b]\n\n[a\\]: b]: https://example.com/a.pdf\n";
+        let spans = scan_link_spans(source);
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert_eq!(spans[0].url, "https://example.com/a.pdf");
+        assert_eq!(
+            spans[0]
+                .dest_span
+                .as_ref()
+                .map(|span| &source[span.clone()]),
+            Some("https://example.com/a.pdf"),
+            "{spans:?}"
+        );
+
+        let all = destinations(source);
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert_eq!(all[0].url, "https://example.com/a.pdf");
+        assert_eq!(&source[all[0].span.clone()], "https://example.com/a.pdf");
+
+        // An even run of backslashes leaves the closing bracket unescaped.
+        let even = "[x][a\\\\]\n\n[a\\\\]: https://example.com/even.pdf\n";
+        let even_spans = scan_link_spans(even);
+        assert_eq!(even_spans.len(), 1, "{even_spans:?}");
+        assert_eq!(
+            even_spans[0]
+                .dest_span
+                .as_ref()
+                .map(|span| &even[span.clone()]),
+            Some("https://example.com/even.pdf"),
+            "{even_spans:?}"
         );
     }
 

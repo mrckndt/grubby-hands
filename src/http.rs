@@ -317,6 +317,8 @@ pub(crate) enum PageFetchError {
     BodyTooLarge,
     /// A streamed file body exceeded the 64 MiB file bound (`attachment_too_large`).
     FileTooLarge,
+    /// Local staging I/O failed while assembling a download (`bundle_assembly_failed`).
+    LocalAssembly(String),
 }
 
 impl From<UrlReject> for PageFetchError {
@@ -380,6 +382,9 @@ impl PageFetchError {
                 EntryErrorCode::AttachmentTooLarge,
                 "downloaded file exceeds the 64 MiB download size bound",
             ),
+            Self::LocalAssembly(message) => {
+                EntryError::new(EntryErrorCode::BundleAssemblyFailed, message.clone())
+            }
         }
     }
 }
@@ -390,6 +395,8 @@ pub(crate) struct ImageData {
     pub bytes: Vec<u8>,
     pub media_type: &'static str,
     pub extension: &'static str,
+    /// Final response URL after redirects (fragment removed).
+    pub final_url: Url,
 }
 
 /// Failure while fetching an HTTP(S) content image.
@@ -548,6 +555,7 @@ impl HttpClient {
             bytes: response.body,
             media_type,
             extension,
+            final_url: response.final_url,
         })
     }
 
@@ -861,6 +869,9 @@ impl HttpClient {
                 Err(BodyReadError::TooLarge) => {
                     return terminal(rule.sink.too_large_error(&accepted), diagnostics);
                 }
+                Err(BodyReadError::LocalIo(message)) => {
+                    return terminal(PageFetchError::LocalAssembly(message), diagnostics);
+                }
                 Err(BodyReadError::Failed(message)) => return Err(message),
             };
             let response = PageResponse {
@@ -938,7 +949,7 @@ async fn stream_body_to_file(
         .truncate(true)
         .open(&path)
         .await
-        .map_err(|err| BodyReadError::Failed(format!("failed to open staging file: {err}")))?;
+        .map_err(|err| BodyReadError::LocalIo(format!("failed to open staging file: {err}")))?;
     let mut guard = PartialFileGuard {
         path: path.clone(),
         active: true,
@@ -957,15 +968,15 @@ async fn stream_body_to_file(
         if next_count > limit as u64 {
             return Err(BodyReadError::TooLarge);
         }
-        file.write_all(&chunk)
-            .await
-            .map_err(|err| BodyReadError::Failed(format!("failed to write staging file: {err}")))?;
+        file.write_all(&chunk).await.map_err(|err| {
+            BodyReadError::LocalIo(format!("failed to write staging file: {err}"))
+        })?;
         hasher.update(&chunk);
         count = next_count;
     }
     file.sync_all()
         .await
-        .map_err(|err| BodyReadError::Failed(format!("failed to sync staging file: {err}")))?;
+        .map_err(|err| BodyReadError::LocalIo(format!("failed to sync staging file: {err}")))?;
     drop(file);
     let digest = hasher.finalize();
     let mut sha256 = String::with_capacity(64);
@@ -1078,7 +1089,7 @@ impl BodySink<SeedPlan> for SeedSink {
             SeedPlan::File => {
                 let factory = Arc::clone(&self.path_for_file);
                 Box::pin(async move {
-                    let path = factory().map_err(BodyReadError::Failed)?;
+                    let path = factory().map_err(BodyReadError::LocalIo)?;
                     stream_body_to_file(response, limit, path)
                         .await
                         .map(SeedBody::File)
@@ -1133,6 +1144,7 @@ fn image_type(url: &Url, essence: &str) -> Option<(&'static str, &'static str)> 
 enum BodyReadError {
     TooLarge,
     Failed(String),
+    LocalIo(String),
 }
 
 /// A response body read capped at a byte limit, retaining the bounded prefix when
@@ -1698,6 +1710,92 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), good);
         drop(response);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fetch_file_local_staging_io_failure_is_terminal_bundle_assembly_failed() {
+        let body = b"%PDF-1.7\nlocal-io\n".to_vec();
+        let serve = body.clone();
+        let len = body.len();
+        let (base, headers, server) = http_fixture(1, move |_| {
+            let mut out = http_response_head(
+                "200 OK",
+                &format!("Content-Type: application/pdf\r\nContent-Length: {len}\r\n"),
+            );
+            out.extend_from_slice(&serve);
+            out
+        });
+        let config = CaptureConfig::new("unused").with_retries(2);
+        let http = HttpClient::new(&config).unwrap();
+        let scheduler = Arc::new(Scheduler::new(1, Duration::ZERO));
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/unit-test-tmp")
+            .join(format!("http-local-io-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("existing-directory");
+        std::fs::create_dir_all(&dest).unwrap();
+        let url = Url::parse(&format!("{base}/doc.pdf")).unwrap();
+        let result = http.fetch_file(&scheduler, &url, dest.clone()).await;
+        server.join().unwrap();
+        let failure = result.expect_err("staging open failure");
+        assert!(
+            matches!(failure.error, PageFetchError::LocalAssembly(_)),
+            "{:?}",
+            failure.error
+        );
+        assert_eq!(
+            failure.to_entry_error().code,
+            crate::error::EntryErrorCode::BundleAssemblyFailed
+        );
+        assert_eq!(
+            headers.lock().unwrap().len(),
+            1,
+            "local staging I/O failure is not retried"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fetch_seed_workspace_factory_error_is_terminal_bundle_assembly_failed() {
+        let body = b"%PDF-1.7\nfactory\n".to_vec();
+        let serve = body.clone();
+        let len = body.len();
+        let (base, headers, server) = http_fixture(1, move |_| {
+            let mut out = http_response_head(
+                "200 OK",
+                &format!("Content-Type: application/pdf\r\nContent-Length: {len}\r\n"),
+            );
+            out.extend_from_slice(&serve);
+            out
+        });
+        let config = CaptureConfig::new("unused").with_retries(2);
+        let http = HttpClient::new(&config).unwrap();
+        let scheduler = Arc::new(Scheduler::new(1, Duration::ZERO));
+        let url = Url::parse(&format!("{base}/doc.pdf")).unwrap();
+        let factory: Arc<dyn Fn() -> Result<PathBuf, String> + Send + Sync> =
+            Arc::new(|| Err("workspace create failed".to_string()));
+        let result = http.fetch_seed(&scheduler, &url, factory).await;
+        server.join().unwrap();
+        let failure = match result {
+            Ok(_) => panic!("workspace factory failure should fail"),
+            Err(failure) => failure,
+        };
+        match &failure.error {
+            PageFetchError::LocalAssembly(message) => {
+                assert!(message.contains("workspace create failed"), "{message}")
+            }
+            other => panic!("expected LocalAssembly, got {other:?}"),
+        }
+        assert_eq!(
+            failure.to_entry_error().code,
+            crate::error::EntryErrorCode::BundleAssemblyFailed
+        );
+        assert_eq!(
+            headers.lock().unwrap().len(),
+            1,
+            "workspace factory failure is not retried"
+        );
     }
 
     #[tokio::test]

@@ -1328,6 +1328,63 @@ fn repeated_images_separated_only_by_textless_controls_keep_the_first_in_full_mo
 }
 
 #[test]
+fn content_image_redirect_to_excluded_extension_fails_image_download() {
+    let png = b"\x89PNG\r\n\x1a\nvalid-png-for-redirect".to_vec();
+    let png_for_handler = png.clone();
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/page" => Response::html(article_html(
+            "Image Redirect Guard",
+            r#"<p><img src="/pic.png" alt="redirect to script"></p>"#,
+        )),
+        "/pic.png" => Response::redirect(302, "/run.bat"),
+        "/run.bat" => Response::new(200)
+            .content_type("image/png")
+            .with_body(png_for_handler.clone()),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("image-redirect-excluded");
+    let dest = dir.join("dest");
+    let run = run_json(
+        &dir,
+        &dest,
+        &["--no-render", "--retries", "0", &server.url("/page")],
+        false,
+    );
+    assert_eq!(
+        run.code(),
+        1,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "partial", "{entry}");
+    assert_eq!(entry["warnings"], 1, "{entry}");
+    let bundle = bundle_path(&dest, &report);
+    let (_, metadata, parsed) = read_bundle(&bundle);
+    assert_eq!(metadata["status"], "partial");
+    assert_eq!(metadata["assets"], serde_json::json!([]));
+    assert!(!bundle.join("assets").exists(), "no asset saved");
+    let warnings = metadata["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0]["code"], "image_download_failed");
+    assert_eq!(
+        warnings[0]["url"],
+        server.url("/pic.png"),
+        "warning keeps resolved source URI"
+    );
+    assert!(
+        parsed.body.contains(&server.url("/pic.png")),
+        "failed image keeps resolved source link: {}",
+        parsed.body
+    );
+    assert!(!parsed.body.contains("assets/"), "{}", parsed.body);
+    assert_eq!(server.count("/pic.png"), 1);
+    assert_eq!(server.count("/run.bat"), 1);
+}
+
+#[test]
 fn css_background_on_figure_is_skipped_without_image_or_warning() {
     let server = Server::new(|req| match req.path.as_str() {
         "/page" => Response::html(article_html(

@@ -113,7 +113,15 @@ pub(crate) async fn process_attachments(
             warnings: Vec::new(),
         });
     }
-    let outcomes = resolve_candidates(&plan.candidates, staging, http, scheduler).await;
+    let outcomes = match resolve_candidates(&plan.candidates, staging, http, scheduler).await {
+        Ok(outcomes) => outcomes,
+        Err(message) => {
+            return Err(EntryError::new(
+                EntryErrorCode::BundleAssemblyFailed,
+                message,
+            ));
+        }
+    };
     let (_, resolution, moves) = build_result(markdown_body, &plan, outcomes);
     place_staged_attachments(staging, &moves)
         .map_err(|message| EntryError::new(EntryErrorCode::BundleAssemblyFailed, message))?;
@@ -145,6 +153,7 @@ fn plan_attachments(
     page_final_url: &Url,
     flags: AttachmentFlags,
 ) -> AttachmentPlan {
+    let page_identity = naming::normalized_url_string(page_final_url);
     let mut candidates: Vec<CandidateDownload> = Vec::new();
     let mut index_of: HashMap<String, usize> = HashMap::new();
     let mut occurrences = Vec::new();
@@ -155,6 +164,9 @@ fn plan_attachments(
         let fragment = url.fragment().map(str::to_string);
         url.set_fragment(None);
         let identity = naming::normalized_url_string(&url);
+        if identity == page_identity {
+            continue;
+        }
         let Some(ext) = filetypes::path_extension(url.path()) else {
             continue;
         };
@@ -243,13 +255,19 @@ async fn resolve_one_candidate(
     staging: &Path,
     http: &HttpClient,
     scheduler: &Arc<Scheduler>,
-) -> SlotOutcome {
+) -> Result<SlotOutcome, String> {
     let temp_path = staging.join(format!(".attachment-{}.part", temp_file_key(candidate)));
     let fetched = http.fetch_file(scheduler, &candidate.url, temp_path).await;
     let response = match fetched {
         Ok(response) => response,
         Err(failure) => {
-            return SlotOutcome::Failure(linked_fetch_warning(&failure, &candidate.identity));
+            if let PageFetchError::LocalAssembly(message) = &failure.error {
+                return Err(message.clone());
+            }
+            return Ok(SlotOutcome::Failure(linked_fetch_warning(
+                &failure,
+                &candidate.identity,
+            )));
         }
     };
     let streamed = response.body;
@@ -257,11 +275,7 @@ async fn resolve_one_candidate(
         Ok(file) => file,
         Err(err) => {
             drop(streamed);
-            return SlotOutcome::Failure(Warning::with_url(
-                WarningCode::AttachmentDownloadFailed,
-                format!("failed to open staged download: {err}"),
-                candidate.identity.clone(),
-            ));
+            return Err(format!("failed to open staged download: {err}"));
         }
     };
     let validation = filetypes::validate_file_reader(
@@ -282,20 +296,20 @@ async fn resolve_one_candidate(
             let bytes = streamed.bytes;
             let sha256 = streamed.sha256.clone();
             let kept = streamed.into_kept_path();
-            SlotOutcome::Success {
+            Ok(SlotOutcome::Success {
                 temp_path: kept,
                 bytes,
                 sha256,
                 media_type,
-            }
+            })
         }
         Err(err) => {
             drop(streamed);
-            SlotOutcome::Failure(linked_validation_warning(
+            Ok(SlotOutcome::Failure(linked_validation_warning(
                 err,
                 &candidate.ext,
                 &candidate.identity,
-            ))
+            )))
         }
     }
 }
@@ -311,11 +325,11 @@ async fn resolve_candidates(
     staging: &Path,
     http: &HttpClient,
     scheduler: &Arc<Scheduler>,
-) -> Vec<SlotOutcome> {
+) -> Result<Vec<SlotOutcome>, String> {
     let mut slots: Vec<Option<SlotOutcome>> = (0..candidates.len()).map(|_| None).collect();
     let concurrency = scheduler.concurrency().max(1);
     let shared_http = Arc::new(http.clone());
-    let mut join_set: JoinSet<(usize, SlotOutcome)> = JoinSet::new();
+    let mut join_set: JoinSet<(usize, Result<SlotOutcome, String>)> = JoinSet::new();
     let mut task_ids: HashMap<tokio::task::Id, usize> = HashMap::new();
     let mut next = 0usize;
     while next < candidates.len() || !join_set.is_empty() {
@@ -336,9 +350,15 @@ async fn resolve_candidates(
             break;
         };
         match joined {
-            Ok((id, (idx, outcome))) => {
+            Ok((id, (idx, Ok(outcome)))) => {
                 task_ids.remove(&id);
                 slots[idx] = Some(outcome);
+            }
+            Ok((id, (_, Err(message)))) => {
+                task_ids.remove(&id);
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                return Err(message);
             }
             Err(join_err) => {
                 if let Some(idx) = task_ids.remove(&join_err.id()) {
@@ -351,7 +371,7 @@ async fn resolve_candidates(
             }
         }
     }
-    slots
+    Ok(slots
         .into_iter()
         .enumerate()
         .map(|(idx, slot)| {
@@ -363,7 +383,7 @@ async fn resolve_candidates(
                 ))
             })
         })
-        .collect()
+        .collect())
 }
 
 fn escape_link_text(text: &str) -> String {
@@ -604,6 +624,46 @@ mod tests {
     }
 
     #[test]
+    fn plan_skips_page_self_fragments_and_empty_destinations() {
+        let flags = AttachmentFlags {
+            documents: true,
+            ..Default::default()
+        };
+        let manual = url("https://page.example/manual.pdf");
+        let md = "[contents](#toc) [empty]() [other](/manual.pdf?x=1) [self](/manual.pdf#part)";
+        let p = plan_attachments(md, &manual, flags);
+        let identities: Vec<&str> = p.candidates.iter().map(|c| c.identity.as_str()).collect();
+        assert_eq!(identities, vec!["https://page.example/manual.pdf?x=1"]);
+        assert_eq!(p.occurrences.len(), 1, "{:?}", p.occurrences);
+
+        let notes = url("https://page.example/notes.txt");
+        let self_links = "[contents](#toc) [empty]()";
+        let p = plan_attachments(self_links, &notes, flags);
+        assert!(p.candidates.is_empty(), "{:?}", p.candidates);
+        assert!(p.occurrences.is_empty(), "{:?}", p.occurrences);
+    }
+
+    #[test]
+    fn escaped_definition_label_bytes_stay_exact_when_destination_rewrites() {
+        let md = "[x][a\\]: b]\n\n[a\\]: b]: https://example.com/a.pdf \"Title\"\n";
+        let flags = AttachmentFlags {
+            documents: true,
+            ..Default::default()
+        };
+        let p = plan(md, flags);
+        assert_eq!(p.candidates.len(), 1, "{:?}", p.candidates);
+        assert_eq!(p.occurrences.len(), 1, "{:?}", p.occurrences);
+        let outcomes = fake_outcomes(&p, &[]);
+        let (rewritten, meta) = apply(md, &p, outcomes);
+        assert_eq!(meta.len(), 1, "{meta:?}");
+        assert_eq!(
+            rewritten,
+            format!("[x][a\\]: b]\n\n[a\\]: b]: {} \"Title\"\n", meta[0].path),
+            "only the definition destination token changes"
+        );
+    }
+
+    #[test]
     fn naming_golden_vectors_and_success_only_collision_extension() {
         let vectors = [
             (
@@ -773,6 +833,70 @@ mod tests {
         );
         drop(server);
         let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    #[tokio::test]
+    async fn process_attachments_local_staging_io_error_is_bundle_assembly_failed() {
+        use std::io::{Read as _, Write as _};
+        use std::time::Duration;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = b"%PDF-1.7\nstaging-file\n";
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/unit-test-tmp")
+            .join(format!("att-local-io-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let staging_file = dir.join("not-a-directory");
+        std::fs::write(&staging_file, b"regular file").unwrap();
+        let config = crate::config::CaptureConfig::new(&dir)
+            .with_timeout(Duration::from_secs(5))
+            .with_retries(2);
+        let http = HttpClient::new(&config).unwrap();
+        let scheduler = Arc::new(Scheduler::new(1, Duration::ZERO));
+        let page_url = url(&format!("http://127.0.0.1:{port}/page"));
+        let markdown = format!("[doc](http://127.0.0.1:{port}/doc.pdf)");
+
+        let result = process_attachments(
+            &markdown,
+            &page_url,
+            AttachmentFlags {
+                documents: true,
+                ..Default::default()
+            },
+            &staging_file,
+            &http,
+            &scheduler,
+        )
+        .await;
+        server.join().unwrap();
+
+        let error = result.expect_err("local staging open failure is fatal, not a warning");
+        assert_eq!(
+            error.code,
+            EntryErrorCode::BundleAssemblyFailed,
+            "{error:?}"
+        );
+        assert!(
+            error.message.contains("failed to open staging file"),
+            "{error:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -268,9 +268,11 @@ impl fmt::Display for RunErrorInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryStatus {
-    /// A usable bundle was produced and every content image succeeded.
+    /// A usable bundle was produced and every content image and every enabled linked
+    /// file succeeded.
     Complete,
-    /// A usable bundle was produced but something was degraded (for example an image failed).
+    /// A usable bundle was produced but something was degraded (for example an image
+    /// or linked file failed).
     Partial,
     /// No usable new bundle was produced.
     Failed,
@@ -352,7 +354,7 @@ pub struct Warning {
     pub code: WarningCode,
     /// Human-readable explanation (prose is not contractual).
     pub message: String,
-    /// Associated source for image warnings; omitted otherwise.
+    /// Associated source for image or attachment warnings; omitted otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 }
@@ -367,7 +369,7 @@ impl Warning {
         }
     }
 
-    /// Creates a warning carrying a bounded/asset URL.
+    /// Creates a warning carrying a bounded image source or attachment URL.
     pub fn with_url(code: WarningCode, message: impl Into<String>, url: impl Into<String>) -> Self {
         Self {
             code,

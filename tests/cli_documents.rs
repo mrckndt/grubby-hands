@@ -2416,6 +2416,131 @@ fn page_and_file_only_same_url_replace_each_other_cleanly_via_swap() {
     assert_no_staging_or_temp(&dest);
 }
 
+#[test]
+fn page_final_url_bucket_extension_self_links_are_not_attachment_candidates() {
+    let server = Server::new(|req| match req.path.as_str() {
+        "/manual.pdf" => Response::html(article_html(
+            "Manual",
+            r##"<p><a href="#toc">contents</a> <a href="">empty</a></p>"##,
+        )),
+        "/notes.txt" => Response::new(200)
+            .content_type("text/markdown; charset=utf-8")
+            .with_body(b"# Notes\n\n[contents](#toc) and [empty]()\n".to_vec()),
+        _ => Response::new(404),
+    });
+    let dir = TestDir::new("self-link-bucket-page");
+
+    let html_dest = dir.join("html");
+    let run = run_json(
+        &dir,
+        &html_dest,
+        &["--no-render", "--retries", "0", &server.url("/manual.pdf")],
+        false,
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "self fragment on bucket-extension HTML page stays complete: {}",
+        run.stdout
+    );
+    let report = run.json();
+    assert_eq!(report["entries"][0]["status"], "complete", "{report}");
+    assert_eq!(server.count("/manual.pdf"), 1, "no self-request");
+    let (_, metadata, parsed) = read_bundle(&bundle_path(&html_dest, &report));
+    assert_eq!(metadata["attachments"], serde_json::json!([]));
+    assert_eq!(metadata["warnings"], serde_json::json!([]));
+    assert!(
+        parsed
+            .body
+            .contains(&format!("[contents]({}#toc)", server.url("/manual.pdf"))),
+        "link keeps its fragment: {}",
+        parsed.body
+    );
+    assert!(parsed.body.contains("[empty]("), "{}", parsed.body);
+    assert!(!parsed.body.contains("attachments/"), "{}", parsed.body);
+
+    let md_dest = dir.join("md");
+    let md_run = run_json(
+        &dir,
+        &md_dest,
+        &["--no-render", "--retries", "0", &server.url("/notes.txt")],
+        false,
+    );
+    assert_eq!(
+        md_run.code(),
+        0,
+        "self links on bucket-extension Markdown page stay complete: {}",
+        md_run.stdout
+    );
+    let md_report = md_run.json();
+    assert_eq!(md_report["entries"][0]["status"], "complete", "{md_report}");
+    assert_eq!(server.count("/notes.txt"), 1, "no self-request");
+    let (_, md_meta, md_parsed) = read_bundle(&bundle_path(&md_dest, &md_report));
+    assert_eq!(md_meta["attachments"], serde_json::json!([]));
+    assert_eq!(md_meta["warnings"], serde_json::json!([]));
+    assert!(
+        md_parsed
+            .body
+            .contains(&format!("[contents]({}#toc)", server.url("/notes.txt"))),
+        "{}",
+        md_parsed.body
+    );
+    assert!(md_parsed.body.contains("[empty]()"), "{}", md_parsed.body);
+    assert!(
+        !md_parsed.body.contains("attachments/"),
+        "{}",
+        md_parsed.body
+    );
+}
+
+#[test]
+fn seed_file_validation_failures_attach_content_type_diagnostics() {
+    let server = Server::new(|req| match req.path.as_str() {
+        "/empty.pdf" => file_response("application/pdf", Vec::new()),
+        "/empty-notype.pdf" => file_response("", Vec::new()),
+        _ => Response::new(404),
+    });
+    let dir = TestDir::new("seed-validation-diagnostics");
+
+    let dest = dir.join("with-type");
+    let run = run_json(
+        &dir,
+        &dest,
+        &["--no-render", &server.url("/empty.pdf")],
+        false,
+    );
+    assert_eq!(run.code(), 1, "{}", run.stdout);
+    let report = run.json();
+    let error = &report["entries"][0]["error"];
+    assert_eq!(error["code"], "attachment_type_mismatch", "{error}");
+    assert_eq!(
+        error["diagnostics"],
+        serde_json::json!({"content_type": "application/pdf"}),
+        "{error}"
+    );
+    assert_no_staging_or_temp(&dest);
+
+    let dest_no_type = dir.join("without-type");
+    let run_no_type = run_json(
+        &dir,
+        &dest_no_type,
+        &["--no-render", &server.url("/empty-notype.pdf")],
+        false,
+    );
+    assert_eq!(run_no_type.code(), 1, "{}", run_no_type.stdout);
+    let report_no_type = run_no_type.json();
+    let error_no_type = &report_no_type["entries"][0]["error"];
+    assert_eq!(
+        error_no_type["code"], "attachment_type_mismatch",
+        "{error_no_type}"
+    );
+    assert!(
+        error_no_type.get("diagnostics").is_none(),
+        "missing Content-Type omits diagnostics: {error_no_type}"
+    );
+    assert_no_staging_or_temp(&dest_no_type);
+}
+
 #[cfg(not(feature = "browser"))]
 #[test]
 fn http_only_build_supports_seed_file_only_in_auto_and_no_render_and_rejects_render_exit_2() {
