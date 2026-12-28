@@ -343,9 +343,10 @@ fn is_non_http_url_string(value: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Build non-DOM browser data from the last tracked non-HTML main-frame response when
-/// navigation aborted into a download or landed on a non-HTTP viewer URL. Missing or
-/// HTML content types never produce non-DOM data (page policy keeps handling them).
+/// Build non-DOM browser data from the last tracked main-frame response when navigation
+/// aborted into a download, or from the current document response when it landed on a
+/// non-HTTP viewer URL. Missing or HTML content types never produce non-DOM data (page
+/// policy keeps handling them).
 fn non_dom_browser_data(
     disposition: GotoDisposition,
     page_url: &str,
@@ -356,7 +357,11 @@ fn non_dom_browser_data(
         GotoDisposition::Succeeded if is_non_http_url_string(page_url) => {}
         GotoDisposition::Succeeded | GotoDisposition::OtherError => return None,
     }
-    let candidate = select_current_document_response(responses, page_url)?;
+    let candidate = if disposition == GotoDisposition::DownloadAborted {
+        responses.last()?
+    } else {
+        select_current_document_response(responses, page_url)?
+    };
     let essence = candidate
         .content_type
         .as_deref()
@@ -1001,6 +1006,33 @@ mod tests {
         );
         server.join().expect("fixture thread");
         backend.close().await;
+    }
+
+    #[test]
+    fn non_dom_browser_data_uses_last_tracked_response_for_download_abort() {
+        let responses = vec![
+            NavigationResponse {
+                url: "https://example.com/start".to_string(),
+                status: 302,
+                content_type: Some("text/html; charset=utf-8".to_string()),
+                challenge_header: None,
+            },
+            NavigationResponse {
+                url: "https://example.com/files/doc.pdf".to_string(),
+                status: 200,
+                content_type: Some("application/pdf".to_string()),
+                challenge_header: None,
+            },
+        ];
+        let data = non_dom_browser_data(
+            GotoDisposition::DownloadAborted,
+            "https://example.com/start",
+            &responses,
+        )
+        .expect("download abort uses final tracked file response");
+        assert_eq!(data.final_url, "https://example.com/files/doc.pdf");
+        assert_eq!(data.http_status, Some(200));
+        assert!(data.dom.is_empty());
     }
 
     #[test]

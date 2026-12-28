@@ -384,11 +384,15 @@ pub(crate) fn scan_link_spans(markdown: &str) -> Vec<LinkSpan> {
                                             key.eq_ignore_ascii_case(&link.id).then_some(def)
                                         })
                                     });
-                                let dest_span = definition.and_then(|definition| {
-                                    definition_token_span(markdown, definition.span.clone())
-                                });
+                                let (url, dest_span) = match definition {
+                                    Some(definition) => (
+                                        definition.dest.clone(),
+                                        definition_token_span(markdown, definition.span.clone()),
+                                    ),
+                                    None => (link.url.clone(), None),
+                                };
                                 Some(LinkSpan {
-                                    url: link.url.clone(),
+                                    url,
                                     syntax: LinkSyntax::Reference,
                                     construct_span: link.span.clone(),
                                     dest_span,
@@ -1037,6 +1041,28 @@ mod tests {
             Some("https://example.com/even.pdf"),
             "{even_spans:?}"
         );
+    }
+
+    #[test]
+    fn duplicate_reference_definition_across_jsx_segments_pairs_url_and_span() {
+        let source = "\
+[outer][dup]
+
+<Frame>
+[dup]: /inner.pdf
+[inner][dup]
+</Frame>
+
+[dup]: /outer.pdf
+";
+        let spans = scan_link_spans(source);
+        assert_eq!(spans.len(), 2, "{spans:?}");
+        for span in &spans {
+            assert_eq!(span.url, "/inner.pdf", "{span:?}");
+            let dest = span.dest_span.as_ref().expect("reference dest span");
+            assert_eq!(&source[dest.clone()], "/inner.pdf", "{span:?}");
+        }
+        assert_eq!(link_destinations(source), vec!["/inner.pdf", "/inner.pdf"]);
     }
 
     #[test]

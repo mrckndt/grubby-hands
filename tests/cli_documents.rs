@@ -1850,6 +1850,31 @@ fn seed_http_routing_page_accept_spacing_bounds_and_extensionless_non_html() {
 }
 
 #[test]
+fn file_only_seed_raw_extension_uses_final_redirect_url() {
+    let gzip = [b"\x1F\x8B".as_slice(), b"redirected-gzip-payload"].concat();
+    let gzip_for_handler = gzip.clone();
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/start" => Response::redirect(302, "/files/archive.tar.gz"),
+        "/files/archive.tar.gz" => {
+            file_response("application/octet-stream", gzip_for_handler.clone())
+        }
+        _ => Response::new(404),
+    });
+    let dir = TestDir::new("file-only-redirect-ext");
+    let dest = dir.join("dest");
+    let run = run_json(&dir, &dest, &["--no-render", &server.url("/start")], false);
+    assert_eq!(run.code(), 0, "{}", run.stdout);
+    let report = run.json();
+    assert_eq!(report["entries"][0]["status"], "complete", "{report}");
+    let bundle = bundle_path(&dest, &report);
+    assert_eq!(fs::read(bundle.join("raw.tar.gz")).unwrap(), gzip);
+    assert!(!bundle.join("raw.bin").exists());
+    let meta = read_json(&bundle.join("metadata.json"));
+    assert_eq!(meta["artifacts"]["raw"], "raw.tar.gz");
+    assert_eq!(meta["final_url"], server.url("/files/archive.tar.gz"));
+}
+
+#[test]
 fn file_only_bundle_exact_layout_frontmatter_and_metadata_shape() {
     let pdf = pdf_bytes("file-only-shape");
     let server = Server::new(move |req| match req.path.as_str() {

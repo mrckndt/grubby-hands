@@ -662,23 +662,24 @@ impl Job {
                     let final_url = naming::normalized_url_string(&response.final_url);
                     return ControlFlow::Break(self.failure(Some(final_url), error));
                 };
-                let url_path = self.url.parsed.path().to_string();
-                ControlFlow::Break(self.finish_file_only(workspace, response, &url_path).await)
+                ControlFlow::Break(self.finish_file_only(workspace, response).await)
             }
         }
     }
 
-    /// Validate a streamed file-only Seed body from staging, rename it to `raw.<ext>`,
-    /// and stage its schema 4 `source_document` bundle (no images, no attachments).
+    /// Validate a streamed file-only Seed body from staging, choosing `raw.<ext>` from
+    /// the final response URL, rename it, and stage its schema 4 `source_document` bundle
+    /// (no images, no attachments).
     async fn finish_file_only(
         &self,
         workspace: StagingWorkspace,
         response: PageResponse<StreamedFile>,
-        url_path_for_ext: &str,
     ) -> JobOutcome {
         let streamed = response.body;
-        let ext =
-            filetypes::raw_extension_for_seed(url_path_for_ext, response.content_type.as_deref());
+        let ext = filetypes::raw_extension_for_seed(
+            response.final_url.path(),
+            response.content_type.as_deref(),
+        );
         let raw_name = format!("raw.{ext}");
         let failure_final_url = Some(naming::normalized_url_string(&response.final_url));
 
@@ -957,14 +958,13 @@ impl Job {
             }
         };
         let temp_path = workspace.path().join(".refetch.part");
-        let url_path = target_url.path().to_string();
         match self
             .ctx
             .http
             .fetch_seed_refetch(&self.ctx.scheduler, &target_url, temp_path)
             .await
         {
-            Ok(response) => self.finish_file_only(workspace, response, &url_path).await,
+            Ok(response) => self.finish_file_only(workspace, response).await,
             Err(failure) => {
                 let entry = failure.to_entry_error();
                 self.failure(failure.final_url, entry)
@@ -1624,6 +1624,75 @@ mod tests {
         assert!(requested_count.load(Ordering::SeqCst) == 2);
         let _ = fs::remove_dir_all(&dest);
         server_thread.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn browser_seed_refetch_raw_extension_uses_final_response_url() {
+        let gzip = [b"\x1F\x8B".as_slice(), b"browser-refetch-gzip"].concat();
+        let gzip_for_server = gzip.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let text = String::from_utf8_lossy(&buf);
+                let path = text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let resp = if path == "/original" {
+                    b"HTTP/1.1 302 Found\r\nLocation: /cdn/archive.tar.gz\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                } else if path == "/cdn/archive.tar.gz" {
+                    let mut head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        gzip_for_server.len()
+                    )
+                    .into_bytes();
+                    head.extend_from_slice(&gzip_for_server);
+                    head
+                } else {
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_vec()
+                };
+                let _ = stream.write_all(&resp);
+            }
+        });
+        let base = format!("http://{addr}");
+        let dest = test_destination("browser-refetch-final-ext");
+        let _ = fs::remove_dir_all(&dest);
+        fs::create_dir_all(&dest).unwrap();
+        let job = fake_job(
+            dest.clone(),
+            RenderMode::Always,
+            Ok(BrowserCaptureData {
+                final_url: format!("{base}/original"),
+                http_status: Some(200),
+                content_type: Some("application/octet-stream".to_string()),
+                challenge_header: None,
+                dom: String::new(),
+            }),
+            &format!("{base}/seed-never-fetched"),
+            "127.0.0.1-seed-refetch-ext",
+        );
+        let entry = settle(&job, job.forced().await);
+        server_thread.join().unwrap();
+        assert_eq!(
+            entry.status,
+            crate::error::EntryStatus::Complete,
+            "{entry:?}"
+        );
+        let bundle = dest.join(entry.bundle.as_deref().unwrap());
+        assert_eq!(fs::read(bundle.join("raw.tar.gz")).unwrap(), gzip);
+        assert!(!bundle.join("raw.bin").exists());
+        let meta = read_json(&bundle.join("metadata.json"));
+        assert_eq!(meta["artifacts"]["raw"], "raw.tar.gz");
+        assert_eq!(meta["final_url"], format!("{base}/cdn/archive.tar.gz"));
+        let _ = fs::remove_dir_all(&dest);
     }
 
     #[tokio::test]
