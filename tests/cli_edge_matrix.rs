@@ -428,6 +428,107 @@ fn link_following_cycles_and_depth_limit_do_not_count_beyond_depth() {
     assert_eq!(c["discovered_from"], server.url("/a").as_str(), "{c}");
 }
 
+#[test]
+fn content_image_challenge_signals_warn_and_mark_bundle_partial() {
+    const CHALLENGE_BODY_SENTINEL: &str = "challenge-interstitial-body-sentinel";
+    const HEADER_IMAGE_SENTINEL: &[u8] = b"challenge-header-image-payload-sentinel";
+    let challenge_html = format!(
+        "<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>\
+         <p>{CHALLENGE_BODY_SENTINEL}</p><script src=\"/challenge.js\"></script></body></html>"
+    );
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/" => Response::html(article_html(
+            "Challenge Images",
+            r#"<p><img src="/img/challenge-header.png" alt="header challenge"></p>
+               <p><img src="/img/challenge-title.png" alt="title challenge"></p>"#,
+        )),
+        "/img/challenge-header.png" => Response::new(200)
+            .with_header("Content-Type", "image/png")
+            .with_header("cf-mitigated", "challenge")
+            .with_body(HEADER_IMAGE_SENTINEL.to_vec()),
+        "/img/challenge-title.png" => Response::new(403)
+            .with_header("Content-Type", "text/html; charset=utf-8")
+            .with_body(challenge_html.clone().into_bytes()),
+        "/challenge.js" => Response::new(200)
+            .with_header("Content-Type", "application/javascript")
+            .with_body(b"challenge-script-sentinel".to_vec()),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("edge-image-challenge");
+    let dest = dir.join("out");
+    let run = run_json(
+        &dir,
+        &dest,
+        &["--no-render", "--retries", "0", &server.url("/")],
+        false,
+    );
+    assert_eq!(
+        run.code(),
+        1,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "partial", "{entry}");
+    assert_eq!(entry["warnings"], 2, "{entry}");
+    assert_eq!(entry["error"], Value::Null, "{entry}");
+
+    let header_url = server.url("/img/challenge-header.png");
+    let title_url = server.url("/img/challenge-title.png");
+    // Each challenge response is requested once: never retried, followed, or rendered.
+    assert_eq!(server.paths().len(), 3, "{:?}", server.paths());
+    assert_eq!(server.count("/"), 1);
+    assert_eq!(server.count("/img/challenge-header.png"), 1);
+    assert_eq!(server.count("/img/challenge-title.png"), 1);
+    assert_eq!(server.count("/challenge.js"), 0);
+
+    let bundle = bundle_path(&dest, &report);
+    let (index_text, metadata, parsed) = read_bundle(&bundle);
+    assert_eq!(metadata["status"], "partial", "{metadata}");
+    assert_eq!(metadata["assets"], serde_json::json!([]), "{metadata}");
+    assert!(!bundle.join("assets").exists());
+
+    let warnings = metadata["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 2, "{warnings:#?}");
+    assert_eq!(warnings[0]["code"], "image_download_failed");
+    assert_eq!(warnings[0]["url"], header_url);
+    assert_eq!(warnings[1]["code"], "image_download_failed");
+    assert_eq!(warnings[1]["url"], title_url);
+    for warning in warnings {
+        let message = warning["message"].as_str().unwrap();
+        assert!(
+            message.contains("human browser check"),
+            "challenge signal must classify the image failure: {warning}"
+        );
+        assert!(
+            message.len() < 512,
+            "warning message stays bounded: {warning}"
+        );
+    }
+
+    // Failed HTTP images are replaced by their resolved source URL; challenge bodies,
+    // headers, and image payloads never leak into the bundle or report.
+    let body = &parsed.body;
+    assert!(body.contains(&header_url), "{body}");
+    assert!(body.contains(&title_url), "{body}");
+    assert!(!body.contains("cf-mitigated"), "{body}");
+    let metadata_text = fs::read_to_string(bundle.join("metadata.json")).unwrap();
+    for output in [&index_text, &metadata_text, &run.stdout] {
+        assert!(!output.contains(CHALLENGE_BODY_SENTINEL), "{output}");
+        assert!(!output.contains("Just a moment"), "{output}");
+        assert!(
+            !output.contains("challenge-header-image-payload-sentinel"),
+            "{output}"
+        );
+        assert!(!output.contains("challenge-script-sentinel"), "{output}");
+    }
+    assert!(index_text.len() < 3000, "index output stays bounded");
+    assert!(metadata_text.len() < 4000, "metadata output stays bounded");
+    assert!(run.stdout.len() < 4000, "report output stays bounded");
+}
+
 #[cfg(feature = "browser")]
 #[test]
 fn discovered_js_shell_fails_with_browser_missing_when_cache_is_empty() {
