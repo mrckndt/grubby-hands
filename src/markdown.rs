@@ -196,24 +196,34 @@ pub(crate) fn first_atx_heading(markdown: &str) -> Option<String> {
 }
 
 /// Destinations of every link in `markdown`, in document order: inline, reference,
-/// collapsed, shortcut, and autolinks. Image destinations, links in code, raw HTML
-/// anchors, and references without a definition are not links here.
+/// collapsed, shortcut, and autolinks, plus Markdown lines inside standalone JSX/MDX
+/// wrapper blocks. Image destinations, links in code, raw HTML anchors, and references
+/// without a definition are not links here.
 pub(crate) fn link_destinations(markdown: &str) -> Vec<String> {
-    Parser::new_ext(markdown, GFM)
-        .filter_map(|event| match event {
-            Event::Start(Tag::Link {
-                link_type:
-                    LinkType::Inline
-                    | LinkType::Reference
-                    | LinkType::Collapsed
-                    | LinkType::Shortcut
-                    | LinkType::Autolink,
-                dest_url,
-                ..
-            }) => Some(dest_url.to_string()),
-            _ => None,
-        })
-        .collect()
+    let mut links = Vec::new();
+    for (event, range) in Parser::new_ext(markdown, GFM).into_offset_iter() {
+        if matches!(event, Event::Start(Tag::HtmlBlock))
+            && let Some(fragment) = jsx_wrapper_fragment_range(markdown, range)
+            && let Some(fragment) = markdown.get(fragment)
+        {
+            links.extend(link_destinations(fragment));
+            continue;
+        }
+        if let Event::Start(Tag::Link {
+            link_type:
+                LinkType::Inline
+                | LinkType::Reference
+                | LinkType::Collapsed
+                | LinkType::Shortcut
+                | LinkType::Autolink,
+            dest_url,
+            ..
+        }) = event
+        {
+            links.push(dest_url.to_string());
+        }
+    }
+    links
 }
 
 /// What a Markdown destination belongs to.
@@ -242,20 +252,30 @@ pub(crate) struct Destination {
 /// destination.
 pub(crate) fn destinations(markdown: &str) -> Vec<Destination> {
     let mut found: BTreeMap<usize, Destination> = BTreeMap::new();
-    let mut add = |destination: Option<Destination>| {
-        if let Some(destination) = destination {
-            let entry = found
-                .entry(destination.span.start)
-                .or_insert(destination.clone());
-            if destination.kind == DestinationKind::Image {
-                entry.kind = DestinationKind::Image;
-            }
-        }
-    };
+    collect_destinations(markdown, &mut found);
+    found.into_values().collect()
+}
+
+fn insert_destination(found: &mut BTreeMap<usize, Destination>, destination: Destination) {
+    let entry = found
+        .entry(destination.span.start)
+        .or_insert_with(|| destination.clone());
+    if destination.kind == DestinationKind::Image {
+        entry.kind = DestinationKind::Image;
+    }
+}
+
+fn collect_destinations(markdown: &str, found: &mut BTreeMap<usize, Destination>) {
     let mut events = Parser::new_ext(markdown, GFM).into_offset_iter();
     let mut open: Vec<OpenLink> = Vec::new();
     let mut references: Vec<(DestinationKind, String)> = Vec::new();
+    let mut wrapper_fragments: Vec<Range<usize>> = Vec::new();
     for (event, range) in events.by_ref() {
+        if matches!(event, Event::Start(Tag::HtmlBlock))
+            && let Some(fragment) = jsx_wrapper_fragment_range(markdown, range.clone())
+        {
+            wrapper_fragments.push(fragment);
+        }
         let opened = match event {
             Event::Start(Tag::Link {
                 link_type,
@@ -277,12 +297,16 @@ pub(crate) fn destinations(markdown: &str) -> Vec<Destination> {
                     parent.children_end = parent.children_end.max(link.span.end);
                 }
                 match link.link_type {
-                    LinkType::Inline => add(inline_destination(
-                        markdown,
-                        link.children_end..link.span.end,
-                        link.url,
-                        link.kind,
-                    )),
+                    LinkType::Inline => {
+                        if let Some(destination) = inline_destination(
+                            markdown,
+                            link.children_end..link.span.end,
+                            link.url,
+                            link.kind,
+                        ) {
+                            insert_destination(found, destination);
+                        }
+                    }
                     LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut => {
                         references.push((link.kind, link.id));
                     }
@@ -310,16 +334,66 @@ pub(crate) fn destinations(markdown: &str) -> Vec<Destination> {
     }
     let definitions = events.reference_definitions();
     for (kind, id) in references {
-        if let Some(definition) = definitions.get(&id) {
-            add(definition_destination(
+        if let Some(definition) = definitions.get(&id)
+            && let Some(destination) = definition_destination(
                 markdown,
                 definition.span.clone(),
                 definition.dest.to_string(),
                 kind,
-            ));
+            )
+        {
+            insert_destination(found, destination);
         }
     }
-    found.into_values().collect()
+    for fragment_range in wrapper_fragments {
+        let Some(fragment) = markdown.get(fragment_range.clone()) else {
+            continue;
+        };
+        let offset = fragment_range.start;
+        for mut destination in destinations(fragment) {
+            destination.span = destination.span.start + offset..destination.span.end + offset;
+            insert_destination(found, destination);
+        }
+    }
+}
+
+/// The Markdown fragment inside a standalone JSX/MDX component wrapper line that
+/// pulldown-cmark groups into the same HTML block. CommonMark ends an HTML block that
+/// starts with a complete tag line only at the next blank line, so Markdown lines
+/// immediately after a component tag such as `<Frame>` are swallowed as raw HTML even
+/// though MDX parses them as Markdown. Lowercase raw HTML tags are never recovered.
+fn jsx_wrapper_fragment_range(markdown: &str, range: Range<usize>) -> Option<Range<usize>> {
+    let block = markdown.get(range.clone())?;
+    let newline = block.find('\n')?;
+    let first_line = block[..newline].trim_end_matches('\r').trim();
+    if !is_jsx_component_open_tag(first_line) {
+        return None;
+    }
+    let start = range.start + newline + 1;
+    (start < range.end).then_some(start..range.end)
+}
+
+/// A line holding only a capitalized JSX/MDX opening tag, such as `<Frame>`.
+fn is_jsx_component_open_tag(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix('<') else {
+        return false;
+    };
+    if rest.starts_with('/') {
+        return false;
+    }
+    let name: String = rest
+        .chars()
+        .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+        .collect();
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_uppercase()
+        && chars.any(|ch| ch.is_ascii_lowercase())
+        && line.ends_with('>')
+        && !line.ends_with("/>")
+        && line.find('>') == Some(line.len() - 1)
 }
 
 /// A link or image whose end event is still to come.
@@ -661,6 +735,29 @@ mod tests {
     }
 
     #[test]
+    fn destinations_recover_markdown_inside_jsx_wrapper_blocks_only() {
+        let source = "<Frame>\n  ![Wrapped](img/wrapped.png)\n\n  * caption\n</Frame>\n\n<div>\n  ![Raw](img/raw.png)\n</div>\n\n<DIV>\n  ![Upper](img/upper.png)\n</DIV>\n\nAfter [link](/x).\n";
+        let destinations = destinations(source);
+        let found: Vec<(&str, DestinationKind, &str)> = destinations
+            .iter()
+            .map(|destination| {
+                (
+                    destination.url.as_str(),
+                    destination.kind,
+                    &source[destination.span.clone()],
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                ("img/wrapped.png", DestinationKind::Image, "img/wrapped.png"),
+                ("/x", DestinationKind::Link, "/x"),
+            ]
+        );
+    }
+
+    #[test]
     fn frontmatter_escapes_tricky_titles_and_round_trips() {
         let titles = [
             "Plain",
@@ -775,10 +872,18 @@ mod tests {
 <https://example.com/auto> and <a href=\"/raw\">raw</a> [ref][r] [missing][nope]\n\n\
 `[code](/code)`\n\n\
 ```\n[fenced](/fenced)\n```\n\n\
+<Frame>\n  [wrapped](/inside-frame)\n\n  ![still image](/img.png)\n\n</Frame>\n\n\
+<div>\n  [raw](/inside-div)\n</div>\n\n\
 [r]: /ref \"Title\"\n";
         assert_eq!(
             link_destinations(markdown),
-            vec!["/a", "/b", "https://example.com/auto", "/ref"]
+            vec![
+                "/a",
+                "/b",
+                "https://example.com/auto",
+                "/ref",
+                "/inside-frame"
+            ]
         );
     }
 }

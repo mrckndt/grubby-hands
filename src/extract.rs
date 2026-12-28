@@ -462,6 +462,27 @@ fn should_drop_readability_class_token(token: &str) -> bool {
     true
 }
 
+/// Clear CSS `url(...)` values from inline styles on image-associated elements before
+/// Readability runs. dom_smoothie's lazy-image handling otherwise treats the whole
+/// `style` attribute of a `figure`, `picture`, or `img` element as an image source and
+/// fabricates an `<img>` destination from it. Elements hidden by that inline style are
+/// removed instead so their hidden state is preserved; CSS backgrounds are skipped.
+fn sanitize_readability_styles(root: NodeRef<'_>) {
+    for element in dom::select(root, "figure[style], picture[style], img[style]") {
+        let Some(style) = element.attr("style") else {
+            continue;
+        };
+        if !style.to_ascii_lowercase().contains("url(") {
+            continue;
+        }
+        if dom::is_hidden(&element) {
+            element.remove_from_parent();
+        } else {
+            element.remove_attr("style");
+        }
+    }
+}
+
 fn sanitize_readability_classes(root: NodeRef<'_>) {
     for element in dom::select(root, "[class]") {
         let Some(class) = element.attr("class") else {
@@ -812,6 +833,7 @@ fn main_extraction(doc: Document, urls: &PageUrls<'_>) -> Option<(PageMetadata, 
         let body = doc.body().unwrap_or_else(|| doc.root());
         clean_body(body, urls, is_main_cleanup_target);
         sanitize_readability_classes(body);
+        sanitize_readability_styles(body);
     }
     let config = Config {
         keep_classes: true,

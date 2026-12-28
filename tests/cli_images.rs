@@ -1205,3 +1205,43 @@ fn repeated_images_separated_only_by_textless_controls_keep_the_first_in_full_mo
     assert_eq!(server.count("/img/rule-1.png"), 1);
     assert_eq!(server.count("/img/rule-2.png"), 1);
 }
+
+#[test]
+fn css_background_on_figure_is_skipped_without_image_or_warning() {
+    let server = Server::new(|req| match req.path.as_str() {
+        "/page" => Response::html(article_html(
+            "Figure Page",
+            r#"<figure role="img" aria-label="Settings illustration" style="aspect-ratio:8 / 5;background-image:url(&quot;/images/codex/codex-wallpaper-1.webp&quot;);background-position:center;background-size:cover"><div><svg><rect/></svg></div></figure>"#,
+        )),
+        "/images/codex/codex-wallpaper-1.webp" => Response::new(200)
+            .with_header("Content-Type", "image/webp")
+            .with_body(b"css-background".to_vec()),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("figure-css-background");
+    let dest = dir.join("dest");
+    let run = run_json(
+        &dir,
+        &dest,
+        &["--no-render", "--retries", "0", &server.url("/page")],
+        false,
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "complete", "{entry}");
+    assert_eq!(entry["warnings"], 0, "{entry}");
+    let (_, metadata, parsed) = read_bundle_index(&dest, &report);
+    assert_eq!(metadata["assets"], serde_json::json!([]));
+    assert_eq!(metadata["warnings"], serde_json::json!([]));
+    assert!(!parsed.body.contains("!["), "{}", parsed.body);
+    assert!(!parsed.body.contains("aspect-ratio"), "{}", parsed.body);
+    assert!(!parsed.body.contains("codex-wallpaper"), "{}", parsed.body);
+    assert_eq!(server.count("/images/codex/codex-wallpaper-1.webp"), 0);
+}

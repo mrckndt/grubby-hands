@@ -60,7 +60,7 @@ Without `--depth`, behavior is v1 behavior, apart from the versioned report and 
 
 ### Link extraction
 
-- Source: the final Markdown body of a page captured as `complete` or `partial`, after links are resolved to absolute URLs. Links are inline links, reference-style links, and autolinks parsed with `pulldown-cmark`. Image destinations are never links. Raw HTML inside the body (including `<a>` in a Markdown source) is not parsed.
+- Source: the final Markdown body of a page captured as `complete` or `partial`, after links are resolved to absolute URLs. Links are inline links, reference-style links, and autolinks parsed with `pulldown-cmark`, including Markdown lines inside a standalone JSX/MDX component wrapper block (a capitalized tag such as `<Frame>` followed by Markdown before the next blank line). Image destinations are never links. Raw HTML inside the body (including `<a>` in a Markdown source) is not parsed.
 - Each link is resolved, must be HTTP(S) without embedded credentials, and is reduced to its normalized identity (v1 section 4.8, fragment removed). A link to the page itself is ignored.
 - Links whose path ends in a non-page extension are skipped before any request and are not counted anywhere. The list is an internal, test-covered constant covering at least documents (`.pdf`), archives and installers (`.zip`, `.tar`, `.gz`, `.tgz`, `.bz2`, `.xz`, `.7z`, `.rar`, `.dmg`, `.exe`, `.msi`, `.deb`, `.rpm`, `.apk`, `.iso`), images (the v1 recognized image extensions), audio and video (`.mp3`, `.mp4`, `.m4a`, `.wav`, `.ogg`, `.webm`, `.mov`, `.avi`, `.mkv`, `.flac`), and fonts (`.woff`, `.woff2`, `.ttf`, `.otf`).
 - A Discovered URL that still turns out not to be a page fails with the existing `unsupported_media_type` error.

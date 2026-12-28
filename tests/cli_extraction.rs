@@ -1817,3 +1817,88 @@ fn tables_are_written_compactly_without_column_padding() {
         parsed.body
     );
 }
+
+#[test]
+fn streamed_hidden_article_with_chrome_is_detected_as_js_shell() {
+    // A React-style streamed response: the visible page is long site chrome plus a
+    // skeleton, the real article sits in a hidden streamed chunk, and scripts are
+    // present. The chrome text must not hide the shell classification.
+    let nav_links = (0..12)
+        .map(|i| {
+            format!("<a href=\"/item-{i}\">Navigation item number {i} with extra label words</a>")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let html = format!(
+        "<!DOCTYPE html><html><head><title>Streamed Article</title></head><body>\
+         <header><nav>{nav_links}</nav>\
+         <p>Independent reporting and reviews on artificial intelligence, software, hardware, security, and the companies building them. Every story lists its sources and disclosure.</p></header>\
+         <main id=\"main\"><template id=\"B:0\"></template><div class=\"skeleton\" aria-hidden=\"true\"><div></div></div>\
+         <div hidden id=\"S:1\"><article><h1>Streamed Article</h1>\
+         <p>The real article body contains substantial technical explanation about the topic with several sentences of meaningful content that should be captured instead of chrome.</p>\
+         <p>More detail in a second paragraph continues the discussion with enough words to remain clearly usable.</p>\
+         </article></div><script src=\"/app.js\"></script><script src=\"/other.js\"></script></main>\
+         <footer><p>Copyright 2026 Example. All rights reserved. Contact us for more information about our organization and policies.</p></footer>\
+         </body></html>"
+    );
+    let served = html.clone();
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/streamed" => Response::html(served.clone()),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("streamed-shell");
+
+    let dest = dir.join("no-render");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--no-render",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            &server.url("/streamed"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "complete", "{entry}");
+    assert_eq!(entry["warnings"], 1, "{entry}");
+    let (_, metadata, _) = read_bundle_index(&dest, &report);
+    assert_eq!(metadata["warnings"][0]["code"], "render_skipped");
+
+    #[cfg(feature = "browser")]
+    {
+        let dest = dir.join("auto");
+        let run = run_json(
+            &dir,
+            &dest,
+            &["--retries", "0", &server.url("/streamed")],
+            true,
+        );
+        assert_eq!(
+            run.code(),
+            1,
+            "stdout:\n{}\nstderr:\n{}",
+            run.stdout,
+            run.stderr
+        );
+        let report = run.json();
+        let entry = &report["entries"][0];
+        assert_eq!(entry["status"], "partial", "{entry}");
+        assert_eq!(entry["warnings"], 1, "{entry}");
+        let (_, metadata, _) = read_bundle_index(&dest, &report);
+        assert_eq!(metadata["fetch"]["mode"], "http");
+        assert_eq!(metadata["warnings"][0]["code"], "render_fallback_failed");
+    }
+}

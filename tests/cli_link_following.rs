@@ -1194,3 +1194,51 @@ fn human_output_lists_followed_pages_with_depth_and_not_followed_counts() {
     );
     assert_eq!(run.stdout.lines().count(), 1, "{}", run.stdout);
 }
+
+#[test]
+fn installer_extension_links_are_skipped_before_request_and_budget() {
+    const SEED_MD: &str = "# Downloads\n\n\
+        - [Linux x64](/downloads/app-linux-x86_64.AppImage)\n\
+        - [Linux arm64](/downloads/app-linux-arm64.AppImage)\n\
+        - [macOS package](/downloads/app.pkg)\n\
+        - [Snap package](/downloads/app.snap)\n\
+        - [Next page](/ok)\n";
+    let server = site(vec![
+        (
+            "/",
+            Response::new(200)
+                .with_header("Content-Type", "text/markdown; charset=utf-8")
+                .with_body(SEED_MD.as_bytes().to_vec()),
+        ),
+        ("/ok", page("Ok Page", "")),
+        ("/robots.txt", robots("User-agent: *\nAllow: /\n")),
+    ]);
+    let dir = TestDir::new("follow-installer-extensions");
+    let dest = dir.join("out");
+    let run = capture(
+        &dir,
+        &dest,
+        &["--depth", "1", "--max-pages", "1", &server.url("/")],
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    assert_eq!(sources(&report), vec![server.url("/"), server.url("/ok")]);
+    assert_eq!(
+        report["links_not_followed"],
+        serde_json::json!({"robots": 0, "budget": 0})
+    );
+    assert_eq!(server.count("/ok"), 1);
+    assert_eq!(server.count("/robots.txt"), 1);
+    for path in server.paths() {
+        assert!(
+            !path.ends_with(".AppImage") && !path.ends_with(".pkg") && !path.ends_with(".snap"),
+            "installer path was requested: {path}"
+        );
+    }
+}

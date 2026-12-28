@@ -128,16 +128,70 @@ fn children_rev<'a>(node: &NodeRef<'a>) -> impl Iterator<Item = NodeRef<'a>> {
 }
 
 fn readable_text_outside_ignored(root: NodeRef<'_>) -> String {
+    readable_text(root, false)
+}
+
+/// Readable text for shell detection: like [`readable_text_outside_ignored`], but page
+/// chrome landmarks do not count as readable content.
+fn readable_content_text(root: NodeRef<'_>) -> String {
+    readable_text(root, true)
+}
+
+fn readable_text(root: NodeRef<'_>, exclude_chrome: bool) -> String {
     let mut out = String::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if node.is_text() {
             out.push_str(&node.text());
         } else if node.is_element() && !dom::is_unrendered(&node) {
+            if exclude_chrome && is_page_chrome(&node) {
+                continue;
+            }
             stack.extend(children_rev(&node));
         }
     }
     out
+}
+
+/// Page chrome landmarks: navigation, footers, sidebars, a page-level header (one not
+/// inside `<main>`/`<article>`), and landmarks with those roles.
+fn is_page_chrome(node: &NodeRef<'_>) -> bool {
+    if ["nav", "footer", "aside"]
+        .iter()
+        .any(|tag| node.has_name(tag))
+    {
+        return true;
+    }
+    if node.has_name("header") && !is_inside_content_landmark(node) {
+        return true;
+    }
+    node.attr("role").is_some_and(|role| {
+        matches!(
+            role.trim().to_ascii_lowercase().as_str(),
+            "navigation"
+                | "banner"
+                | "contentinfo"
+                | "complementary"
+                | "dialog"
+                | "search"
+                | "menu"
+                | "menubar"
+        )
+    })
+}
+
+fn is_inside_content_landmark(node: &NodeRef<'_>) -> bool {
+    let mut ancestor = node.parent();
+    while let Some(parent) = ancestor {
+        if parent.has_name("main") || parent.has_name("article") {
+            return true;
+        }
+        if parent.has_name("body") || parent.has_name("html") {
+            return false;
+        }
+        ancestor = parent.parent();
+    }
+    false
 }
 
 fn noscript_text_length(root: NodeRef<'_>) -> usize {
@@ -244,7 +298,7 @@ pub(crate) fn detect_js_shell(html: &str) -> bool {
     let Some(body) = doc.body() else {
         return false;
     };
-    let readable = non_ws_chars(&readable_text_outside_ignored(body));
+    let readable = non_ws_chars(&readable_content_text(body));
     if readable >= LOW_READABLE_CHARS {
         return false;
     }
@@ -584,6 +638,16 @@ mod tests {
         assert!(detect_js_shell(&format!(
             r#"<html><body><div id="root"></div><script src="/app.js"></script><div style="display:none">{hidden_text}</div></body></html>"#
         )));
+    }
+
+    #[test]
+    fn chrome_landmarks_do_not_suppress_shell_detection() {
+        let nav = "<a href=\"/item\">Navigation item with label words</a>".repeat(20);
+        let hidden = "Hidden streamed article prose ".repeat(20);
+        let html = format!(
+            r#"<html><body><header><nav>{nav}</nav><p>Site tagline and masthead chrome.</p></header><main><div hidden>{hidden}</div><script src="/a.js"></script><script src="/b.js"></script></main><footer><p>Footer chrome text.</p></footer></body></html>"#
+        );
+        assert!(detect_js_shell(&html));
     }
 
     #[test]

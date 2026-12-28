@@ -17,8 +17,8 @@ use crate::naming;
 const NON_PAGE_EXTENSIONS: &[&str] = &[
     // Documents.
     "pdf", // Archives and installers.
-    "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "dmg", "exe", "msi", "deb", "rpm", "apk",
-    "iso", // Images.
+    "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "dmg", "exe", "msi", "pkg", "appx",
+    "msix", "deb", "rpm", "apk", "appimage", "snap", "flatpak", "iso", // Images.
     "png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "bmp", "ico", "tif", "tiff",
     // Audio and video.
     "mp3", "mp4", "m4a", "wav", "ogg", "webm", "mov", "avi", "mkv", "flac", // Fonts.
