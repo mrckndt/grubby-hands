@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use pulldown_cmark::{
-    Event, HeadingLevel, LinkType, MetadataBlockKind, Options, Parser, Tag, TagEnd,
+    BrokenLink, CowStr, Event, HeadingLevel, LinkType, MetadataBlockKind, Options, Parser, Tag,
+    TagEnd,
 };
 
 /// The Markdown dialect read from pages and produced by conversion: CommonMark with
@@ -195,35 +196,135 @@ pub(crate) fn first_atx_heading(markdown: &str) -> Option<String> {
     None
 }
 
+/// How many nested JSX/MDX wrapper blocks are expanded inside one another. Leading
+/// wrapper lines in a fragment are stripped without recursion; this bounds
+/// pathological alternating Markdown/tag chains.
+const MAX_JSX_WRAPPER_DEPTH: usize = 64;
+
+/// One region of source Markdown to parse after making JSX/MDX wrapper tags transparent.
+struct Segment {
+    range: Range<usize>,
+    depth: usize,
+}
+
+/// A reference definition found in any parsed segment, at its absolute source span.
+struct Definition {
+    span: Range<usize>,
+    dest: String,
+}
+
+struct MarkdownStructure {
+    segments: Vec<Range<usize>>,
+    definitions: BTreeMap<String, Definition>,
+}
+
+fn strip_leading_jsx_wrappers(markdown: &str, mut range: Range<usize>) -> Range<usize> {
+    while let Some(fragment) = jsx_wrapper_fragment_range(markdown, range.clone()) {
+        range = fragment;
+    }
+    range
+}
+
+/// Split source Markdown into non-overlapping parse segments, recovering the Markdown
+/// inside JSX/MDX wrappers, and collect reference definitions across all segments.
+fn markdown_structure(markdown: &str) -> MarkdownStructure {
+    let mut segments = Vec::new();
+    let mut definitions: BTreeMap<String, Definition> = BTreeMap::new();
+    let mut pending = vec![Segment {
+        range: 0..markdown.len(),
+        depth: 0,
+    }];
+    while let Some(segment) = pending.pop() {
+        let range = strip_leading_jsx_wrappers(markdown, segment.range);
+        if range.is_empty() {
+            continue;
+        }
+        let slice = &markdown[range.clone()];
+        let mut events = Parser::new_ext(slice, GFM).into_offset_iter();
+        for (event, event_range) in events.by_ref() {
+            if segment.depth < MAX_JSX_WRAPPER_DEPTH
+                && matches!(event, Event::Start(Tag::HtmlBlock))
+                && let Some(fragment) = jsx_wrapper_fragment_range(slice, event_range)
+            {
+                pending.push(Segment {
+                    range: (range.start + fragment.start)..(range.start + fragment.end),
+                    depth: segment.depth + 1,
+                });
+            }
+        }
+        for (id, definition) in events.reference_definitions().iter() {
+            let id = id.to_string();
+            let candidate = Definition {
+                span: (range.start + definition.span.start)..(range.start + definition.span.end),
+                dest: definition.dest.to_string(),
+            };
+            if definitions
+                .get(&id)
+                .is_none_or(|existing| candidate.span.start < existing.span.start)
+            {
+                definitions.insert(id, candidate);
+            }
+        }
+        segments.push(range);
+    }
+    segments.sort_by_key(|range| range.start);
+    MarkdownStructure {
+        segments,
+        definitions,
+    }
+}
+
+fn resolve_broken_link<'a>(
+    definitions: &BTreeMap<String, Definition>,
+    broken: BrokenLink<'_>,
+) -> Option<(CowStr<'a>, CowStr<'a>)> {
+    definitions
+        .get(broken.reference.as_ref())
+        .map(|definition| (CowStr::from(definition.dest.clone()), CowStr::from("")))
+}
+
 /// Destinations of every link in `markdown`, in document order: inline, reference,
 /// collapsed, shortcut, and autolinks, plus Markdown lines inside standalone JSX/MDX
 /// wrapper blocks. Image destinations, links in code, raw HTML anchors, and references
 /// without a definition are not links here.
 pub(crate) fn link_destinations(markdown: &str) -> Vec<String> {
+    let structure = markdown_structure(markdown);
     let mut links = Vec::new();
-    for (event, range) in Parser::new_ext(markdown, GFM).into_offset_iter() {
-        if matches!(event, Event::Start(Tag::HtmlBlock))
-            && let Some(fragment) = jsx_wrapper_fragment_range(markdown, range)
-            && let Some(fragment) = markdown.get(fragment)
-        {
-            links.extend(link_destinations(fragment));
-            continue;
-        }
-        if let Event::Start(Tag::Link {
-            link_type:
-                LinkType::Inline
-                | LinkType::Reference
-                | LinkType::Collapsed
-                | LinkType::Shortcut
-                | LinkType::Autolink,
-            dest_url,
-            ..
-        }) = event
-        {
-            links.push(dest_url.to_string());
+    for range in &structure.segments {
+        let slice = &markdown[range.clone()];
+        let mut resolve =
+            |broken: BrokenLink<'_>| resolve_broken_link(&structure.definitions, broken);
+        let parser = Parser::new_with_broken_link_callback(slice, GFM, Some(&mut resolve));
+        for (event, event_range) in parser.into_offset_iter() {
+            let url = match event {
+                Event::Start(Tag::Link {
+                    link_type: LinkType::Inline | LinkType::Autolink,
+                    dest_url,
+                    ..
+                }) => dest_url.to_string(),
+                Event::Start(Tag::Link {
+                    link_type:
+                        LinkType::Reference
+                        | LinkType::ReferenceUnknown
+                        | LinkType::Collapsed
+                        | LinkType::CollapsedUnknown
+                        | LinkType::Shortcut
+                        | LinkType::ShortcutUnknown,
+                    dest_url,
+                    id,
+                    ..
+                }) => structure
+                    .definitions
+                    .get(id.as_ref())
+                    .map(|definition| definition.dest.clone())
+                    .unwrap_or_else(|| dest_url.to_string()),
+                _ => continue,
+            };
+            links.push((range.start + event_range.start, url));
         }
     }
-    links
+    links.sort_by_key(|(start, _)| *start);
+    links.into_iter().map(|(_, url)| url).collect()
 }
 
 /// What a Markdown destination belongs to.
@@ -251,31 +352,38 @@ pub(crate) struct Destination {
 /// touches text it cannot place exactly. A definition used by an image is an image
 /// destination.
 pub(crate) fn destinations(markdown: &str) -> Vec<Destination> {
+    let structure = markdown_structure(markdown);
     let mut found: BTreeMap<usize, Destination> = BTreeMap::new();
-    collect_destinations(markdown, &mut found);
+    for range in &structure.segments {
+        collect_destinations(markdown, range, &structure.definitions, &mut found);
+    }
     found.into_values().collect()
 }
 
 fn insert_destination(found: &mut BTreeMap<usize, Destination>, destination: Destination) {
-    let entry = found
-        .entry(destination.span.start)
-        .or_insert_with(|| destination.clone());
-    if destination.kind == DestinationKind::Image {
+    let start = destination.span.start;
+    let is_image = destination.kind == DestinationKind::Image;
+    let entry = found.entry(start).or_insert(destination);
+    if is_image {
         entry.kind = DestinationKind::Image;
     }
 }
 
-fn collect_destinations(markdown: &str, found: &mut BTreeMap<usize, Destination>) {
-    let mut events = Parser::new_ext(markdown, GFM).into_offset_iter();
+fn collect_destinations(
+    markdown: &str,
+    segment: &Range<usize>,
+    definitions: &BTreeMap<String, Definition>,
+    found: &mut BTreeMap<usize, Destination>,
+) {
+    let slice = &markdown[segment.clone()];
+    let mut resolve = |broken: BrokenLink<'_>| resolve_broken_link(definitions, broken);
+    let mut events =
+        Parser::new_with_broken_link_callback(slice, GFM, Some(&mut resolve)).into_offset_iter();
     let mut open: Vec<OpenLink> = Vec::new();
     let mut references: Vec<(DestinationKind, String)> = Vec::new();
-    let mut wrapper_fragments: Vec<Range<usize>> = Vec::new();
-    for (event, range) in events.by_ref() {
-        if matches!(event, Event::Start(Tag::HtmlBlock))
-            && let Some(fragment) = jsx_wrapper_fragment_range(markdown, range.clone())
-        {
-            wrapper_fragments.push(fragment);
-        }
+    for (event, event_range) in events.by_ref() {
+        let abs_start = segment.start + event_range.start;
+        let abs_end = segment.start + event_range.end;
         let opened = match event {
             Event::Start(Tag::Link {
                 link_type,
@@ -307,7 +415,12 @@ fn collect_destinations(markdown: &str, found: &mut BTreeMap<usize, Destination>
                             insert_destination(found, destination);
                         }
                     }
-                    LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut => {
+                    LinkType::Reference
+                    | LinkType::ReferenceUnknown
+                    | LinkType::Collapsed
+                    | LinkType::CollapsedUnknown
+                    | LinkType::Shortcut
+                    | LinkType::ShortcutUnknown => {
                         references.push((link.kind, link.id));
                     }
                     _ => {}
@@ -316,7 +429,7 @@ fn collect_destinations(markdown: &str, found: &mut BTreeMap<usize, Destination>
             }
             _ => {
                 if let Some(parent) = open.last_mut() {
-                    parent.children_end = parent.children_end.max(range.end);
+                    parent.children_end = parent.children_end.max(abs_end);
                 }
                 None
             }
@@ -327,31 +440,20 @@ fn collect_destinations(markdown: &str, found: &mut BTreeMap<usize, Destination>
                 link_type,
                 url: url.to_string(),
                 id: id.to_string(),
-                children_end: range.start + opener_len,
-                span: range,
+                children_end: abs_start + opener_len,
+                span: abs_start..abs_end,
             });
         }
     }
-    let definitions = events.reference_definitions();
     for (kind, id) in references {
         if let Some(definition) = definitions.get(&id)
             && let Some(destination) = definition_destination(
                 markdown,
                 definition.span.clone(),
-                definition.dest.to_string(),
+                definition.dest.clone(),
                 kind,
             )
         {
-            insert_destination(found, destination);
-        }
-    }
-    for fragment_range in wrapper_fragments {
-        let Some(fragment) = markdown.get(fragment_range.clone()) else {
-            continue;
-        };
-        let offset = fragment_range.start;
-        for mut destination in destinations(fragment) {
-            destination.span = destination.span.start + offset..destination.span.end + offset;
             insert_destination(found, destination);
         }
     }
@@ -381,16 +483,14 @@ fn is_jsx_component_open_tag(line: &str) -> bool {
     if rest.starts_with('/') {
         return false;
     }
-    let name: String = rest
+    let mut name_chars = rest
         .chars()
-        .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
-        .collect();
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
+        .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'));
+    let Some(first) = name_chars.next() else {
         return false;
     };
     first.is_ascii_uppercase()
-        && chars.any(|ch| ch.is_ascii_lowercase())
+        && name_chars.any(|ch| ch.is_ascii_lowercase())
         && line.ends_with('>')
         && !line.ends_with("/>")
         && line.find('>') == Some(line.len() - 1)
@@ -753,6 +853,59 @@ mod tests {
             vec![
                 ("img/wrapped.png", DestinationKind::Image, "img/wrapped.png"),
                 ("/x", DestinationKind::Link, "/x"),
+            ]
+        );
+    }
+
+    #[test]
+    fn reference_definitions_resolve_across_jsx_wrapper_segments() {
+        let source = "\
+[outer to inner][inside] and [outer to outer][Outside]
+
+<Frame>
+[inside]: /inside
+  [inner to outer][outside] and ![pic][outside-img]
+</Frame>
+
+[outside]: /outside
+[outside-img]: /img.png
+
+After [also outer][inside].
+";
+        assert_eq!(
+            link_destinations(source),
+            vec!["/inside", "/outside", "/outside", "/inside"]
+        );
+        let all = destinations(source);
+        let found: Vec<(&str, DestinationKind)> = all
+            .iter()
+            .map(|destination| (destination.url.as_str(), destination.kind))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                ("/inside", DestinationKind::Link),
+                ("/outside", DestinationKind::Link),
+                ("/img.png", DestinationKind::Image),
+            ]
+        );
+    }
+
+    #[test]
+    fn deeply_chained_jsx_wrapper_lines_do_not_recurse() {
+        let mut source = "<Ab>\n".repeat(20_000);
+        source.push_str("End [link](/deep) and ![img](/deep.png).\n");
+        assert_eq!(link_destinations(&source), vec!["/deep"]);
+        let all = destinations(&source);
+        let found: Vec<(&str, DestinationKind)> = all
+            .iter()
+            .map(|destination| (destination.url.as_str(), destination.kind))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                ("/deep", DestinationKind::Link),
+                ("/deep.png", DestinationKind::Image),
             ]
         );
     }

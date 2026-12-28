@@ -288,3 +288,48 @@ fn markdown_image_inside_jsx_wrapper_is_downloaded_and_rewritten() {
     );
     assert_eq!(server.count("/raw.png"), 0);
 }
+
+#[test]
+fn markdown_reference_image_inside_jsx_wrapper_uses_document_definition() {
+    const WRAPPED_MD: &str = "# Reference Wrapper\n\n<Frame>\n  ![Diagram][diagram]\n\n  * A caption line\n</Frame>\n\n[diagram]: images/ref.svg\n";
+    const SVG: &[u8] = b"<svg>referenced</svg>";
+    let server = Server::new(|req| match req.path.as_str() {
+        "/docs/wrapper" => Response::new(200)
+            .with_header("Content-Type", "text/markdown; charset=utf-8")
+            .with_body(WRAPPED_MD.as_bytes().to_vec()),
+        "/docs/images/ref.svg" => Response::new(200)
+            .with_header("Content-Type", "image/svg+xml")
+            .with_body(SVG.to_vec()),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("markdown-jsx-reference");
+    let dest = dir.join("out");
+    let run = run_json(
+        &dir,
+        &dest,
+        &["--retries", "0", &server.url("/docs/wrapper")],
+        false,
+    );
+    let (code, report) = (run.code(), run.json());
+    assert_eq!(code, 0, "{report}");
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "complete", "{entry}");
+    assert_eq!(entry["warnings"], 0, "{entry}");
+    let bundle = bundle_path(&dest, &report);
+    assert_eq!(
+        fs::read(bundle.join("raw.md")).unwrap(),
+        WRAPPED_MD.as_bytes()
+    );
+    let (_, metadata, parsed) = read_bundle(&bundle);
+    let assets = metadata["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 1, "{metadata}");
+    assert_eq!(assets[0]["url"], server.url("/docs/images/ref.svg"));
+    let asset_path = assets[0]["path"].as_str().unwrap();
+    assert_eq!(fs::read(bundle.join(asset_path)).unwrap(), SVG);
+    assert!(
+        parsed.body.contains(&format!("[diagram]: {asset_path}")),
+        "{}",
+        parsed.body
+    );
+    assert_eq!(server.count("/docs/images/ref.svg"), 1);
+}
