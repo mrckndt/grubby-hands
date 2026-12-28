@@ -258,7 +258,8 @@ fn browser_outcome_hard_failures_have_no_http_fallback() {
 #[ignore = "requires installed Playwright chromium; run `grubby-hands install-browser chromium` first"]
 fn forced_render_detects_bot_challenges_and_never_commits_them() {
     const CHALLENGE_BODY: &str = "<!DOCTYPE html><html><head><title>Just a moment...</title></head><body><article><h1>Checking your browser</h1><p>Checking if the site connection is secure. Enable JavaScript and cookies to continue.</p><p>This challenge interstitial has enough prose that extraction could otherwise treat it as content.</p></article></body></html>";
-    let server = Server::new(move |req| match req.path.as_str() {
+    let server = Server::new(move |req| {
+        match req.path.as_str() {
         "/title-403" => Response::new(403)
             .with_header("Content-Type", "text/html; charset=utf-8")
             .with_body(CHALLENGE_BODY.as_bytes().to_vec()),
@@ -281,7 +282,13 @@ fn forced_render_detects_bot_challenges_and_never_commits_them() {
             .with_body(
                 b"<html><head><title>Access denied</title></head><body>no</body></html>".to_vec(),
             ),
+        "/svg-title-403" => Response::new(403)
+            .with_header("Content-Type", "text/html; charset=utf-8")
+            .with_body(
+                b"<!DOCTYPE html><html><head></head><body><svg><title>Just a moment...</title></svg><p>Forbidden</p></body></html>".to_vec(),
+            ),
         _ => Response::new(404).without_content_type(),
+    }
     });
     let dir = TestDir::new("real-browser-challenges");
     let dest = dir.join("dest");
@@ -422,6 +429,36 @@ fn forced_render_detects_bot_challenges_and_never_commits_them() {
         "{error}"
     );
     assert!(error["message"].as_str().unwrap().contains("Access denied"));
+
+    // An SVG <title> is not an HTML document title, so it is not reported or treated
+    // as a challenge on the browser capture path either.
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--render",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            &server.url("/svg-title-403"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(run.code(), 1);
+    let report = run.json();
+    let error = &report["entries"][0]["error"];
+    assert_eq!(error["code"], "http_status", "{error}");
+    assert_eq!(error["http_status"], 403, "{error}");
+    assert!(
+        error["diagnostics"].get("title").is_none(),
+        "path /svg-title-403: {error}"
+    );
+    assert!(
+        error["diagnostics"].get("challenge_signal").is_none(),
+        "path /svg-title-403: {error}"
+    );
 }
 
 #[test]
@@ -1202,6 +1239,72 @@ fn forced_render_webkit_records_engine() {
 }
 
 #[test]
+#[ignore = "opt-in: requires installed webkit; run `grubby-hands install-browser webkit` first"]
+fn forced_render_webkit_captures_landing_after_immediate_meta_refresh() {
+    let prose = "This realistic technical article paragraph has enough readable prose for \
+        readability extraction to keep it as the main content of the page, with details \
+        about compilers, runtimes, and packaging. ";
+    let refresh = format!(
+        r#"<!DOCTYPE html><html><head><title>Refresh Start</title>
+        <meta http-equiv="refresh" content="0; url=/landing"></head><body><main><article>
+        <h1>Start</h1><p>{prose}</p></article></main></body></html>"#
+    );
+    let landing = format!(
+        r#"<!DOCTYPE html><html><head><title>Landing Page</title></head><body><main><article>
+        <h1>Landing Page</h1><p>{prose}</p>
+        <p>Landed after the immediate meta refresh with complete readable content.</p>
+        </article></main></body></html>"#
+    );
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/refresh" => Response::html(refresh.clone()),
+        "/landing" => Response::html(landing.clone()),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("real-browser-webkit-meta-refresh");
+    let dest = dir.join("dest");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--render",
+            "--browser",
+            "webkit",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            &server.url("/refresh"),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entry = &report["entries"][0];
+    assert_eq!(entry["status"], "complete", "{entry}");
+    assert_eq!(entry["final_url"], server.url("/landing"), "{entry}");
+    let bundle = dest.join(entry["bundle"].as_str().unwrap());
+    let metadata = read_json(&bundle.join("metadata.json"));
+    assert_eq!(metadata["fetch"]["mode"], "browser", "{metadata}");
+    assert_eq!(metadata["fetch"]["browser"], "webkit", "{metadata}");
+    assert_eq!(metadata["final_url"], server.url("/landing"), "{metadata}");
+    assert_eq!(metadata["http_status"], 200, "{metadata}");
+    let raw = fs::read_to_string(bundle.join("raw.html")).unwrap();
+    assert!(raw.contains("Landing Page"), "{raw}");
+    assert!(
+        raw.contains("Landed after the immediate meta refresh"),
+        "{raw}"
+    );
+    assert!(!raw.contains("Refresh Start"), "{raw}");
+}
+
+#[test]
 #[ignore = "opt-in: requires installed Playwright chromium; runs the installer and smoke test"]
 fn install_browser_cli_succeeds_and_smoke_tests() {
     let dir = TestDir::new("real-browser-install");
@@ -1254,4 +1357,86 @@ fn missing_engine_outcome_uses_empty_browser_cache() {
         server.logs().is_empty(),
         "missing engine should fail before HTTP navigation"
     );
+}
+
+#[test]
+#[ignore = "requires installed Playwright chromium; run `grubby-hands install-browser chromium` first"]
+fn browser_rendered_seed_links_are_followed_with_discovered_list() {
+    let spa = r#"<!DOCTYPE html><html><head><title>Rendered Seed</title></head><body>
+        <div id="root"></div>
+        <script>
+          document.addEventListener('DOMContentLoaded', function () {
+            document.getElementById('root').innerHTML =
+              '<article><h1>Rendered Seed</h1>' +
+              '<p>This client-rendered article has enough technical prose for extraction to keep it as the main content.</p>' +
+              '<p>Follow the <a href="/next">next rendered page</a> for more context in this trailing paragraph.</p>' +
+              '</article>';
+          });
+        </script></body></html>"#;
+    let server = Server::new(move |req| match req.path.as_str() {
+        "/spa" => Response::html(spa),
+        "/next" => Response::html(article_html("Rendered Next Page", "")),
+        "/robots.txt" => Response::new(200)
+            .with_header("Content-Type", "text/plain")
+            .with_body(b"User-agent: *\nAllow: /\n".to_vec()),
+        _ => Response::new(404).without_content_type(),
+    });
+    let dir = TestDir::new("real-browser-follow");
+    let dest = dir.join("dest");
+    let seed = server.url("/spa");
+    let next = server.url("/next");
+    let run = run_cli(
+        &[
+            "--dir",
+            dest.to_str().unwrap(),
+            "--json",
+            "--delay",
+            "0",
+            "--retries",
+            "0",
+            "--depth",
+            "1",
+            &seed,
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let report = run.json();
+    let entries = report["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{report}");
+    assert_eq!(entries[0]["source_url"], seed.as_str());
+    assert_eq!(entries[0]["status"], "complete", "{report}");
+    assert_eq!(entries[0]["depth"], 0, "{report}");
+    assert_eq!(entries[1]["source_url"], next.as_str());
+    assert_eq!(entries[1]["status"], "complete", "{report}");
+    assert_eq!(entries[1]["depth"], 1, "{report}");
+    assert_eq!(entries[1]["discovered_from"], seed.as_str(), "{report}");
+
+    let seed_bundle = dest.join(entries[0]["bundle"].as_str().unwrap());
+    let next_bundle = entries[1]["bundle"].as_str().unwrap();
+    let (index_text, metadata, parsed) = read_bundle(&seed_bundle);
+    assert_eq!(metadata["fetch"]["mode"], "browser", "{metadata}");
+    assert_eq!(metadata["fetch"]["render_reason"], "js_shell", "{metadata}");
+    assert_eq!(
+        metadata["discovered"],
+        serde_json::json!([{
+            "url": next,
+            "title": "Rendered Next Page",
+            "bundle": next_bundle
+        }]),
+        "{metadata}"
+    );
+    assert_eq!(parsed.discovered.len(), 1, "{index_text}");
+    assert_eq!(parsed.discovered[0]["url"], next.as_str());
+    assert_eq!(
+        parsed.discovered[0]["path"],
+        format!("../{next_bundle}/index.md")
+    );
+    assert!(seed_bundle.join(&parsed.discovered[0]["path"]).is_file());
 }

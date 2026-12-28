@@ -68,11 +68,9 @@ pub(crate) fn validate_browser_data(
         .as_deref()
         .map(media_type_essence)
         .unwrap_or_default();
-    let (title, challenge_title) = if data.dom.len() <= MAX_DOM_BYTES {
-        inspect_title(&data.dom)
-    } else {
-        (None, false)
-    };
+    // Inspect the title before the DOM size rejection so an oversized challenge
+    // page is still classified as a bot challenge.
+    let (title, challenge_title) = inspect_title(&data.dom);
     let diagnostics =
         ErrorDiagnostics::from_response(data.content_type.as_deref(), title.as_deref());
     if let (Some(status), Some(header)) = (data.http_status, data.challenge_header) {
@@ -333,10 +331,20 @@ pub(crate) fn is_challenge_status(status: u16) -> bool {
     matches!(status, 403 | 429 | 503)
 }
 
-/// Collapsed whitespace text of the document's first `<title>` element.
+/// Collapsed whitespace text of the document's first HTML-namespace `<title>` element.
+/// Foreign-namespace titles (SVG, MathML) are not HTML document titles.
 fn document_title_raw(html: &str) -> Option<String> {
     let doc = dom::parse_html(html);
-    let title = doc.select("title").first().text();
+    let selection = doc.select("title");
+    let title = selection
+        .nodes()
+        .iter()
+        .find(|node| {
+            node.qual_name_ref()
+                .is_some_and(|name| name.ns == html5ever::ns!(html))
+        })
+        .map(|node| node.text())
+        .unwrap_or_default();
     let collapsed = title.split_whitespace().collect::<Vec<_>>().join(" ");
     (!collapsed.is_empty()).then_some(collapsed)
 }
@@ -487,6 +495,37 @@ mod tests {
         assert!(is_challenge_status(403) && is_challenge_status(429) && is_challenge_status(503));
         assert!(
             !is_challenge_status(200) && !is_challenge_status(404) && !is_challenge_status(502)
+        );
+    }
+
+    #[test]
+    fn document_title_ignores_foreign_namespace_titles() {
+        // SVG and MathML <title> elements are not HTML document titles.
+        assert_eq!(
+            inspect_title(
+                "<!DOCTYPE html><html><head></head><body><svg><title>Just a moment...</title></svg><p>Forbidden</p></body></html>"
+            ),
+            (None, false)
+        );
+        assert_eq!(
+            inspect_title(
+                "<!DOCTYPE html><html><head></head><body><math><title>Just a moment...</title></math></body></html>"
+            ),
+            (None, false)
+        );
+        // The first HTML-namespace title in tree order wins, skipping earlier foreign titles.
+        assert_eq!(
+            inspect_title(
+                "<html><body><svg><title>Just a moment...</title><foreignObject><title>Access denied</title></foreignObject></svg></body></html>"
+            ),
+            (Some("Access denied".to_string()), false)
+        );
+        // An HTML <head> title is still inspected as before.
+        assert_eq!(
+            inspect_title(
+                "<html><head><title>Just a moment...</title></head><body><svg><title>Other</title></svg></body></html>"
+            ),
+            (Some("Just a moment...".to_string()), true)
         );
     }
 
@@ -861,6 +900,20 @@ mod tests {
             .is_ok()
         );
 
+        // A foreign-namespace SVG <title> is not an HTML document title: it neither
+        // signals a challenge nor appears in failure diagnostics.
+        let (_, err) = rejected(data(
+            "https://example.com/svg-title",
+            Some(403),
+            Some("text/html; charset=utf-8"),
+            "<!DOCTYPE html><html><head></head><body><svg><title>Just a moment...</title></svg><p>Forbidden</p></body></html>",
+        ));
+        assert_eq!(err.code, EntryErrorCode::HttpStatus);
+        assert_eq!(err.http_status, Some(403));
+        let diagnostics = err.diagnostics.as_ref().unwrap();
+        assert_eq!(diagnostics.title, None);
+        assert_eq!(diagnostics.challenge_signal, None);
+
         // Ordinary non-2xx and unsupported media type still keep their response facts.
         let (_, err) = rejected(data(
             "https://example.com/forbidden",
@@ -888,5 +941,73 @@ mod tests {
                 ..ErrorDiagnostics::default()
             })
         );
+    }
+
+    #[cfg(feature = "browser")]
+    #[test]
+    fn browser_challenge_title_is_inspected_before_dom_size_rejection() {
+        use crate::error::{ChallengeSignal, EntryErrorCode};
+
+        let oversized = |title: &str| {
+            let mut dom = format!("<!DOCTYPE html><html><head><title>{title}</title></head><body>");
+            dom.push_str(&"x".repeat(MAX_DOM_BYTES + 1));
+            dom.push_str("</body></html>");
+            dom
+        };
+
+        // An oversized challenge interstitial is still a bot challenge.
+        let (final_url, err) = rejected(data(
+            "https://example.com/huge-challenge",
+            Some(403),
+            Some("text/html; charset=utf-8"),
+            &oversized("Just a moment..."),
+        ));
+        assert_eq!(
+            final_url.as_deref(),
+            Some("https://example.com/huge-challenge")
+        );
+        assert_eq!(err.code, EntryErrorCode::BotChallenge);
+        assert_eq!(err.http_status, Some(403));
+        let diagnostics = err.diagnostics.as_ref().unwrap();
+        assert_eq!(diagnostics.title.as_deref(), Some("Just a moment..."));
+        assert_eq!(
+            diagnostics.challenge_signal.as_ref(),
+            Some(&ChallengeSignal::Title)
+        );
+        assert!(err.message.contains("Just a moment..."), "{err}");
+
+        // Oversized 2xx DOM still fails body_too_large.
+        let (_, err) = rejected(data(
+            "https://example.com/huge-ok",
+            Some(200),
+            Some("text/html"),
+            &oversized("Just a moment..."),
+        ));
+        assert_eq!(err.code, EntryErrorCode::BodyTooLarge);
+
+        // Ordinary blocking-status and lookalike non-blocking responses stay http_status.
+        let (_, err) = rejected(data(
+            "https://example.com/huge-forbidden",
+            Some(403),
+            Some("text/html"),
+            &oversized("Access denied"),
+        ));
+        assert_eq!(err.code, EntryErrorCode::HttpStatus);
+        assert_eq!(err.http_status, Some(403));
+        let diagnostics = err.diagnostics.as_ref().unwrap();
+        assert_eq!(diagnostics.title.as_deref(), Some("Access denied"));
+        assert_eq!(diagnostics.challenge_signal, None);
+
+        let (_, err) = rejected(data(
+            "https://example.com/huge-notfound",
+            Some(404),
+            Some("text/html"),
+            &oversized("Just a moment..."),
+        ));
+        assert_eq!(err.code, EntryErrorCode::HttpStatus);
+        assert_eq!(err.http_status, Some(404));
+        let diagnostics = err.diagnostics.as_ref().unwrap();
+        assert_eq!(diagnostics.title.as_deref(), Some("Just a moment..."));
+        assert_eq!(diagnostics.challenge_signal, None);
     }
 }
