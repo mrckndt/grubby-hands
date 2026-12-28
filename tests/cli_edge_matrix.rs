@@ -36,6 +36,15 @@ fn page_with_links(title: &str, links: &str) -> Response {
     ))
 }
 
+fn sources(report: &Value) -> Vec<&str> {
+    report["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["source_url"].as_str().unwrap())
+        .collect()
+}
+
 #[test]
 fn http_edge_statuses_and_redirect_codes() {
     let server = Server::new(|req| match req.path.as_str() {
@@ -184,7 +193,6 @@ fn robots_txt_empty_allows_and_oversized_disallows_the_origin() {
                 .with_header("Content-Type", "text/plain")
                 .with_body(Vec::new()),
             true,
-            0u64,
         ),
         (
             "oversized",
@@ -192,12 +200,11 @@ fn robots_txt_empty_allows_and_oversized_disallows_the_origin() {
                 .with_header("Content-Type", "text/plain")
                 .with_body(vec![b'#'; 512 * 1024 + 1]),
             false,
-            1u64,
         ),
     ];
     let dir = TestDir::new("robots-boundaries");
 
-    for (label, robots_response, followed, not_followed_robots) in cases {
+    for (label, robots_response, followed) in cases {
         let server = Server::new(move |req| match req.path.as_str() {
             "/robots.txt" => robots_response.clone(),
             "/" => page_with_links("Seed", "<a href=\"/next\">the next page</a>"),
@@ -226,7 +233,8 @@ fn robots_txt_empty_allows_and_oversized_disallows_the_origin() {
         );
         assert_eq!(server.count("/next"), usize::from(followed), "{label}");
         assert_eq!(
-            report["links_not_followed"]["robots"], not_followed_robots,
+            report["links_not_followed"]["robots"],
+            u64::from(!followed),
             "{label}: {report}"
         );
         assert_eq!(
@@ -272,14 +280,8 @@ fn host_scope_follows_same_hostname_on_another_port() {
         run.stderr
     );
     let report = run.json();
-    let sources: Vec<&str> = report["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|entry| entry["source_url"].as_str().unwrap())
-        .collect();
     assert_eq!(
-        sources,
+        sources(&report),
         vec![
             seed.as_str(),
             other.as_str(),
@@ -331,14 +333,8 @@ fn markdown_seed_follows_links_and_writes_discovered_list() {
     let report = run.json();
     let next = server.url("/next");
     let reference = server.url("/ref");
-    let sources: Vec<&str> = report["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|entry| entry["source_url"].as_str().unwrap())
-        .collect();
     assert_eq!(
-        sources,
+        sources(&report),
         vec![md_url.as_str(), next.as_str(), reference.as_str()]
     );
 
@@ -405,12 +401,7 @@ fn link_following_cycles_and_depth_limit_do_not_count_beyond_depth() {
     );
     let report = run.json();
     assert_eq!(
-        report["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|entry| entry["source_url"].as_str().unwrap())
-            .collect::<Vec<_>>(),
+        sources(&report),
         vec![
             seed.as_str(),
             server.url("/a").as_str(),
