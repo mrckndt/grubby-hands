@@ -336,10 +336,10 @@ where
     let mut dom: Option<String> = None;
     let mut last_error: Option<BrowserError> = None;
     let mut first_attempt = true;
-    let mut final_capture = false;
+    // A deadline that already expired makes the first attempt final as well.
+    let mut final_capture = deadline.saturating_duration_since(Instant::now()).is_zero();
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let expired_before_first = first_attempt && remaining.is_zero();
         if !first_attempt && remaining.is_zero() {
             // The deadline expired after an earlier poll: make one final bounded
             // serialization so DOM mutations during the last interval are kept.
@@ -366,7 +366,7 @@ where
             }
             Err(err) => last_error = Some(err),
         }
-        if final_capture || expired_before_first {
+        if final_capture {
             break;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
